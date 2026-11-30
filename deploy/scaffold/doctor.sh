@@ -35,9 +35,10 @@ VERSION_FILE="$ROOT_DIR/.solo-version"
 
 GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; BOLD='\033[1m'; NC='\033[0m'
 PASS=0; WARN=0; FAIL=0
+SEP=$(printf '\037')
 CHECKS_LOG=""
 _append_check() {
-    CHECKS_LOG="${CHECKS_LOG}${1}|${2}
+    CHECKS_LOG="${CHECKS_LOG}${1}${SEP}${2}
 "
 }
 ok()      { PASS=$((PASS+1)); _append_check "ok" "$1"; [ "$JSON_MODE" = "0" ] && printf "${GREEN}  ✓ %s${NC}\n" "$1" || true; }
@@ -52,7 +53,11 @@ PORT_TOOL=""
 command -v lsof >/dev/null 2>&1 && PORT_TOOL="lsof"
 [ -z "$PORT_TOOL" ] && command -v ss >/dev/null 2>&1 && PORT_TOOL="ss"
 if [ -z "$PORT_TOOL" ]; then
-    printf "${RED}✗ 缺少端口探测工具:lsof 与 ss 都不存在。Debian/Ubuntu: apt-get install -y lsof${NC}\n" >&2
+    if [ "$JSON_MODE" = "1" ]; then
+        printf '{"root":"%s","error":"missing_port_tool","summary":{"pass":0,"warn":0,"fail":1},"checks":[{"level":"bad","message":"缺少端口探测工具: lsof 与 ss 都不存在"}]}\n' "$ROOT_DIR"
+    else
+        printf "${RED}✗ 缺少端口探测工具:lsof 与 ss 都不存在。Debian/Ubuntu: apt-get install -y lsof${NC}\n" >&2
+    fi
     exit 1
 fi
 port_in_use() {
@@ -70,12 +75,28 @@ listener_pids() {
     fi
 }
 
-# ── .env(与 run.sh 同款加载;doctor 只读它,不启动任何东西)─────────────────
+# ── .env 安全静态解析(绝不用 bash source,防止密码含 $ / 反引号触发命令执行或 set -u 崩溃)──
 if [ -f "$ROOT_DIR/.env" ]; then
-    set -o allexport
-    # shellcheck disable=SC1091
-    source "$ROOT_DIR/.env"
-    set +o allexport
+    while IFS="$SEP" read -r -d '' _ek _ev; do
+        [ -n "$_ek" ] && export "${_ek}=${_ev}"
+    done < <(node -e '
+const fs = require("fs");
+const raw = fs.readFileSync(process.argv[1], "utf8");
+for (const line of raw.split(/\r?\n/)) {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.startsWith("#")) continue;
+  const m = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(trimmed);
+  if (!m) continue;
+  const k = m[1];
+  let v = m[2];
+  if ((v.startsWith("\"") && v.endsWith("\"")) || (v.startsWith("\x27") && v.endsWith("\x27"))) {
+    v = v.slice(1, -1);
+  } else {
+    v = v.replace(/\s+#.*$/, "").trim();
+  }
+  process.stdout.write(k + "\x1f" + v + "\0");
+}
+' "$ROOT_DIR/.env" 2>/dev/null)
 fi
 
 [ "$JSON_MODE" = "0" ] && printf "${BOLD}SOLO doctor — %s${NC}\n" "$ROOT_DIR" || true
@@ -171,7 +192,7 @@ out.forEach(([n,p])=>console.log(n+"|"+p));
 
 SERVICES_LOG=""
 _append_service() {
-    SERVICES_LOG="${SERVICES_LOG}${1}|${2}|${3}|${4}
+    SERVICES_LOG="${SERVICES_LOG}${1}${SEP}${2}${SEP}${3}${SEP}${4}
 "
 }
 
@@ -252,8 +273,8 @@ if [ -z "${REDIS_URL:-}" ]; then
 elif ! command -v redis-cli >/dev/null 2>&1; then
     warn "redis-cli 不存在,Redis 检查全部跳过(apt-get install -y redis-tools)"
 else
-    _rinfo=$(node -e 'try{const u=new URL(process.env.REDIS_URL);process.stdout.write((u.hostname||"127.0.0.1")+"|"+(u.port||"6379")+"|"+(u.password||""))}catch(e){process.stdout.write("||")}')
-    RHOST=${_rinfo%%|*}; _rest=${_rinfo#*|}; RPORT=${_rest%%|*}; RPASS=${_rest#*|}
+    _rinfo=$(node -e 'try{const u=new URL(process.env.REDIS_URL);process.stdout.write((u.hostname||"127.0.0.1")+"\x1f"+(u.port||"6379")+"\x1f"+decodeURIComponent(u.password||""))}catch(e){process.stdout.write("\x1f\x1f")}')
+    RHOST=${_rinfo%%"$SEP"*}; _rest=${_rinfo#*"$SEP"}; RPORT=${_rest%%"$SEP"*}; RPASS=${_rest#*"$SEP"}
     [ -z "$RPASS" ] && RPASS="${REDIS_PASSWORD:-}"
     case "$RHOST" in
         127.0.0.1|localhost|::1|"")
@@ -366,10 +387,10 @@ const access = process.argv[3] || "public";
 (async () => {
   const out = { url: base + "/" + bucket + "/__doctor_probe__", ok: false, status: null, kind: "unknown", detail: "" };
   try {
-    const rRoot = await fetch(base + "/", { method: "GET", signal: AbortSignal.timeout(3000) });
+    const rRoot = await fetch(base + "/", { method: "GET", redirect: "error", signal: AbortSignal.timeout(3000) });
     const tRoot = (await rRoot.text()).trim();
     if (rRoot.status === 200 && tRoot === "local-oss") {
-      const rProbe = await fetch(out.url, { method: "GET", signal: AbortSignal.timeout(3000) });
+      const rProbe = await fetch(out.url, { method: "GET", redirect: "error", signal: AbortSignal.timeout(3000) });
       out.status = rProbe.status;
       const bodyText = await rProbe.text();
       let json = null;
@@ -384,7 +405,7 @@ const access = process.argv[3] || "public";
         out.kind = "warn"; out.detail = "根路径正常但探针返回 HTTP " + rProbe.status;
       }
     } else {
-      const rProbe = await fetch(out.url, { method: "GET", signal: AbortSignal.timeout(3000) });
+      const rProbe = await fetch(out.url, { method: "GET", redirect: "error", signal: AbortSignal.timeout(3000) });
       out.status = rProbe.status;
       const bodyText = await rProbe.text();
       let json = null;
@@ -445,7 +466,7 @@ const base = String(process.argv[1] || "http://127.0.0.1:11434").replace(/\/+$/,
 (async () => {
   const out = { url: base + "/api/tags", ok: false, models: 0, detail: "" };
   try {
-    const r = await fetch(out.url, { method: "GET", signal: AbortSignal.timeout(2500) });
+    const r = await fetch(out.url, { method: "GET", redirect: "error", signal: AbortSignal.timeout(2500) });
     if (r.ok) {
       const j = await r.json();
       if (j && Array.isArray(j.models)) {
@@ -482,14 +503,17 @@ const url = String(process.argv[1] || "");
     const r = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "system.ping", params: {} }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", params: {} }),
+      redirect: "error",
       signal: AbortSignal.timeout(3000)
     });
     out.status = r.status;
     if (r.ok) {
       const j = await r.json().catch(() => null);
-      if (j && (j.result !== undefined || j.jsonrpc === "2.0")) {
+      if (j && !j.error && j.result !== undefined) {
         out.ok = true; out.detail = "SOLO_AGENT_PEER_URL 连通正常 (HTTP " + r.status + ")";
+      } else if (j && j.error) {
+        out.detail = "SOLO_AGENT_PEER_URL 返回 RPC 错误 (" + (j.error.code || "err") + ")";
       } else {
         out.detail = "SOLO_AGENT_PEER_URL 返回非 JSON-RPC 响应";
       }
@@ -517,20 +541,25 @@ fi
 # ═══ 汇总 ═══════════════════════════════════════════════════════════════════
 if [ "$JSON_MODE" = "1" ]; then
     node -e '
+const redactText = (s) => String(s || "")
+  .replace(/((?:https?|rediss?):\/\/)[^/@\s]+@/gi, "$1")
+  .replace(/([?&](?:token|api_?key|access_?token|secret|password|auth|sig|signature)=)[^&\s#]+/gi, "$1[REDACTED]");
 const stripUrlAuth = (raw) => {
   if (!raw) return null;
   try {
     const u = new URL(raw);
     u.username = "";
     u.password = "";
+    u.search = "";
+    u.hash = "";
     return u.toString().replace(/\/$/, raw.endsWith("/") ? "/" : "");
   } catch (_) {
-    return String(raw).replace(/\/\/[^/@]+@/, "//***@");
+    return redactText(String(raw)).replace(/\/\/[^/@]+@/, "//***@");
   }
 };
 const parseLines = (raw) => String(raw || "").split("\n").filter(Boolean);
 const services = parseLines(process.argv[10]).map((line) => {
-  const [name, port, status, pids] = line.split("|");
+  const [name, port, status, pids] = line.split("\x1f");
   return {
     name,
     port: port ? Number(port) : null,
@@ -538,21 +567,27 @@ const services = parseLines(process.argv[10]).map((line) => {
     pids: pids ? pids.split(",").filter(Boolean).map(Number) : []
   };
 });
-const redactText = (s) => String(s || "").replace(/(https?:\/\/)[^/@\s]+@/g, "$1");
 const checks = parseLines(process.argv[11]).map((line) => {
-  const idx = line.indexOf("|");
+  const idx = line.indexOf("\x1f");
   return idx === -1
     ? { level: "note", message: redactText(line) }
     : { level: line.slice(0, idx), message: redactText(line.slice(idx + 1)) };
 });
 let outwardProbe = null;
 try { outwardProbe = JSON.parse(process.argv[12]); } catch (_) {}
-if (outwardProbe && outwardProbe.url) outwardProbe.url = stripUrlAuth(outwardProbe.url);
+if (outwardProbe) {
+  if (outwardProbe.url) outwardProbe.url = stripUrlAuth(outwardProbe.url);
+  if (outwardProbe.detail) outwardProbe.detail = redactText(outwardProbe.detail);
+}
 let ollamaProbe = null;
 try { ollamaProbe = JSON.parse(process.argv[13]); } catch (_) {}
-if (ollamaProbe && ollamaProbe.url) ollamaProbe.url = stripUrlAuth(ollamaProbe.url);
+if (ollamaProbe) {
+  if (ollamaProbe.url) ollamaProbe.url = stripUrlAuth(ollamaProbe.url);
+  if (ollamaProbe.detail) ollamaProbe.detail = redactText(ollamaProbe.detail);
+}
 let peerProbe = null;
 try { peerProbe = JSON.parse(process.argv[14]); } catch (_) {}
+if (peerProbe && peerProbe.detail) peerProbe.detail = redactText(peerProbe.detail);
 
 const expectedVer = process.argv[2] || null;
 const runningVer = process.argv[3] || null;

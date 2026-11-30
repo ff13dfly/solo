@@ -156,6 +156,7 @@ function createPeerRelay(options = {}) {
                     method: 'POST',
                     headers,
                     body,
+                    redirect: 'error',
                     signal: controller.signal,
                 });
                 const text = await res.text();

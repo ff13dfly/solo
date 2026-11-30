@@ -14,6 +14,8 @@ module.exports = {
 
     // Optional background reaper sweep interval (ms). 0 = disabled (external schedule / RPC calls reap).
     reapIntervalMs: intFromEnv('FULFILLMENT_REAP_INTERVAL_MS', 0),
+    // Background delayed-action due-zset tick interval (ms). 0 = disabled (manual/scheduled flush).
+    delayTickMs: intFromEnv('FULFILLMENT_DELAY_TICK_MS', 2000),
 
     idLengths: {
         profile: 8
@@ -24,6 +26,7 @@ module.exports = {
         instanceIndex:       'FULFILLMENT:INSTANCE:INDEX',
         sourceIndexPrefix:   'FULFILLMENT:SOURCE:',
         callbackTokenPrefix: 'FULFILLMENT:CBTOKEN:',
+        delayedQueueZset:    'FULFILLMENT:DELAYED',
         barrierPrefix:       'FULFILLMENT:BARRIER:', // RESERVED: used by logic/barrier.js
         barrierIndex:        'FULFILLMENT:BARRIER:INDEX', // RESERVED: used by logic/barrier.js
         profilePrefix:       'FULFILLMENT:PROFILE:',
@@ -57,6 +60,7 @@ module.exports = {
                 'fulfillment.instance.suspend':    ['Suspend a fulfillment instance into ASSIST_REQUIRED from any state with a structured checkpoint'],
                 'fulfillment.instance.resume':     ['Resume a held or suspended fulfillment instance back to its blocked/previous state'],
                 'fulfillment.instance.reap':       ['Sweep and transition instances whose current state exceeded profile.stateTtls'],
+                'fulfillment.instance.flush':      ['Dispatch due declarative delayed transition actions (delayMs / notBefore)'],
                 'fulfillment.instance.token.issue': ['Issue a single-use capability callback token scoped to an instance and allowedEvents'],
                 'fulfillment.instance.callback':   ['Consume a single-use capability callback token to advance a fulfillment instance'],
                 'fulfillment.instance.override':   ['Admin force-advance, skipping the JsonLogic condition'],
@@ -96,6 +100,7 @@ module.exports = {
                 'fulfillment.instance.suspend':    ['从任意活跃状态将履约实例挂入 ASSIST_REQUIRED 人工协助栈并保存断点上下文'],
                 'fulfillment.instance.resume':     ['恢复已暂停或人工协助挂起的履约实例至原阻塞状态'],
                 'fulfillment.instance.reap':       ['扫描并推进超过 profile.stateTtls 驻留时限的僵尸履约实例'],
+                'fulfillment.instance.flush':      ['扫描并触发已到期的声明式延迟动作（delayMs / notBefore）'],
                 'fulfillment.instance.token.issue': ['签发绑定单实例与允许事件集的一次性回调凭证（Capability Token）'],
                 'fulfillment.instance.callback':   ['凭一次性回调凭证推进履约实例（原子单次消费 + 防重放）'],
                 'fulfillment.instance.override':   ['管理员强制推进（跳过 JsonLogic 条件）'],

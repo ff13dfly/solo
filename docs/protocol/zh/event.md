@@ -362,23 +362,31 @@ nexus tasker 循环（每 N 秒）:
 
 #### 日程条目 schema（NEXUS:SCHEDULE 的成员）
 
-> **⚠️ 协议与实现差异（字段名 + 类型）**：原设计 `recurrence` 为 cron 表达式字符串（`"0 2 * * *"`），实现改为 `recurrence_ms`（毫秒整数，如 `86400000`）。两者语义不同：cron 表达式可精确到"每天 02:00"，毫秒间隔只能表达固定步长。当前实现更简单但表达能力弱——如需"每天 02:00"精度，需回到 cron 表达式。以下为实际实现字段：
+> **固定步长与日历排程双模并存（`v1.3.7+`）**：同时支持毫秒固定间隔 `recurrence_ms`（适合 `15m` 巡检心跳）与标准 5 段日历 `cron` + IANA `timezone`（默认 `Asia/Shanghai`，适合精确锚定每日 `10:00 CST` 等业务窗口），并支持 `active_window` 开放时段守卫与 `misfire_policy`（`fire_once_within_window` / `skip_to_next`，消除宿主机停机恢复后的累计漂移与连环补发风暴）。
 
 ```jsonc
 // 实际字段（nexus/logic/schedule.js create()）
 {
-  "schedule_id":    "daily-balance-sweep",   // 唯一 id（也用于 trigger_source）
-  "fire_at":        1735660800000,           // 下次触发的绝对时间戳 ms（= zset score）
-  "recurrence_ms":  86400000,               // ⚠️ 毫秒间隔，非 cron 表达式；null = 一次性
-  "action": {
-    "kind":        "run_command",            // run_command | emit_event
-    "workflow_id": "wf_sweep"               // kind=run_command 时必填
-    // kind=emit_event 时：stream（必填）+ type（必填）+ payload（可选）
+  "schedule_id":    "company-qiming-daily-invoice", // 唯一 id（服务 Bot 须带 <svc>-/<svc>:/<svc>. 前缀）
+  "fire_at":        1735696800000,                  // 下次触发的绝对时间戳 ms（提供 cron 时可省略，自动计算首跳）
+  "cron":           "0 10 * * *",                   // 可选，5 段日历 cron（分 时 日 月 周）
+  "timezone":       "Asia/Shanghai",                // 可选，IANA 时区（使用 cron 时默认 Asia/Shanghai）
+  "recurrence_ms":  null,                           // 可选，毫秒间隔（与 cron 二选一；均为 null 则为一次性）
+  "misfire_policy": "fire_once_within_window",      // 可选：fire_once_within_window（默认）| skip_to_next
+  "active_window": {                                // 可选，开放时段守卫（落入窗口外自动顺延至下一合法窗口）
+    "start": "08:05",
+    "end":   "20:55",
+    "timezone": "Asia/Shanghai"
   },
-  "enabled":        true,                    // false = 停用但保留定义
-  "owner":          "uid-abc123",            // 创建者 UID，可为 null
+  "action": {
+    "kind":   "call_method",                        // run_command | emit_event | call_method
+    "method": "company.fulfillment.autoinvoice",    // kind=call_method 时必填
+    "params": { "storeId": "store-01" }
+  },
+  "enabled":        true,                           // false = 停用但保留定义
+  "owner":          "system.company",               // 创建者 UID，可为 null
   "created_at":     1735660000000,
-  "last_fired_at":  null                     // 上次实际触发时间，null 表示从未触发
+  "last_fired_at":  null                            // 上次实际触发时间，null 表示从未触发
 }
 ```
 

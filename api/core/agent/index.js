@@ -112,19 +112,27 @@ app.post('/jsonrpc', async (req, res) => {
                 'agent.focus': (p) => Methods.agent.focus(p),
                 'agent.decide': (p) => Methods.agent.decide(p),
                 'agent.case.generate': (p) => Methods.agent.case.generate(p),
-                'agent.stats.token': () => Promise.all([
-                    tokenLogger.daily(redisClient, 30),
-                    tokenLogger.recent(redisClient, 10),
-                ]).then(([daily, recent]) => ({ daily, recent })),
+                'agent.stats.token': () => {
+                    tokenLogger.assertStatsReadAuthorized(req);
+                    return Promise.all([
+                        tokenLogger.daily(redisClient, 30),
+                        tokenLogger.recent(redisClient, 10),
+                    ]).then(([daily, recent]) => ({ daily, recent }));
+                },
                 'agent.stats.hourly': (p) => {
-                    logger.info(`[Stats] Hourly request for date: ${p.date}`);
-                    return tokenLogger.hourly(redisClient, p.date);
+                    tokenLogger.assertStatsReadAuthorized(req);
+                    logger.info(`[Stats] Hourly request for date: ${p && p.date}`);
+                    return tokenLogger.hourly(redisClient, p && p.date);
                 },
                 'agent.stats.range':  (p) => {
-                    logger.info(`[Stats] Range request: ${p.start} to ${p.end} (step: ${p.step})`);
-                    return tokenLogger.range(redisClient, p);
+                    tokenLogger.assertStatsReadAuthorized(req);
+                    logger.info(`[Stats] Range request: ${p && p.start} to ${p && p.end} (step: ${p && p.step})`);
+                    return tokenLogger.range(redisClient, p || {});
                 },
-                'agent.stats.fulfillment': (p) => tokenLogger.fulfillmentStats(redisClient, p || {}),
+                'agent.stats.fulfillment': (p) => {
+                    tokenLogger.assertStatsReadAuthorized(req);
+                    return tokenLogger.fulfillmentStats(redisClient, p || {});
+                },
                 'agent.stats.record': (p) => {
                     tokenLogger.assertStatsRecordAuthorized(req);
                     return tokenLogger.record(redisClient, p || {});
@@ -143,10 +151,10 @@ app.post('/jsonrpc', async (req, res) => {
                     }
                     return { providers, default: config.provider || 'qwen' };
                 },
-                // Per-capability model selection (admin) — gated by Router permit (agent.model.*).
-                'agent.model.list':  () => require('./logic/model_config').listModels(),
-                'agent.model.set':   (p) => require('./logic/model_config').setModel(p),
-                'agent.model.reset': (p) => require('./logic/model_config').resetModel(p),
+                // Per-capability model selection (admin) — gated by Router permit (agent.model.*) + defense-in-depth handler guard.
+                'agent.model.list':  () => { tokenLogger.assertStatsReadAuthorized(req); return require('./logic/model_config').listModels(); },
+                'agent.model.set':   (p) => { if (req.permit !== 'admin') throw jsonrpc.UNAUTHORIZED(); return require('./logic/model_config').setModel(p); },
+                'agent.model.reset': (p) => { if (req.permit !== 'admin') throw jsonrpc.UNAUTHORIZED(); return require('./logic/model_config').resetModel(p); },
                 'ping': () => ({
                     status: 'ok',
                     service: config.serviceName,

@@ -125,7 +125,7 @@ async function decide(params = {}) {
 
     let res;
     try {
-        res = await provider.decide({ instruction, context: context || {}, choices: choiceSet, schema, model: targetModel });
+        res = await provider.decide({ instruction, context: context || {}, choices: choiceSet, schema, confidence_threshold: threshold, model: targetModel });
     } catch (err) {
         // Network/timeout/etc — fail-soft. The system keeps running; a human decides.
         logger.warn(`[decide] provider error → escalate: ${err.message}`);
@@ -149,9 +149,9 @@ async function decide(params = {}) {
         return escalation(`decision "${decision}" not in allowed choices`, res.metadata, confidence);
     }
 
-    // Degradability: a valid-but-low-confidence decision is still returned, but flagged
-    // so the caller routes to a human rather than acting on it.
-    const escalate = confidence < threshold;
+    // Degradability: a valid-but-low-confidence decision (or an upstream peer escalation)
+    // is still returned, but flagged so the caller routes to a human rather than acting on it.
+    const escalate = Boolean(data.escalate) || confidence < threshold;
 
     const out = {
         decision: String(decision),

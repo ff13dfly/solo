@@ -49,15 +49,15 @@ module.exports = (redis, config, { sentinelLogic, relay, assembler, identity, co
     const FULFILLMENT_PROFILE_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 
     function extractFulfillmentAttribution(stream, env) {
+        const isFulfillmentStream = typeof stream === 'string' && stream.startsWith('EVENT:FULFILLMENT:');
+        if (!isFulfillmentStream) return {};
+        if (env && env.source && env.source !== 'fulfillment' && env.source !== 'system.fulfillment') return {};
         let parsed = env && env.payload;
         if (typeof parsed === 'string') {
             try { parsed = JSON.parse(parsed); } catch (_) { parsed = null; }
         }
         if (!parsed || typeof parsed !== 'object') return {};
-        const isFulfillmentStream = typeof stream === 'string' && stream.startsWith('EVENT:FULFILLMENT:');
-        const rawFid = parsed.fulfillmentId
-            || parsed.instanceId
-            || ((isFulfillmentStream || parsed.profileId) ? parsed.id : null);
+        const rawFid = parsed.fulfillmentId || parsed.instanceId || parsed.id || null;
         const rawProf = parsed.profileId || parsed.profile || null;
         const out = {};
         if (typeof rawFid === 'string' && FULFILLMENT_ID_RE.test(rawFid)) {

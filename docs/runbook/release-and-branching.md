@@ -55,7 +55,9 @@ SOLO 分发的不是 git/npm 依赖,而是**一个 `solo.v{ver}.js` bundle + cp 
 SOLO=/path/to/solo; VER=v1.1.0
 cd "$SOLO"
 
-# 1) 工作树干净 + 想发的改动都已 commit(CI 各闸绿:static / hermetic / e2e / portal-tsc / frontend-build)
+# 1) 强制前置审计门禁(v1.3.7+ 稳定期铁律,见 .agents/rules/security-cadence.md):
+#    核查上一 tag 至当前 HEAD 的全部代码改动已完成对抗性代码与安全深审(run-2 六大判据),
+#    确认问题已按 Red→Green 闭环清零,且工作树干净 + CI 各闸全绿(precheck / doc-drift / error-codes / upgrade-path / jest)
 git status --porcelain        # 必须为空
 bash deploy/build.sh          # 顺手验证可 build
 
@@ -99,6 +101,7 @@ git checkout main
 | **library/sample API 只加不改不删** | 消费者 app `require` 它;改签名 = 他们的 app 编译/运行炸 |
 | **introspection 方法不删、公开白名单不缩** | 消费者前端/集成方依赖既有方法面 |
 | **每个 tag 配 CHANGELOG 一条** | 消费者升级前要知道这次带什么、风险多大 |
+| **每次改动与发版前必过对抗性代码与安全审计** | SOLO 已处稳定承载期,无论 minor 还是 patch 发版前均须完成 `run-2` 标准深审并清零缺陷(见 `.agents/rules/security-cadence.md`) |
 | **CI 各闸在发布点必须绿** | release 是生产底座,回归比 main 更不可容忍 |
 | **破坏性改动只进 v2(main 阶段二)** | 把"破"集中到一次大版本,而不是散落毒害 release |
 

@@ -69,23 +69,49 @@ function extractCallbackToken(req) {
         Methods = createLogic(redisClient, config, { relay });
 
         if (config.reapIntervalMs > 0) {
-            reaperTimer = setInterval(() => {
-                Methods.instance.reap({}, { user: 'system:reaper', permit: 'admin' })
-                    .then((res) => {
-                        if (relay && res && Array.isArray(res._tasks)) {
-                            for (const t of res._tasks) {
-                                if (t && t.method) {
-                                    walContext.run({ uid: 'system:reaper', owner: t._owner || null }, () =>
-                                        relay.call(t.method, t.params || {})
-                                    ).catch((e) => logger.warn(`background reap task ${t.method} failed: ${e.message}`));
-                                }
-                            }
+            let reapTickBusy = false;
+            reaperTimer = setInterval(async () => {
+                if (reapTickBusy) return;
+                reapTickBusy = true;
+                try {
+                    const st = relay ? await relay.status() : { hasToken: false };
+                    if (relay && st.hasToken && !st.expired) {
+                        await relay.call('fulfillment.instance.reap', {});
+                    } else {
+                        const res = await Methods.instance.reap({}, { user: 'system:reaper', permit: 'admin' });
+                        if (res && Array.isArray(res._tasks) && res._tasks.length > 0) {
+                            logger.warn(`background reap generated ${res._tasks.length} _tasks while system.fulfillment relay token is unprovisioned`);
                         }
-                    })
-                    .catch((err) => logger.warn(`background stateTtls reap failed: ${err.message}`));
+                    }
+                } catch (err) {
+                    logger.warn(`background stateTtls reap failed: ${err.message}`);
+                } finally {
+                    reapTickBusy = false;
+                }
             }, config.reapIntervalMs);
             if (typeof reaperTimer.unref === 'function') reaperTimer.unref();
             process.once('SIGTERM', () => { if (reaperTimer) clearInterval(reaperTimer); });
+        }
+
+        let delayTimer = null;
+        let delayTickBusy = false;
+        if (config.delayTickMs > 0) {
+            delayTimer = setInterval(async () => {
+                if (delayTickBusy) return;
+                delayTickBusy = true;
+                try {
+                    const st = relay ? await relay.status() : { hasToken: false };
+                    if (relay && st.hasToken && !st.expired) {
+                        await relay.call('fulfillment.instance.flush', {});
+                    }
+                } catch (err) {
+                    logger.warn(`background delayed-action flush failed: ${err.message}`);
+                } finally {
+                    delayTickBusy = false;
+                }
+            }, config.delayTickMs);
+            if (typeof delayTimer.unref === 'function') delayTimer.unref();
+            process.once('SIGTERM', () => { if (delayTimer) clearInterval(delayTimer); });
         }
 
         app.listen(config.port, bindAddr('fulfillment'), () => {
@@ -115,6 +141,7 @@ app.post('/jsonrpc', authHandlers.middleware, async (req, res) => {
 
         try {
             const isAdmin = req.permit === 'admin';
+            const isSystemFulfillment = req.user === 'system.fulfillment' && !(req.constraints && req.constraints.$owner);
 
             const handlers = {
                 // Infrastructure
@@ -138,7 +165,8 @@ app.post('/jsonrpc', authHandlers.middleware, async (req, res) => {
                 'fulfillment.instance.hold':        (p) => Methods.instance.hold(p, req),
                 'fulfillment.instance.suspend':     (p) => Methods.instance.suspend(p, req),
                 'fulfillment.instance.resume':      (p) => Methods.instance.resume(p, req),
-                'fulfillment.instance.reap':        (p) => { if (!isAdmin) throw jsonrpc.UNAUTHORIZED(); return Methods.instance.reap(p, req); },
+                'fulfillment.instance.reap':        (p) => { if (!isAdmin && !isSystemFulfillment) throw jsonrpc.UNAUTHORIZED(); return Methods.instance.reap(p, req); },
+                'fulfillment.instance.flush':       (p) => { if (!isAdmin && !isSystemFulfillment) throw jsonrpc.UNAUTHORIZED(); return Methods.instance.flush(p, req); },
                 'fulfillment.instance.token.issue': (p) => Methods.instance.token.issue(p, req),
                 'fulfillment.instance.callback':    (p) => { req.callbackToken = extractCallbackToken(req); return Methods.instance.callback(p, req); },
                 'fulfillment.instance.override':    (p) => Methods.instance.override(p, req),

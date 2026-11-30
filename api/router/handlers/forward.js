@@ -38,6 +38,7 @@ async function forwardRequest({
     traceCtx = null
 }) {
     // Generate Level 3 Auth Payload
+    const { fulfillmentId: _dropFid, profileId: _dropPid, ...safeSessionMeta } = sessionUser.meta || {};
     const authPayload = {
         iss: 'router',
         iat: Date.now(),
@@ -45,7 +46,7 @@ async function forwardRequest({
         permit: isAdmin ? 'admin' : 'user',
         constraints: sessionUser.permit?.constraints || {},
         meta: {
-            ...(sessionUser.meta || {}),
+            ...safeSessionMeta,
             // Chain correlation (handlers/trace.js): services read req.meta.trace /
             // req.meta.depth (and optional fulfillmentId / profileId) and thread them
             // through walContext → WAL rows, relay calls, and AI usage ledgers.

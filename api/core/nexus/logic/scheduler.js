@@ -1,26 +1,13 @@
 /**
  * Nexus time-driven scheduler (event.md §6.2, decision D6).
  *
- * Runs as a same-process setInterval loop alongside the existing stream
- * consumer. On each tick it atomically pops due schedule entries from a
- * Redis zset and executes their declared action:
- *
- *   run_command  → lPush run-command to ORCHESTRATOR:RUNQ:PENDING
- *                  (both services share the same Redis; no Router round-trip)
- *   emit_event   → relay.call('event.emit', ...) via Router
- *                  (gracefully fails until Router gains event.emit support)
- *
- * Idempotency: each fired entry gets trigger_id = '{schedule_id}:{fire_at}'
- * so that deduplication is possible end-to-end (event.md §6.2).
- *
- * Multi-instance safety: ZPOPMIN is atomic — only one nexus instance claims
- * each entry. Future entries accidentally popped (score > now) are re-added.
- *
- * Recurrence: if recurrence_ms is set, next fire_at = fired_at + recurrence_ms
- * and the entry is re-added to the zset. null = one-shot (no re-add).
+ * Supports both fixed-step `recurrence_ms` and 5-field calendar `cron` + IANA `timezone`,
+ * plus `active_window` blackout guards and `misfire_policy` ('fire_once_within_window' | 'skip_to_next').
  */
 const crypto = require('crypto');
 const { createLogger } = require('../../../library/logger');
+const clock = require('../../../library/clock');
+const cronLib = require('./cron');
 
 // toFix §6.2② — stable event_id for emitted slot events. Must satisfy the
 // Router's EVENT_ID_RE (/^[A-Za-z0-9_-]{8,64}$/): squash other chars, clamp, pad.
@@ -49,26 +36,19 @@ module.exports = (redis, { config, relay, control = null }) => {
                 input:         action.input || {},
                 triggerSource: `cron:${schedule_id}`,
                 triggerId,
-                enqueuedAt:    Date.now(),
+                enqueuedAt:    clock.now(),
                 attempts:      0,
             });
             await redis.lPush(R.orchRunQueuePending, cmd);
             logger.info('scheduler.run_command', { schedule_id, workflowId: action.workflow_id, triggerId });
 
         } else if (action.kind === 'emit_event') {
-            // Provenance lives in the envelope `actor` field (= cron:{schedule_id}),
-            // NOT smuggled into payload. Router honours this actor via trustEventActor.
-            // payload stays purely the user-defined business data. A failure here
-            // PROPAGATES (event.emit is live) — the tick handles it (recurring survives,
-            // see below); the old "not yet in Router" swallow hid real registry blocks.
             await relay.call('event.emit', {
-                stream:  action.stream,
-                type:    action.type,
-                actor:   `cron:${schedule_id}`,
-                // toFix §6.2② — stable per-slot identity: a retried/re-fired slot
-                // re-sends the SAME id, so Router EVENT:DEDUP suppresses the duplicate.
+                stream:   action.stream,
+                type:     action.type,
+                actor:    `cron:${schedule_id}`,
                 event_id: stableEventId(`sch-${schedule_id}-${firedAt}`),
-                payload: action.payload || {},
+                payload:  action.payload || {},
             });
             logger.info('scheduler.emit_event', { schedule_id, stream: action.stream, triggerId });
         } else if (action.kind === 'call_method') {
@@ -86,18 +66,19 @@ module.exports = (redis, { config, relay, control = null }) => {
 
     // ── One tick ───────────────────────────────────────────────────────────────
 
-    // Pop up to 100 lowest-score entries, process due ones, re-add future ones.
-    // Exposed for testing (call tick() directly without starting the interval).
-    async function tick(now = Date.now()) {
-        // Runtime pause: skip firing due tasks (degrade to manual). Guards both the
-        // interval loop and any direct tick() call. Schedule CRUD RPCs keep working.
+    async function tick(now = clock.now()) {
         if (control && await control.isPaused()) return 0;
-        // node-redis v5: zPopMin(key) pops a single member and returns ONE object
-        // (not an array); the count form is zPopMinCount(key, count). Calling
-        // zPopMin(key, 100) silently returned a single {value,score}, so the loop
-        // below threw "items is not iterable" every tick and the scheduler never
-        // fired. (Regression from the node-redis v5 upgrade; caught by e2e suite 51.)
-        const items = await redis.zPopMinCount(R.scheduleZset, 100);
+        let items;
+        let usedDueRange = false;
+        if (typeof redis.zRangeWithScores === 'function') {
+            items = await redis.zRangeWithScores(R.scheduleZset, 0, now, {
+                BY: 'SCORE',
+                LIMIT: { offset: 0, count: 100 },
+            });
+            usedDueRange = true;
+        } else {
+            items = await redis.zPopMinCount(R.scheduleZset, 100);
+        }
         if (!items || items.length === 0) return 0;
 
         const future = [];
@@ -105,9 +86,12 @@ module.exports = (redis, { config, relay, control = null }) => {
 
         for (const { value: scheduleId, score: firedAt } of items) {
             if (firedAt > now) {
-                // Not due yet — re-add immediately (no side effects).
-                future.push({ score: firedAt, value: scheduleId });
+                if (!usedDueRange) future.push({ score: firedAt, value: scheduleId });
                 continue;
+            }
+            if (usedDueRange && typeof redis.zRem === 'function') {
+                const claimed = await redis.zRem(R.scheduleZset, scheduleId);
+                if (!claimed) continue;
             }
 
             try {
@@ -118,13 +102,42 @@ module.exports = (redis, { config, relay, control = null }) => {
                 }
                 if (!def.enabled) {
                     logger.debug('scheduler.skip.disabled', { scheduleId });
-                    // Don't re-add: disabled entries stay off the zset.
                     continue;
                 }
 
-                // Action failure must NOT kill a recurring schedule — a single bad fire
-                // (e.g. a transient event.emit error) is logged, but the SCHEDULE survives
-                // and the next occurrence is still enqueued below (cron semantics).
+                const isRecurring = Boolean(def.cron || (typeof def.recurrence_ms === 'number' && def.recurrence_ms > 0));
+                const misfirePolicy = def.misfire_policy || 'fire_once_within_window';
+                const misfireThreshold = typeof def.misfire_threshold_ms === 'number' && def.misfire_threshold_ms > 0
+                    ? def.misfire_threshold_ms
+                    : cronLib.DEFAULT_MISFIRE_THRESHOLD_MS;
+
+                // 1) Misfire skip check ('skip_to_next')
+                if (misfirePolicy === 'skip_to_next' && (now - firedAt) > misfireThreshold) {
+                    if (isRecurring) {
+                        const nextFireAt = cronLib.computeNextFutureFireAt({ ...def, fire_at: firedAt }, now);
+                        def.fire_at = nextFireAt;
+                        await redis.json.set(`${R.scheduleDefPrefix}${scheduleId}`, '$', def);
+                        await redis.zAdd(R.scheduleZset, { score: nextFireAt, value: scheduleId });
+                        logger.info('scheduler.skipped_misfire', { scheduleId, missedFireAt: firedAt, nextFireAt });
+                    } else {
+                        logger.info('scheduler.skipped_misfire.oneshot', { scheduleId, missedFireAt: firedAt });
+                    }
+                    continue;
+                }
+
+                // 2) Active window blackout guard ('active_window')
+                if (def.active_window && !cronLib.isWithinActiveWindow(now, def.active_window, def.timezone)) {
+                    const nextFireAt = isRecurring
+                        ? cronLib.computeNextFutureFireAt({ ...def, fire_at: firedAt }, now)
+                        : cronLib.nextActiveWindowStart(now, def.active_window, def.timezone);
+                    def.fire_at = nextFireAt;
+                    await redis.json.set(`${R.scheduleDefPrefix}${scheduleId}`, '$', def);
+                    await redis.zAdd(R.scheduleZset, { score: nextFireAt, value: scheduleId });
+                    logger.info('scheduler.deferred_outside_window', { scheduleId, deferredFrom: now, nextFireAt });
+                    continue;
+                }
+
+                // 3) Execute at most ONCE for this due slot / outage recovery
                 let actionError = null;
                 try {
                     await executeAction(def, firedAt);
@@ -136,27 +149,22 @@ module.exports = (redis, { config, relay, control = null }) => {
 
                 def.last_fired_at = now;
 
-                if (def.recurrence_ms != null) {
-                    // Recurring: compute next fire_at and re-enqueue (even if this fire failed).
-                    const nextFireAt = firedAt + def.recurrence_ms;
+                if (isRecurring) {
+                    // Always advance strictly past `now` (prevents multi-slot catch-up storms and eliminates cron drift)
+                    const nextFireAt = cronLib.computeNextFutureFireAt({ ...def, fire_at: firedAt }, now);
                     def.fire_at = nextFireAt;
                     await redis.json.set(`${R.scheduleDefPrefix}${scheduleId}`, '$', def);
                     await redis.zAdd(R.scheduleZset, { score: nextFireAt, value: scheduleId });
                     logger.info('scheduler.rescheduled', { scheduleId, nextFireAt, afterError: !!actionError });
                 } else {
-                    // One-shot: persist last_fired_at, no re-enqueue (a failed one-shot is
-                    // not retried — the operator re-creates it).
                     await redis.json.set(`${R.scheduleDefPrefix}${scheduleId}`, '$', def);
                     logger.info('scheduler.fired.oneshot', { scheduleId, firedAt, afterError: !!actionError });
                 }
             } catch (err) {
-                // Infrastructure failure (def read / json.set / zAdd) — NOT the action.
-                // Don't re-add on an infra error (avoid double-fire); surface for ops.
                 logger.error(`scheduler.entry.failed ${scheduleId}:`, err.message);
             }
         }
 
-        // Re-add future entries that were popped but aren't due yet.
         for (const item of future) {
             await redis.zAdd(R.scheduleZset, item);
         }

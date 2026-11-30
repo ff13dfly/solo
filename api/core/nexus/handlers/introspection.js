@@ -266,91 +266,103 @@ const methods = [
         ai: false
     },
 
-    // event.md §6.2 — schedule CRUD (admin, nexus management area)
+    // event.md §6.2 — schedule CRUD (admin or namespace-scoped service bot)
     {
         name: 'nexus.schedule.create',
         params: [
-            { name: 'schedule_id',   type: 'string',  required: true, maxLength: 64, pattern: 'id' },
-            { name: 'fire_at',       type: 'number',  required: true },
-            { name: 'recurrence_ms', type: 'number',  required: false },
-            { name: 'action',        type: 'object',  required: true },
-            { name: 'enabled',       type: 'boolean', required: false },
-            { name: 'owner',         type: 'string',  required: false, maxLength: 64, pattern: 'id' }
+            { name: 'schedule_id',    type: 'string',  required: true,  maxLength: 128 },
+            { name: 'fire_at',        type: 'number',  required: false, description: 'Epoch ms for first trigger; optional when cron is provided (auto-computed)' },
+            { name: 'recurrence_ms',  type: 'number',  required: false },
+            { name: 'cron',           type: 'string',  required: false, maxLength: 128, description: '5-field calendar cron expression (min hour dom month dow)' },
+            { name: 'timezone',       type: 'string',  required: false, maxLength: 64,  description: 'IANA timezone (defaults to Asia/Shanghai when cron is set)' },
+            { name: 'misfire_policy', type: 'string',  required: false, maxLength: 32,  description: 'fire_once_within_window (default) | skip_to_next' },
+            { name: 'active_window',  type: 'object',  required: false, description: '{ start: "HH:mm", end: "HH:mm", timezone? }' },
+            { name: 'action',         type: 'object',  required: true },
+            { name: 'enabled',        type: 'boolean', required: false },
+            { name: 'owner',          type: 'string',  required: false, maxLength: 64 }
         ],
         returns: ['schedule_id', 'fire_at', 'recurrence_ms', 'action', 'enabled'],
-        // Handler returns the full def. recurrence_ms/owner/last_fired_at are nullable
-        // but always present as keys on the create path.
         returns_schema: [
-            { name: 'schedule_id',   type: 'string',  required: true },
-            { name: 'fire_at',       type: 'number',  required: true },
-            { name: 'action',        type: 'object',  required: true },
-            { name: 'enabled',       type: 'boolean', required: true },
-            { name: 'created_at',    type: 'number',  required: true },
-            { name: 'recurrence_ms', type: 'number'  },  // null = one-shot
-            { name: 'owner',         type: 'string'  },  // nullable
-            { name: 'last_fired_at', type: 'number'  },  // null until first fire
+            { name: 'schedule_id',    type: 'string',  required: true },
+            { name: 'fire_at',        type: 'number',  required: true },
+            { name: 'action',         type: 'object',  required: true },
+            { name: 'enabled',        type: 'boolean', required: true },
+            { name: 'created_at',     type: 'number',  required: true },
+            { name: 'recurrence_ms',  type: 'number'  },
+            { name: 'cron',           type: 'string'  },
+            { name: 'timezone',       type: 'string'  },
+            { name: 'misfire_policy', type: 'string'  },
+            { name: 'active_window',  type: 'object'  },
+            { name: 'owner',          type: 'string'  },
+            { name: 'last_fired_at',  type: 'number'  },
         ],
-        description: 'Create a schedule entry (admin)',
+        description: 'Create a schedule entry (supports fixed recurrence_ms or calendar cron + timezone + active_window)',
         ai: false
     },
     {
         name: 'nexus.schedule.get',
-        params: [{ name: 'schedule_id', type: 'string', required: true, maxLength: 64, pattern: 'id' }],
+        params: [{ name: 'schedule_id', type: 'string', required: true, maxLength: 128 }],
         returns: ['schedule_id', 'fire_at', 'recurrence_ms', 'action', 'enabled', 'last_fired_at'],
-        // Same persisted def as create returns (RedisJSON read-back).
         returns_schema: [
-            { name: 'schedule_id',   type: 'string',  required: true },
-            { name: 'fire_at',       type: 'number',  required: true },
-            { name: 'action',        type: 'object',  required: true },
-            { name: 'enabled',       type: 'boolean', required: true },
-            { name: 'created_at',    type: 'number',  required: true },
-            { name: 'recurrence_ms', type: 'number'  },
-            { name: 'owner',         type: 'string'  },
-            { name: 'last_fired_at', type: 'number'  },
+            { name: 'schedule_id',    type: 'string',  required: true },
+            { name: 'fire_at',        type: 'number',  required: true },
+            { name: 'action',         type: 'object',  required: true },
+            { name: 'enabled',        type: 'boolean', required: true },
+            { name: 'created_at',     type: 'number',  required: true },
+            { name: 'recurrence_ms',  type: 'number'  },
+            { name: 'cron',           type: 'string'  },
+            { name: 'timezone',       type: 'string'  },
+            { name: 'misfire_policy', type: 'string'  },
+            { name: 'active_window',  type: 'object'  },
+            { name: 'owner',          type: 'string'  },
+            { name: 'last_fired_at',  type: 'number'  },
         ],
-        description: 'Get a schedule entry by ID (admin)',
+        description: 'Get a schedule entry by ID',
         ai: false
     },
     {
         name: 'nexus.schedule.list',
         params: [],
-        // Handler returns a BARE ARRAY of schedule defs (sorted by fire_at) — NOT { items }.
-        // The flat-key `returns` dialect can't express a top-level array, so no object-key
-        // contract is declared. (Separately: portal AutomationControl reads `.items` off this
-        // and silently gets 0 — a frontend bug tracked apart from this declaration fix.)
-        description: 'List all schedule entries sorted by next fire_at (admin); returns a bare array',
+        description: 'List all schedule entries sorted by next fire_at; returns a bare array',
         ai: false
     },
     {
         name: 'nexus.schedule.update',
         params: [
-            { name: 'schedule_id',   type: 'string',  required: true, maxLength: 64, pattern: 'id' },
-            { name: 'fire_at',       type: 'number',  required: false },
-            { name: 'recurrence_ms', type: 'number',  required: false },
-            { name: 'action',        type: 'object',  required: false },
-            { name: 'enabled',       type: 'boolean', required: false }
+            { name: 'schedule_id',    type: 'string',  required: true,  maxLength: 128 },
+            { name: 'fire_at',        type: 'number',  required: false },
+            { name: 'recurrence_ms',  type: 'number',  required: false },
+            { name: 'cron',           type: 'string',  required: false, maxLength: 128 },
+            { name: 'timezone',       type: 'string',  required: false, maxLength: 64 },
+            { name: 'misfire_policy', type: 'string',  required: false, maxLength: 32 },
+            { name: 'active_window',  type: 'object',  required: false },
+            { name: 'action',         type: 'object',  required: false },
+            { name: 'enabled',        type: 'boolean', required: false }
         ],
         returns: ['schedule_id', 'fire_at', 'recurrence_ms', 'action', 'enabled'],
-        // Returns { ...existing, ...changes, schedule_id, created_at } — the full def again.
         returns_schema: [
-            { name: 'schedule_id',   type: 'string',  required: true },
-            { name: 'fire_at',       type: 'number',  required: true },
-            { name: 'action',        type: 'object',  required: true },
-            { name: 'enabled',       type: 'boolean', required: true },
-            { name: 'created_at',    type: 'number',  required: true },
-            { name: 'recurrence_ms', type: 'number'  },
-            { name: 'owner',         type: 'string'  },
-            { name: 'last_fired_at', type: 'number'  },
+            { name: 'schedule_id',    type: 'string',  required: true },
+            { name: 'fire_at',        type: 'number',  required: true },
+            { name: 'action',         type: 'object',  required: true },
+            { name: 'enabled',        type: 'boolean', required: true },
+            { name: 'created_at',     type: 'number',  required: true },
+            { name: 'recurrence_ms',  type: 'number'  },
+            { name: 'cron',           type: 'string'  },
+            { name: 'timezone',       type: 'string'  },
+            { name: 'misfire_policy', type: 'string'  },
+            { name: 'active_window',  type: 'object'  },
+            { name: 'owner',          type: 'string'  },
+            { name: 'last_fired_at',  type: 'number'  },
         ],
-        description: 'Update a schedule entry (admin)',
+        description: 'Update a schedule entry (auto-recomputes next fire_at when cron/timezone/active_window changes)',
         ai: false
     },
     {
         name: 'nexus.schedule.delete',
-        params: [{ name: 'schedule_id', type: 'string', required: true, maxLength: 64, pattern: 'id' }],
+        params: [{ name: 'schedule_id', type: 'string', required: true, maxLength: 128 }],
         returns: ['ok'],
         returns_schema: [{ name: 'ok', type: 'boolean', required: true }],
-        description: 'Delete a schedule entry (admin)',
+        description: 'Delete a schedule entry',
         ai: false
     },
 

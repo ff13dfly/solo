@@ -34,6 +34,9 @@
  */
 
 const { checkPickPath } = require('../../../library/contract');
+const clock = require('../../../library/clock');
+
+const MAX_ACTION_DELAY_MS = 7 * 24 * 60 * 60 * 1000;
 
 const META_VAR_PREFIX = 'instance.meta.';
 const ALLOWED_EVIDENCE_KEYS = new Set(['requiredFields', 'rejectMasked', 'rejectLoopbackUrls', 'minRows', 'minBytes']);
@@ -213,6 +216,40 @@ function lintProfile(profile, methodIndex = {}, options = {}) {
                 errors.push(`${pname}: transition '${t.event || '?'}' has a task action with no method`);
                 continue;
             }
+            if (a.delayMs !== undefined) {
+                if (typeof a.delayMs === 'number') {
+                    if (!Number.isFinite(a.delayMs) || !Number.isInteger(a.delayMs) || a.delayMs < 0 || a.delayMs > MAX_ACTION_DELAY_MS) {
+                        errors.push(`${pname}: transition '${t.event || '?'}' action '${a.method}' delayMs must be an integer in [0, ${MAX_ACTION_DELAY_MS}]`);
+                    }
+                } else if (a.delayMs && typeof a.delayMs === 'object' && !Array.isArray(a.delayMs)) {
+                    for (const dv of metaVarsInCondition(a.delayMs)) {
+                        if (!fieldKeys.has(dv)) {
+                            warnings.push(`${pname}: transition '${t.event || '?'}' action '${a.method}' delayMs references instance.meta.${dv} with no declared meta_field`);
+                        }
+                    }
+                } else {
+                    errors.push(`${pname}: transition '${t.event || '?'}' action '${a.method}' delayMs must be a non-negative integer or JsonLogic object`);
+                }
+            }
+            if (a.notBefore !== undefined) {
+                if (typeof a.notBefore === 'number') {
+                    if (!Number.isFinite(a.notBefore) || a.notBefore <= 0) {
+                        errors.push(`${pname}: transition '${t.event || '?'}' action '${a.method}' notBefore must be a positive timestamp`);
+                    }
+                } else if (typeof a.notBefore === 'string') {
+                    if (clock.toMsOr(a.notBefore, null) === null) {
+                        errors.push(`${pname}: transition '${t.event || '?'}' action '${a.method}' notBefore '${a.notBefore}' is not a valid timestamp`);
+                    }
+                } else if (a.notBefore && typeof a.notBefore === 'object' && !Array.isArray(a.notBefore)) {
+                    for (const nv of metaVarsInCondition(a.notBefore)) {
+                        if (!fieldKeys.has(nv)) {
+                            warnings.push(`${pname}: transition '${t.event || '?'}' action '${a.method}' notBefore references instance.meta.${nv} with no declared meta_field`);
+                        }
+                    }
+                } else {
+                    errors.push(`${pname}: transition '${t.event || '?'}' action '${a.method}' notBefore must be a timestamp or JsonLogic object`);
+                }
+            }
             if (isPeerCallback) {
                 if ((!a.peer || typeof a.peer !== 'string' || !a.peer.trim()) && (!a.endpoint || typeof a.endpoint !== 'string' || !a.endpoint.trim())) {
                     errors.push(`${pname}: transition '${t.event || '?'}' peer_rpc_with_callback action '${a.method}' is missing a valid 'peer' or 'endpoint'`);
@@ -233,6 +270,11 @@ function lintProfile(profile, methodIndex = {}, options = {}) {
                 if (a.paramsFromMeta && typeof a.paramsFromMeta === 'string' && !fieldKeys.has(a.paramsFromMeta)) {
                     warnings.push(`${pname}: transition '${t.event || '?'}' peer_rpc_with_callback '${a.method}' reads paramsFromMeta '${a.paramsFromMeta}' with no declared meta_field — ensure it is populated in instance.meta`);
                 }
+                if (a.callbackUrl !== undefined) {
+                    if (typeof a.callbackUrl !== 'string' || !/^https?:\/\/\S+$/i.test(a.callbackUrl.trim())) {
+                        errors.push(`${pname}: transition '${t.event || '?'}' peer_rpc_with_callback action '${a.method}' callbackUrl must be a valid http(s) URL`);
+                    }
+                }
                 if (a.resultMetaKey !== undefined) {
                     if (typeof a.resultMetaKey !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(a.resultMetaKey) || /^callback_?token$/i.test(a.resultMetaKey)) {
                         errors.push(`${pname}: transition '${t.event || '?'}' peer_rpc_with_callback action '${a.method}' has invalid resultMetaKey '${String(a.resultMetaKey)}'`);
@@ -246,6 +288,8 @@ function lintProfile(profile, methodIndex = {}, options = {}) {
                             const errEv = a.onError.event;
                             if (typeof errEv !== 'string' || !errEv.trim()) {
                                 errors.push(`${pname}: transition '${t.event || '?'}' peer_rpc_with_callback action '${a.method}' onError.event must be a non-empty string`);
+                            } else if (errEv === 'suspend' && (t.to === 'COMPLETED' || t.to === 'CANCELLED')) {
+                                errors.push(`${pname}: transition '${t.event || '?'}' peer_rpc_with_callback action '${a.method}' cannot use onError.event 'suspend' when target state is terminal '${t.to}'`);
                             } else if (errEv !== 'suspend' && !transitions.some((tr) => tr && tr.event === errEv && (tr.from === t.to || tr.from === '*'))) {
                                 errors.push(`${pname}: transition '${t.event || '?'}' peer_rpc_with_callback action '${a.method}' onError.event '${errEv}' is not defined from target state '${t.to}'`);
                             }
@@ -304,7 +348,7 @@ function lintProfile(profile, methodIndex = {}, options = {}) {
         const allowSet = allow instanceof Set ? allow : new Set(Array.isArray(allow) ? allow : []);
         for (const t of transitions) {
             for (const a of (Array.isArray(t && t.actions) ? t.actions : [])) {
-                if (!a || a.type === 'workflow' || a.kind === 'peer_rpc_with_callback' || a.type === 'peer_rpc_with_callback') continue;
+                if (!a || a.type === 'workflow') continue;
                 if (typeof a.method === 'string' && a.method && !allowSet.has(a.method)) {
                     errors.push(`${pname}: transition '${t.event || '?'}' action '${a.method}' is not in the allowed-action policy`);
                 }

@@ -31,9 +31,11 @@ function isReservedAnchorSyntax(anchor) {
     if (typeof anchor !== 'string') return true;
     const trimmed = anchor.trim();
     if (!trimmed) return true;
-    return trimmed.startsWith(BOT_UID_PREFIX)
+    const low = trimmed.toLowerCase();
+    return low.startsWith(BOT_UID_PREFIX)
+        || low.startsWith('bot.')
         || trimmed.includes(':')
-        || RESERVED_ANCHORS.has(trimmed.toLowerCase());
+        || RESERVED_ANCHORS.has(low);
 }
 
 /** Syntax, plus an internal account / admin account / destroyed account holding this id as its uid. */

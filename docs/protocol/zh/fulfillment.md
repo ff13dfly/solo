@@ -221,6 +221,7 @@
 | `service` | 目标服务名（须在 Router `setting.task` 白名单中授权 `allowFrom: ['fulfillment']`） |
 | `method` | RPC 方法名（可写短名 `inbox.send` 或全名 `notification.inbox.send`） |
 | `params` | 调用参数，支持 JsonLogic 变量注入（`var`、`cat`、`+`） |
+| `delayMs` / `notBefore` | 可选（同时适用于 `type: "task"` 与 `kind: "peer_rpc_with_callback"`）。`delayMs` 支持 `0..7d` 毫秒常量或 JsonLogic 表达式（如 `{ "var": "instance.meta.cooldownMs" }`），`notBefore` 支持绝对时间戳或 JsonLogic 表达式（如推迟至次日 `08:05 CST` 开窗执行）。当有效延迟 `> 0` 时，动作进入持久化 `FULFILLMENT:DELAYED` 有序集并绑定当前 `transition_id`：冷却期间若实例被 `cancel`、`suspend` 或推进至下一跳，到期时自动静默丢弃（零孤儿回调）；`stateTtls` 超时扫描（`reap`）自动豁免合法延迟等待期并以实际发射时刻起算 `ttlMs` |
 
 **`kind: "peer_rpc_with_callback"` 专属字段：**
 

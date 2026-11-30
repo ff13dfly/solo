@@ -66,7 +66,7 @@ class SoloPeerProvider {
     }
 
     _decorateMetadata(res, downstreamModel, method) {
-        if (method) {
+        if (method && res && res.success !== false) {
             this._logPeerUsage(method, downstreamModel, res);
         }
         if (!res || typeof res !== 'object') return res;
@@ -86,7 +86,7 @@ class SoloPeerProvider {
         const res = await this.peerRelay.call('agent.chat', {
             ...params,
             model: downstreamModel,
-        });
+        }, { propagateHop: true });
         return this._decorateMetadata(res, downstreamModel, 'agent.chat');
     }
 
@@ -95,7 +95,7 @@ class SoloPeerProvider {
         const res = await this.peerRelay.call('agent.text.parse', {
             ...params,
             model: downstreamModel,
-        });
+        }, { propagateHop: true });
         return this._decorateMetadata(res, downstreamModel, 'agent.text.parse');
     }
 
@@ -104,7 +104,7 @@ class SoloPeerProvider {
         const res = await this.peerRelay.call('agent.text.translate', {
             ...params,
             model: downstreamModel,
-        });
+        }, { propagateHop: true });
         return this._decorateMetadata(res, downstreamModel, 'agent.text.translate');
     }
 
@@ -113,7 +113,7 @@ class SoloPeerProvider {
         const res = await this.peerRelay.call('agent.image.parse', {
             ...params,
             model: downstreamModel,
-        });
+        }, { propagateHop: true });
         return this._decorateMetadata(res, downstreamModel, 'agent.image.parse');
     }
 
@@ -123,7 +123,7 @@ class SoloPeerProvider {
             ...params,
             mode: 'product',
             model: downstreamModel,
-        });
+        }, { propagateHop: true });
         return this._decorateMetadata(res, downstreamModel, 'agent.image.parse');
     }
 
@@ -132,7 +132,7 @@ class SoloPeerProvider {
         const res = await this.peerRelay.call('agent.image.classify', {
             ...params,
             model: downstreamModel,
-        });
+        }, { propagateHop: true });
         return this._decorateMetadata(res, downstreamModel, 'agent.image.classify');
     }
 
@@ -141,8 +141,10 @@ class SoloPeerProvider {
         const res = await this.peerRelay.call('agent.label.scan', {
             ...params,
             model: downstreamModel,
-        });
-        this._logPeerUsage('agent.label.scan', downstreamModel, res);
+        }, { propagateHop: true });
+        if (res && res.success !== false) {
+            this._logPeerUsage('agent.label.scan', downstreamModel, res);
+        }
         return res;
     }
 
@@ -150,17 +152,19 @@ class SoloPeerProvider {
      * decide — delegates `agent.decide` to the remote SOLO peer and adapts the
      * response back into the provider contract expected by local `logic/decide.js`.
      */
-    async decide({ instruction, context, choices, schema, model, threshold }) {
+    async decide({ instruction, context, choices, schema, model, threshold, confidence_threshold, risk_tolerance }) {
         const downstreamModel = this.resolveDownstreamModel(model);
+        const effThreshold = confidence_threshold !== undefined ? confidence_threshold : threshold;
         try {
             const res = await this.peerRelay.call('agent.decide', {
                 instruction,
                 context,
                 choices,
                 schema,
-                threshold,
+                ...(effThreshold !== undefined ? { confidence_threshold: effThreshold } : {}),
+                ...(risk_tolerance !== undefined ? { risk_tolerance } : {}),
                 model: downstreamModel,
-            });
+            }, { propagateHop: true });
             if (!res || typeof res !== 'object') {
                 return {
                     success: false,
@@ -169,7 +173,7 @@ class SoloPeerProvider {
                 };
             }
             this._logPeerUsage('agent.decide', downstreamModel, res);
-            if (res.escalate && res.decision === null) {
+            if (res.escalate && (res.decision === null || res.decision === undefined)) {
                 return {
                     success: false,
                     error: res.reason || 'Remote peer escalated decision',
@@ -186,6 +190,7 @@ class SoloPeerProvider {
                     decision: res.decision,
                     confidence: res.confidence,
                     reason: res.reason,
+                    ...(res.escalate ? { escalate: true } : {}),
                     ...(res.fields ? { fields: res.fields } : {}),
                 },
                 metadata: {
@@ -218,7 +223,7 @@ class SoloPeerProvider {
             current_params: currentParams,
             missing_fields: missingFields,
             model: downstreamModel,
-        });
+        }, { propagateHop: true });
         return this._decorateMetadata(res, downstreamModel, 'agent.focus');
     }
 }

@@ -45,8 +45,10 @@ const INSTANCE_BASE = [
     { name: 'history',          type: 'array',   required: true },
     { name: 'prevState',        type: 'string' },                   // null at create; set after a transition
     { name: 'createdBy',        type: 'string' },                   // req.user || null
-    { name: 'pending_callbacks', type: 'array' },                   // [] at create; populated by instance.token.issue
-    { name: 'suspension',       type: 'object' },                   // populated while suspended in ASSIST_REQUIRED; null/absent otherwise
+    { name: 'pending_callbacks',       type: 'array' },            // [] at create; populated by instance.token.issue
+    { name: 'pending_delayed_actions', type: 'array' },            // populated when transition actions declare delayMs / notBefore > 0
+    { name: 'lastDelayedAction',       type: 'object' },           // { transitionId, firedAt } stamped when flush dispatches a delayed action
+    { name: 'suspension',              type: 'object' },           // populated while suspended in ASSIST_REQUIRED; null/absent otherwise
     { name: 'deduplicated',     type: 'boolean' },                  // true when create({ idempotent: true }) replays existing instance
     { name: 'updatedAt',        type: 'number' },                   // only stamped by instance.update()
     { name: 'updatedBy',        type: 'string' },                   // req.user || null; only stamped by instance.update()
@@ -199,6 +201,22 @@ const methods = [
             { name: 'skipped', type: 'array',   required: true },
             { name: 'dryRun',  type: 'boolean', required: true },
             { name: '_tasks',  type: 'array',   required: true },
+        ],
+        ai: false
+    },
+    {
+        name: 'fulfillment.instance.flush',
+        params: [
+            { name: 'limit',  type: 'number',  required: false, description: 'Max due delayed actions to dispatch in one sweep (default 50, max 500)' },
+            { name: 'dryRun', type: 'boolean', required: false, description: 'When true, reports due delayed actions without mutating state or dispatching' }
+        ],
+        description: 'Admin/background worker: dispatch due declarative delayed transition actions (delayMs / notBefore) bound to their expectedTransitionId.',
+        returns_schema: [
+            { name: 'due',      type: 'number',  required: true },
+            { name: 'executed', type: 'number',  required: true },
+            { name: 'dropped',  type: 'number',  required: true },
+            { name: 'dryRun',   type: 'boolean', required: true },
+            { name: '_tasks',   type: 'array',   required: true },
         ],
         ai: false
     },

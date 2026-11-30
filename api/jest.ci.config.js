@@ -179,5 +179,12 @@ module.exports = {
         '<rootDir>/library/tests/feedback-v133-convergence.test.js',
         // 出站分层、core/agent 原生 OllamaProvider 与跨栈 peer-relay 回归套件（2026-11-12）
         '<rootDir>/library/tests/outbound-peer-ollama.test.js',
+        // v1.3.6–v1.3.7 增量能力与对抗性安全深审纯内存回归套件（2026-11-30）
+        '<rootDir>/apps/fulfillment/tests/peer-dispatch-enhancements.test.js',
+        '<rootDir>/apps/fulfillment/tests/delayed-actions.test.js',
+        '<rootDir>/core/nexus/tests/cron-schedule.test.js',
+        '<rootDir>/tests/unit/doctor-manifest.test.js',
+        '<rootDir>/tests/unit/agent-fulfillment-metering.test.js',
+        '<rootDir>/tests/unit/security-run2-v137.test.js',
     ],
 };

@@ -232,6 +232,7 @@ function createRelay(options) {
 
     // ── ROUTER RPC ───────────────────────────────────────────────────────────
 
+    const TRACE_ID_RE = /^[A-Za-z0-9_-]{4,64}$/;
     const FULFILLMENT_ID_RE = /^[A-Za-z0-9_:-]{1,64}$/;
     const FULFILLMENT_PROFILE_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 
@@ -251,11 +252,11 @@ function createRelay(options) {
             const traceHeaders = {};
             const store = walContext.getStore();
             const effTrace = (callOpts && callOpts.trace) || (store && store.trace) || null;
-            if (effTrace) {
+            if (typeof effTrace === 'string' && TRACE_ID_RE.test(effTrace)) {
                 const effDepth = (callOpts && Number.isFinite(callOpts.depth))
                     ? callOpts.depth
                     : (store && Number.isFinite(store.depth) ? store.depth : 0);
-                traceHeaders['X-Trace-Id'] = String(effTrace);
+                traceHeaders['X-Trace-Id'] = effTrace;
                 traceHeaders['X-Trace-Depth'] = String(effDepth);
             }
             const effFulfillmentId = (callOpts && callOpts.fulfillmentId) || (store && store.fulfillmentId) || null;

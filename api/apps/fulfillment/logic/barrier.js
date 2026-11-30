@@ -22,6 +22,7 @@ const { createLogger } = require('../../../library/logger');
 const { walContext } = require('../../../library/entity');
 const { optimisticUpdate } = require('../../../library/optimistic');
 const { createPeerRelay } = require('../../../library/peer-relay');
+const { isInternalOrReservedHost } = require('../../../library/ssrf');
 const clock = require('../../../library/clock');
 
 const logger = createLogger('fulfillment:barrier');
@@ -193,9 +194,11 @@ module.exports = (redis, config, { relay = null, instanceLogic = null } = {}) =>
                 ? onSettled.failedEvent
                 : (doc.timedOut && onSettled.timeoutEvent ? onSettled.timeoutEvent : (onSettled.event || 'batch_settled'));
             try {
+                const basePermit = doc.creatorPermit === 'admin' ? (req?.permit || 'admin') : 'user';
+                const baseUser = req?.user || doc.createdBy || 'system:barrier';
                 const effectiveReq = doc._ownerScope && doc._ownerScope.field
-                    ? { ...(req || { user: 'system:barrier', permit: 'admin' }), constraints: { $owner: doc._ownerScope } }
-                    : (req || { user: 'system:barrier', permit: 'admin' });
+                    ? { ...(req || {}), user: baseUser, permit: basePermit, constraints: { ...(req?.constraints || {}), $owner: doc._ownerScope } }
+                    : { ...(req || {}), user: baseUser, permit: basePermit };
                 const res = await instanceLogic.transition({
                     id:         onSettled.instanceId,
                     event:      eventName,
@@ -207,10 +210,14 @@ module.exports = (redis, config, { relay = null, instanceLogic = null } = {}) =>
                 if (res && Array.isArray(res._tasks)) {
                     for (const t of res._tasks) {
                         if (t && t.method) {
+                            const taskOwner = t._owner || (doc._ownerScope && doc._ownerScope.field ? doc._ownerScope : null);
                             _tasks.push({
                                 service:       t.service || String(t.method).split('.')[0],
                                 method:        t.method,
                                 transition_id: t.transition_id || `barrier:${doc.barrierKey}`,
+                                ...(t.fulfillmentId ? { fulfillmentId: t.fulfillmentId } : {}),
+                                ...(t.profileId ? { profileId: t.profileId } : {}),
+                                ...(taskOwner ? { _owner: taskOwner } : {}),
                                 params:        t.params || {},
                             });
                         }
@@ -310,14 +317,44 @@ module.exports = (redis, config, { relay = null, instanceLogic = null } = {}) =>
             const ownerVal = resolveOwnerValueForCreate(owner, params, meta);
             const isCallerAdmin = !req || req.permit === 'admin' || (typeof req.user === 'string' && req.user.startsWith('system.') && !owner);
 
-            if (onSettled && typeof onSettled === 'object') {
+            let sanitizedOnSettled = null;
+            if (onSettled && typeof onSettled === 'object' && !Array.isArray(onSettled)) {
                 const targetType = onSettled.target || (onSettled.instanceId ? 'fulfillment' : (onSettled.endpoint || onSettled.peer ? 'peer' : 'local'));
                 if (targetType === 'local' && !isCallerAdmin) {
                     throw jsonrpc.FORBIDDEN('Non-admin caller cannot register local RPC _tasks in barrier.onSettled');
                 }
+                if (targetType === 'peer') {
+                    if (!isCallerAdmin) {
+                        if (onSettled.peer) {
+                            throw jsonrpc.FORBIDDEN('Non-admin caller cannot reference named server peers in barrier.onSettled');
+                        }
+                        const allowedPeerMethods = new Set(['fulfillment.instance.callback', 'ingress.ingest']);
+                        if (onSettled.method && !allowedPeerMethods.has(onSettled.method)) {
+                            throw jsonrpc.FORBIDDEN(`Non-admin barrier.onSettled peer method '${onSettled.method}' is forbidden`);
+                        }
+                        if (onSettled.apiKey || onSettled.password || onSettled.user || onSettled.token) {
+                            throw jsonrpc.FORBIDDEN('Non-admin barrier.onSettled may only authenticate with callbackToken');
+                        }
+                    }
+                    if (onSettled.endpoint !== undefined && onSettled.endpoint !== null) {
+                        let parsedUrl;
+                        try {
+                            parsedUrl = new URL(String(onSettled.endpoint));
+                        } catch (_) {
+                            throw jsonrpc.INVALID_PARAM('onSettled.endpoint must be a valid http(s) URL');
+                        }
+                        if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+                            throw jsonrpc.INVALID_PARAM('onSettled.endpoint must use http or https');
+                        }
+                        if (isInternalOrReservedHost(parsedUrl.hostname, { allowLoopback: Boolean(config.allowLoopbackPeers) })) {
+                            throw jsonrpc.FORBIDDEN(`onSettled.endpoint host '${parsedUrl.hostname}' is internal or reserved`);
+                        }
+                    }
+                }
                 if (targetType === 'fulfillment' && onSettled.instanceId && instanceLogic && typeof instanceLogic.get === 'function') {
                     await instanceLogic.get({ id: onSettled.instanceId }, req);
                 }
+                sanitizedOnSettled = { ...onSettled };
             }
 
             const scopedPrefix = (owner && owner.field && ownerVal !== undefined) ? `${owner.field}=${ownerVal}` : '';
@@ -344,9 +381,10 @@ module.exports = (redis, config, { relay = null, instanceLogic = null } = {}) =>
                     status:        'PENDING',
                     expectedCount: count,
                     items:         {},
-                    onSettled:     (onSettled && typeof onSettled === 'object') ? onSettled : null,
+                    onSettled:     sanitizedOnSettled,
                     meta:          safeMeta,
                     createdBy:     req?.user || null,
+                    creatorPermit: isCallerAdmin ? 'admin' : 'user',
                     ...(owner && owner.field ? { [owner.field]: ownerVal, _ownerScope: { field: owner.field, value: ownerVal } } : {}),
                     createdAt:     now,
                     expiresAt,

@@ -57,7 +57,7 @@ const methods = [
     },
     // qwen/mock return { extracted_params, confidence, hint, action } (+ clarification on qwen).
     // Legacy ['workflow_id','current_params','missing_fields','response'] were ALL fictional.
-    { name: 'agent.focus', params: [{ name: 'workflow_id', type: 'string', maxLength: 64, pattern: 'id' }, { name: 'current_params', type: 'object' }, { name: 'missing_fields', type: 'array' }, { name: 'user_input', type: 'string', maxLength: 4000 }], returns: ['extracted_params', 'confidence', 'hint', 'action'], returns_schema: [
+    { name: 'agent.focus', params: [{ name: 'workflow_id', type: 'string', maxLength: 64, pattern: 'id' }, { name: 'current_params', type: 'object' }, { name: 'missing_fields', type: 'array' }, { name: 'user_input', type: 'string', maxLength: 4000 }, { name: 'model', type: 'string', optional: true, maxLength: 64 }], returns: ['extracted_params', 'confidence', 'hint', 'action'], returns_schema: [
         // NONE required: qwen/mock return all four, but gemini.focus() is an unfinished stub
         // (providers/gemini.js — returns undefined), and gemini is the factory default/fallback,
         // so that reachable path omits every key. (The stub is a separate code bug, flagged.)
@@ -71,7 +71,7 @@ const methods = [
     // qwen generateCases success → { success, workflow_id, cases, prompt }; error → { success:false, error }.
     // Legacy ['cases','workflowId'] were wrong: the key is `workflow_id` (snake_case), and neither
     // cases nor workflow_id exists on the error path. Only `success` is guaranteed.
-    { name: 'agent.case.generate', params: [{ name: 'workflow_id', type: 'string', maxLength: 64, pattern: 'id' }, { name: 'count', type: 'number', optional: true }], returns: ['success'], returns_schema: [
+    { name: 'agent.case.generate', params: [{ name: 'workflow_id', type: 'string', maxLength: 64, pattern: 'id' }, { name: 'count', type: 'number', optional: true }, { name: 'model', type: 'string', optional: true, maxLength: 64 }], returns: ['success'], returns_schema: [
         { name: 'success', type: 'boolean', required: true },
         { name: 'workflow_id', type: 'string' },  // success path only (snake_case — NOT 'workflowId')
         { name: 'cases', type: 'array' },          // success path only
@@ -81,7 +81,7 @@ const methods = [
     // Shape diverges hard: qwen identifyPurpose returns an object ({id} or candidate) or
     // { candidates }; gemini.identifyPurpose returns a BARE STRING. No common object key is
     // guaranteed. Legacy ['intent','confidence','reason'] were fictional. No required keys.
-    { name: 'agent.purpose', params: [{ name: 'text', type: 'string', optional: true, maxLength: 4000 }, { name: 'image', type: 'string', optional: true }], returns: [], returns_schema: [
+    { name: 'agent.purpose', params: [{ name: 'text', type: 'string', optional: true, maxLength: 4000 }, { name: 'image', type: 'string', optional: true }, { name: 'model', type: 'string', optional: true, maxLength: 64 }], returns: [], returns_schema: [
         { name: 'id', type: 'string' },          // qwen single-candidate fallback
         { name: 'candidates', type: 'array' },    // qwen/gemini two-phase result
         { name: 'services', type: 'array' },      // qwen/gemini phase-1 result
@@ -137,7 +137,7 @@ const methods = [
     ], description: 'Advanced image editing and processing (PS)', ai: true },
     // Only QwenProvider implements processImage → { success, url, metadata }. Legacy
     // ['processedImage'] was fictional (no such key is ever computed).
-    { name: 'agent.image.process', params: [{ name: 'image', type: 'string' }], returns: ['success'], returns_schema: [
+    { name: 'agent.image.process', params: [{ name: 'image', type: 'string' }, { name: 'model', type: 'string', optional: true, maxLength: 64 }], returns: ['success'], returns_schema: [
         { name: 'success', type: 'boolean', required: true },
         { name: 'url', type: 'string' },
         { name: 'metadata', type: 'object', required: true },
@@ -209,7 +209,7 @@ const methods = [
         { name: 'metadata', type: 'object', required: true },
     ], description: 'Parse text', ai: true },
     // qwen + gemini → { success, translatedText, sourceLang, metadata }.
-    { name: 'agent.text.translate', params: [{ name: 'text', type: 'string', maxLength: 4000 }, { name: 'targetLang', type: 'string', maxLength: 64 }, { name: 'sourceLang', type: 'string', optional: true, maxLength: 64 }, { name: 'context', type: 'string', optional: true, maxLength: 4000 }], returns: ['translatedText', 'sourceLang'], returns_schema: [
+    { name: 'agent.text.translate', params: [{ name: 'text', type: 'string', maxLength: 4000 }, { name: 'targetLang', type: 'string', maxLength: 64 }, { name: 'sourceLang', type: 'string', optional: true, maxLength: 64 }, { name: 'context', type: 'string', optional: true, maxLength: 4000 }, { name: 'model', type: 'string', optional: true, maxLength: 64 }], returns: ['translatedText', 'sourceLang'], returns_schema: [
         { name: 'success', type: 'boolean', required: true },
         { name: 'translatedText', type: 'string', required: true },
         { name: 'sourceLang', type: 'string', required: true },
@@ -224,9 +224,9 @@ const methods = [
     ], description: 'Token usage stats: { daily (last 30 days), recent (last 50 calls) }', ai: false },
     // tokenLogger.hourly returns a BARE top-level ARRAY (one entry per hour) — not expressible
     // by the flat object-key dialect. No returns_schema; tracked in bareArrayMethods.
-    { name: 'agent.stats.hourly', params: [{ name: 'date', type: 'string', maxLength: 64 }], returns: [], description: 'Hourly usage breakdown for a specific date', ai: false },
+    { name: 'agent.stats.hourly', params: [{ name: 'date', type: 'string', required: true, maxLength: 64 }], returns: [], description: 'Hourly usage breakdown for a specific date', ai: false },
     // tokenLogger.range returns a BARE top-level ARRAY (one entry per step bucket). Bare array.
-    { name: 'agent.stats.range', params: [{ name: 'start', type: 'number' }, { name: 'end', type: 'number' }, { name: 'step', type: 'number', optional: true }], returns: [], description: 'AI usage statistics for a given time range', ai: false },
+    { name: 'agent.stats.range', params: [{ name: 'start', type: 'number', required: true }, { name: 'end', type: 'number', required: true }, { name: 'step', type: 'number', optional: true }], returns: [], description: 'AI usage statistics for a given time range', ai: false },
     {
         name: 'agent.stats.fulfillment',
         params: [

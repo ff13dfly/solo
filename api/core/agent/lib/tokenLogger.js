@@ -20,6 +20,7 @@ const jsonrpc = require('../handlers/jsonrpc');
 let _redis = null;
 
 const VALID_TIERS = new Set(['local', 'cloud', 'peer', 'rpa']);
+const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const FULFILLMENT_ID_RE = /^[A-Za-z0-9_:-]{1,64}$/;
 const FULFILLMENT_PROFILE_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 const IDEMP_KEY_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -74,17 +75,27 @@ function estimateCost(model, inputTokens, outputTokens, hasImageOutput, { tier =
 }
 
 function cleanKeySegment(raw, fallback = 'unknown') {
-    const s = String(raw || fallback).trim().replace(/[^A-Za-z0-9_.-]/g, '_');
-    return s || fallback;
+    const s = String(raw || fallback).trim().replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 64);
+    if (!s || PROTO_KEYS.has(s)) return fallback;
+    return s;
 }
 
 function assertStatsRecordAuthorized(req) {
+    if (req && req.constraints && req.constraints.$owner) {
+        throw jsonrpc.UNAUTHORIZED();
+    }
     const permit = req && req.permit;
     const user = String((req && req.user) || '');
-    if (permit === 'admin' || user === 'admin' || user.startsWith('system.') || user.startsWith('bot.')) {
+    if (permit === 'admin' || user === 'admin' || user.startsWith('system.')) {
         return;
     }
     throw jsonrpc.UNAUTHORIZED();
+}
+
+function assertStatsReadAuthorized(req) {
+    if (req && req.constraints && req.constraints.$owner) {
+        throw jsonrpc.UNAUTHORIZED();
+    }
 }
 
 async function _writeUsage(redis, {
@@ -203,7 +214,14 @@ async function _writeUsage(redis, {
             redis.expire(ffKey, TTL_90_DAYS)
         );
         if (profileId) {
-            ops.push(redis.hSet(ffKey, 'profileId', profileId));
+            if (typeof redis.hSetNX === 'function') {
+                ops.push(redis.hSetNX(ffKey, 'profileId', profileId));
+            } else {
+                ops.push((async () => {
+                    const existingProf = typeof redis.hGet === 'function' ? await redis.hGet(ffKey, 'profileId') : null;
+                    if (!existingProf) await redis.hSet(ffKey, 'profileId', profileId);
+                })());
+            }
         }
     }
 
@@ -246,9 +264,9 @@ function parseDailyBreakdown(h) {
             }
         } else if (k.startsWith('provider:')) {
             const [, prov, metric] = k.split(':');
-            if (!prov || !metric) continue;
-            if (!byProvider[prov]) byProvider[prov] = emptyTier();
-            if (metric in byProvider[prov]) {
+            if (!prov || !metric || PROTO_KEYS.has(prov) || PROTO_KEYS.has(metric)) continue;
+            if (!Object.prototype.hasOwnProperty.call(byProvider, prov)) byProvider[prov] = emptyTier();
+            if (Object.prototype.hasOwnProperty.call(byProvider[prov], metric)) {
                 byProvider[prov][metric] = (metric === 'calls' || metric === 'images')
                     ? parseInt(rawVal || 0, 10)
                     : parseFloat(rawVal || 0);
@@ -272,9 +290,11 @@ function shapeFulfillmentHash(id, h = {}) {
         for (const [k, v] of Object.entries(h)) {
             if (!k.startsWith('model:')) continue;
             const [, mName, metric] = k.split(':');
-            if (!mName || !metric) continue;
-            if (!models[mName]) models[mName] = { calls: 0, tokens: 0, costUsd: 0 };
-            models[mName][metric] = metric === 'calls' ? parseInt(v || 0, 10) : parseFloat(v || 0);
+            if (!mName || !metric || PROTO_KEYS.has(mName) || PROTO_KEYS.has(metric)) continue;
+            if (!Object.prototype.hasOwnProperty.call(models, mName)) models[mName] = { calls: 0, tokens: 0, costUsd: 0 };
+            if (Object.prototype.hasOwnProperty.call(models[mName], metric)) {
+                models[mName][metric] = metric === 'calls' ? parseInt(v || 0, 10) : parseFloat(v || 0);
+            }
         }
     }
     return {
@@ -302,6 +322,7 @@ module.exports = {
     resolveTier,
     estimateCost,
     assertStatsRecordAuthorized,
+    assertStatsReadAuthorized,
 
     /**
      * Fire-and-forget logger called by in-process providers (`ollama`, `qwen`, `gemini`, `solo-peer`, etc.)
@@ -473,7 +494,10 @@ module.exports = {
 
     /** 供 RPC 查询：某天的小时分布（带模型拆分） */
     async hourly(redis, date) {
-        const dayStr = date.replace(/-/g, '');
+        if (!date || typeof date !== 'string' || !/^\d{4}-?\d{2}-?\d{2}$/.test(date.trim())) {
+            throw jsonrpc.INVALID_PARAMS('date must be YYYY-MM-DD');
+        }
+        const dayStr = date.trim().replace(/-/g, '');
         const result = [];
         for (let i = 0; i < 24; i++) {
             const hourStr = String(i).padStart(2, '0');
@@ -484,7 +508,9 @@ module.exports = {
                 Object.keys(h).forEach(k => {
                     if (k.startsWith('model:')) {
                         const m = k.split(':')[1];
-                        models[m] = parseFloat(h[k] || 0);
+                        if (m && !PROTO_KEYS.has(m)) {
+                            models[m] = parseFloat(h[k] || 0);
+                        }
                     }
                 });
                 result.push({
@@ -503,12 +529,16 @@ module.exports = {
      * 供 RPC 查询：通用区间统计
      * @params { start: number, end: number, step: number }
      */
-    async range(redis, { start, end, step = 3600000 }) {
+    async range(redis, { start, end, step = 3600000 } = {}) {
+        if (typeof start !== 'number' || !Number.isFinite(start) || typeof end !== 'number' || !Number.isFinite(end)) {
+            throw jsonrpc.INVALID_PARAMS('start and end timestamps are required');
+        }
+        const safeStep = (typeof step === 'number' && Number.isFinite(step) && step >= 60000) ? step : 3600000;
         const result = [];
         const maxSteps = 1000;
         let count = 0;
 
-        for (let current = start; current < end && count < maxSteps; current += step) {
+        for (let current = start; current < end && count < maxSteps; current += safeStep) {
             const date = new Date(current);
             const dayStr = date.toISOString().slice(0, 10).replace(/-/g, '');
             const hourStr = String(date.getUTCHours()).padStart(2, '0');
@@ -519,7 +549,10 @@ module.exports = {
             if (h) {
                 Object.keys(h).forEach(k => {
                     if (k.startsWith('model:')) {
-                        models[k.split(':')[1]] = parseFloat(h[k] || 0);
+                        const m = k.split(':')[1];
+                        if (m && !PROTO_KEYS.has(m)) {
+                            models[m] = parseFloat(h[k] || 0);
+                        }
                     }
                 });
             }

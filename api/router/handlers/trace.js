@@ -47,7 +47,7 @@ function resolve(headers = {}, opts = {}) {
     if (depth > MAX_DEPTH_VALUE) depth = MAX_DEPTH_VALUE;
 
     const out = { trace, depth };
-    if (opts.authenticated !== false) {
+    if (opts.authenticated === true && !opts.rowScoped && !opts.external) {
         const rawFid = headers['x-fulfillment-id'];
         if (typeof rawFid === 'string' && FULFILLMENT_ID_RE.test(rawFid)) {
             out.fulfillmentId = rawFid;

@@ -8,7 +8,7 @@
  * imports (rules.evaluateCondition / rules.resolveParams) keep working unchanged.
  */
 const { URL } = require('url');
-const { evaluateCondition, resolveParams } = require('../../../library/jsonlogic');
+const { apply, evaluateCondition, resolveParams } = require('../../../library/jsonlogic');
 
 // Masked/redacted UI scrape artifacts (e.g. '••••••', '****', '***', '9132****MA1X').
 // Avoids false-positives on Markdown bold ('**word**') by requiring >=3 asterisks OR >=2
@@ -189,4 +189,4 @@ function evaluateEvidenceGate(evidence, mergedMeta = {}) {
     return { ok: violations.length === 0, violations };
 }
 
-module.exports = { evaluateCondition, resolveParams, evaluateEvidenceGate };
+module.exports = { apply, evaluateCondition, resolveParams, evaluateEvidenceGate };

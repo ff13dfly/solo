@@ -89,20 +89,19 @@ Router 是系统唯一入口，承载 auth / routing / permission / event 等核
 - **实体走 Entity Factory**(`api/library/entity.js`)：自带 CRUD + 索引 + MULTI/EXEC + WAL；`sensitiveFields` 要在 `entities.js` 显式声明。
 - **不要 `Date.now()` 散落**：用 `api/library/clock.js`（可注入、测试可冻结）。
 
-### 🔐 安全复评触发（规则本体在 `.agents/rules/security-cadence.md`）
+### 🔐 强制代码与安全审计门禁（规则本体在 `.agents/rules/security-cadence.md`）
 
-那份规则放在 `.agents/` 下，**Claude Code 会话不会自动读到它**——2026-09-26 改了 `router/handlers/auth.js`
-又发了 v1.3.0，两个触发条件都满足，一次都没提醒。所以在这里挂指针：**命中下列任一项，收尾时主动提醒用户做针对性复评**，
-细则和巡检节奏以那份文件为准。
+SOLO 已进入多业务系统稳定承载期。自 `v1.3.7` 起，安全与代码审计由早期的「特定文件触发提醒」升级为**每次代码改动与每次发版（含 patch 版 `v1.3.x`）的强制前置门禁**：
 
-- 改了 `api/router/handlers/{auth,forward,ratelimit,service}.js`、网关端口 / CORS / `library/ports.js`；
-- 改了 `orchestrator/logic/runner.js`、`setPath`、resolver，或 `library/jsonlogic.js` 的算子白名单 / 守卫；
-- 改了 `agent/logic/decide.js` 的门控，或扩了 `core/mcp` 暴露的工具面；
-- 改了 OSS 预签名鉴权、MIME 映射、CSP / nosniff 响应头；
-- 升级了 `express` / `tweetnacl` / `json-logic-js` / `redis` 等核心依赖；
-- 发 minor（里程碑）版本前。
-
-用哪个工具：只审这批改动 → `/security-review`；要全面审计或一份报告 → `security-audit` skill（很重，别拿它审小 diff）。
+- **每次改动必审**：凡改动 `api/router/`、`api/library/`、`api/core/*`、`api/apps/*`、`deploy/scaffold/*`、`portal/*` 或 `client/*` 的代码，收尾或发版前**必须执行对抗性代码与安全深审**（不再限于特定文件或 minor 版本）。
+- **六大结构性判据（Cloudflare `security-audit` + SOLO `run-2` 标准）**：
+  1. 既往安全防线回归核验（`CLOSED` / `PARTIAL` / `BYPASS_FOUND`）；
+  2. 同效异路横向对表（立即路径 vs 延迟/异步/`peerRelay`/Bot 委派路径的鉴权、`$owner` 隔离与参数透传对称性）；
+  3. 黑名单闸口绕过排查（强制白名单收敛）；
+  4. 登出 / 取消 / 挂起 / 失败回滚时的全量令牌与待执行队列销毁对表（零孤儿回调）；
+  5. 归属锁与跨箱/令牌 TTL 生命周期对偶性；
+  6. 后台轮询风暴、停机恢复追赶风暴（Catch-up Storm）与算法复杂度边界审计。
+- **执行与闭环要求**：分域派发只读 `research` 子代理并行深审 + 主会话逐条源码核实；确认的缺陷严格遵循「先写单测跑红 → 最小修复 → 跑绿回归」，**审计未清零禁止打 tag 发版**（细则见 `.agents/rules/security-cadence.md`，历次报告见 `docs/security/`）。
 
 ---
 

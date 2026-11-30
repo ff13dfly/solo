@@ -242,13 +242,23 @@ async function processTasks(tasks, username, isAdmin, SERVICES, keypair, redisCl
             if (effFulfillmentId) taskMeta.fulfillmentId = effFulfillmentId;
             if (effProfileId) taskMeta.profileId = effProfileId;
 
+            const hasTaskOwner = sourceService === 'fulfillment'
+                && task._owner
+                && typeof task._owner === 'object'
+                && typeof task._owner.field === 'string'
+                && task._owner.field.length > 0;
+            const effectiveIsAdmin = hasTaskOwner ? false : isAdmin;
+            const effectiveConstraints = hasTaskOwner
+                ? ((constraints && constraints.$owner) ? constraints : { ...(constraints || {}), $owner: task._owner })
+                : constraints;
+
             const authPayload = {
                 iss: 'router',
                 iat: Date.now(),
                 user: username,
-                permit: isAdmin ? 'admin' : 'user',
+                permit: effectiveIsAdmin ? 'admin' : 'user',
                 context: 'task',
-                ...(constraints && typeof constraints === 'object' && Object.keys(constraints).length ? { constraints } : {}),
+                ...(effectiveConstraints && typeof effectiveConstraints === 'object' && Object.keys(effectiveConstraints).length ? { constraints: effectiveConstraints } : {}),
                 // Chain correlation: the async task belongs to the request's chain —
                 // same trace, same depth (a _task is an RPC hop, not an event hop), plus optional fulfillment attribution.
                 ...(Object.keys(taskMeta).length ? { meta: taskMeta } : {})

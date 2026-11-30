@@ -154,7 +154,13 @@ const updateCapabilityMap = async () => await handlers.capability.updateCapabili
             const isAuthenticatedCaller = Boolean(
                 isAdmin || (sessionUser && (sessionUser.uid || sessionUser.username) && sessionUser.uid !== 'anonymous' && sessionUser.username !== 'anonymous')
             );
-            const traceCtx = handlers.trace.resolve(req.headers, { authenticated: isAuthenticatedCaller });
+            const hasRowOwner = Boolean(sessionUser?.permit?.constraints?.$owner);
+            const isExternalSession = Boolean(sessionUser?.external || sessionUser?.passport || sessionUser?.meta?.passport);
+            const traceCtx = handlers.trace.resolve(req.headers, {
+                authenticated: isAuthenticatedCaller,
+                rowScoped: !isAdmin && hasRowOwner,
+                external: !isAdmin && isExternalSession,
+            });
 
             // --- PHASE 1.5: GLOBAL SANITY CHECK ---
             const globalValidationError = handlers.validator.validateGlobalConstraints(params);
