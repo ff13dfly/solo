@@ -13,6 +13,24 @@ SOLO 各发布版本的变更记录。**消费者升级前读这个。**
 
 ---
 
+## [v1.3.7] — 2026-11-30
+
+### 🟢 履约声明式延迟动作（`delayMs` / `notBefore`）、Nexus 日历 Cron / 活跃时段窗口 / 补发策略、每次改动强制安全审计铁律与 `run-2` 对抗性深审收口（`../feedback/done/fulfillment-transition-action-declarative-delay.md`、`../feedback/done/nexus-schedule-cron-timezone-and-active-window.md`、`../security/V1_3_7_RUN2_AUDIT_REPORT.md`）
+
+- **`apps/fulfillment` 声明式延迟动作（`delayMs` / `notBefore`）与 `fulfillment.instance.flush`（`api/apps/fulfillment/`）**：
+  - `transition.actions[]` 新增 `delayMs`（毫秒整数或 JsonLogic 表达式，最大 `7d`）与 `notBefore`（毫秒时间戳、ISO 时间串或 JsonLogic 表达式，有效延迟取 `max(0, delayMs, notBefore - now)`）：延迟为 `0` 立即派发；`> 0` 时写入实例 `pending_delayed_actions` 并挂载至 `FULFILLMENT:DELAYED` ZSET，后台 `delayTimer` 或 `fulfillment.instance.flush` 到期触发。
+  - 并发安全与生命周期对偶：到期执行前强制核验 `expectedTransitionId`、终态（`COMPLETED`/`CANCELLED`）与挂起态（`suspend`），若单据已流转、挂起或取消则自动静默作废防幽灵重放；延迟 `peer_rpc_with_callback` 在到期派发时刻才即时签发新鲜 `flcb_` 令牌（`callback.ttlMs` 从实际派发刻起算，实例绝不落盘明文凭据）；`stateTtls` 超时收割自动扣除合法延迟等待窗口（`effectiveSince = max(stateChangedAt, maxPendingFireAt, lastDelayedAction.firedAt)`）。
+- **`core/nexus` 零依赖 5 段日历 Cron、IANA 时区、活跃时段窗口与停机补发策略（`api/core/nexus/`）**：
+  - `nexus.schedule.{create,update}` 新增 `cron`（标准 5 段 `分 时 日 月 周`，支持 `*`、`,`、`-`、`*/n` 与不可能日历日期 $O(1)$ 静态拦截，`fire_at` 可省略自动求值）、`timezone`（IANA 时区，默认 `Asia/Shanghai`）、`active_window: { start, end, timezone? }`（含跨午夜窗口与夏令时跳变保护，落入禁区自动顺延至下一合法窗口）及 `misfire_policy`（`'fire_once_within_window'` 默认窗口内最多补发 1 次 | `'skip_to_next'` 超时直接跳下一周期）。
+  - 彻底修复旧 `recurrence_ms` 在停机恢复后的连环补发风暴（Catch-up Burst）：触发后统一推进至严格大于 `now` 的下一个未来时间点，并用 `NEXUS:SCHEDULE:IDS` 索引保障禁用计划任务在 `list()` 中持久可见、重启用时自动跳过过期旧槽。
+- **稳定期强制审计铁律入库与 `v1.3.7` `run-2` 对抗性深审收口（`.agents/rules/security-cadence.md`、`CLAUDE.md`、`docs/security/V1_3_7_RUN2_AUDIT_REPORT.md`）**：
+  - 正式在 `.agents/rules/security-cadence.md`、`CLAUDE.md` §5 与 `docs/runbook/release-and-branching.md` 固化稳定期刚性门禁：**每次代码改动与每次发版（含 patch 版）前必须完成 Cloudflare `security-audit` + SOLO `run-2` 六大判据对抗性深审并按先红后绿闭环清零**。
+  - 完成 3 大信任域全量深审并修复 14 项边界与竞态问题（含 Passport `bot.*` 锚点保留与 `agent.stats.*` 租户隔离、非管理员服务 Bot 禁调 `run_command`/`emit_event`、Router `tasks.js` 履约 `_owner` 降权、`peer_rpc_with_callback` `callbackUrl` 防覆盖与内联回调免死锁、`suspend → resume` 在途 `flcb_` 令牌续接、`barrier.create` 对端凭据与 SSRF 门禁、`tokenLogger` 防 `__proto__` 污染、`SoloPeerProvider` `escalate` 保留与 `peer-relay` 禁重定向、`doctor.sh` 移除 `source .env` 静态安全解析及 URL 查询串脱敏）。
+
+下游 action：无。全部改动向后兼容；`finance`、`catalog`、`steward`、`procurement` 等消费方直接执行 `bash ../solo/deploy/scaffold/upgrade.sh .` 升至 `v1.3.7` 即可（若消费方使用 `deploy/seed-bots.js` 播种服务 Bot，重跑一次即可同步 `system.fulfillment` 的新增后台 `flush`/`reap` 权限）。
+
+---
+
 ## [v1.3.6] — 2026-11-25
 
 ### 🟢 `core/agent` 分层用量账本与 `X-Fulfillment-Id` 归因、履约 `peer_rpc_with_callback` 失败自愈与结果回写、`doctor.sh` 跨箱契约探活（`../feedback/done/2026-11-16-agent-fulfillment-usage-metering.md`、`../feedback/done/fulfillment-peer-rpc-dispatch-failure-swallowed.md`、`../feedback/done/2026-11-14-doctor-cross-box-manifest-and-ollama-keepalive.md`）
