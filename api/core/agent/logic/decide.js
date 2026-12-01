@@ -88,8 +88,14 @@ async function decide(params = {}) {
     }
     const choiceSet = Array.isArray(choices) && choices.length ? choices.map(String) : null;
 
-    const targetModel = await modelConfig.resolve('agent.decide', model);
-    const provider = ProviderFactory.getProvider(config, targetModel);
+    const spec = typeof modelConfig.resolveSpec === 'function'
+        ? await modelConfig.resolveSpec('agent.decide', model)
+        : { model: await modelConfig.resolve('agent.decide', model), explicit: Boolean(model) };
+    const parsedSpec = typeof ProviderFactory.parseModelSpec === 'function'
+        ? ProviderFactory.parseModelSpec(config, spec.model, { capability: 'agent.decide', explicit: spec.explicit })
+        : { modelName: spec.model };
+    const targetModel = parsedSpec.modelName || spec.model;
+    const provider = ProviderFactory.getProvider(config, spec.model, { capability: 'agent.decide', explicit: spec.explicit });
 
     // Prompt injection pre-screening: scan instruction and context for adversarial payloads.
     // If untrusted input attempts instruction hijack, fail-soft immediately to human escalation.

@@ -1,6 +1,7 @@
 const { GoogleGenerativeAI } = require("@google/generative-ai");
 const { createLogger } = require('../../../library/logger');
 const tokenLogger = require('../lib/tokenLogger');
+const { stripGeminiPrefix, runGeminiImageGeneration } = require('../lib/geminiImageClient');
 const logger = createLogger('agent');
 
 /**
@@ -15,11 +16,15 @@ class GeminiProvider {
         this.genAI = new GoogleGenerativeAI(config.geminiApiKey);
     }
 
+    _resolveModel(model, fallback = 'gemini-2.5-flash') {
+        return stripGeminiPrefix(model, fallback);
+    }
+
     // --- MULTIMODAL CAPABILITIES ---
 
     async extractProductInfo({ images, images: legacyImages, meta, model, schema }) {
         logger.info('[Gemini] Extracting Product Info...');
-        const targetModel = model || "gemini-2.5-flash";
+        const targetModel = this._resolveModel(model, "gemini-2.5-flash");
         const imagesToProcess = images || (legacyImages ? [legacyImages] : []);
 
         try {
@@ -74,7 +79,7 @@ class GeminiProvider {
 
     async parseImage({ image, prompt, model }) {
         logger.info('[Gemini] Parsing Image...');
-        const targetModel = model || "gemini-2.5-flash";
+        const targetModel = this._resolveModel(model, "gemini-2.5-flash");
         try {
             // Use specified model or default to gemini-2.5-flash
             const genModel = this.genAI.getGenerativeModel({ model: targetModel });
@@ -140,7 +145,7 @@ class GeminiProvider {
 
     async transcribeAudio({ audio, mimeType, model }) {
         logger.info('[Gemini] Transcribing Audio...');
-        const targetModel = model || "gemini-2.5-flash";
+        const targetModel = this._resolveModel(model, "gemini-2.5-flash");
         try {
             const genModel = this.genAI.getGenerativeModel({ model: targetModel });
 
@@ -189,7 +194,7 @@ class GeminiProvider {
 
     async parseText({ text, schema, model }) {
         logger.info('[Gemini] Parsing Text...');
-        const targetModel = model || "gemini-2.5-flash";
+        const targetModel = this._resolveModel(model, "gemini-2.5-flash");
         try {
             const genModel = this.genAI.getGenerativeModel({ model: targetModel });
 
@@ -237,7 +242,7 @@ class GeminiProvider {
      */
     async decide({ instruction, context, choices, schema, model }) {
         logger.info('[Gemini] Decide...');
-        const targetModel = model || 'gemini-2.5-flash-lite';
+        const targetModel = this._resolveModel(model, 'gemini-2.5-flash-lite');
         const PromptBuilder = require('../logic/prompt');
         const prompt = PromptBuilder.buildDecide({ instruction, context, choices, schema });
         try {
@@ -264,7 +269,7 @@ class GeminiProvider {
 
     async identifyPurpose({ text, image, capabilities, model, noWorkflow }) {
         logger.info(`[Gemini] Identifying Purpose (Multi-Step)${noWorkflow ? ' [noWorkflow]' : ''}...`);
-        const targetModel = model || "gemini-2.5-flash";
+        const targetModel = this._resolveModel(model, "gemini-2.5-flash");
         const lang = this.config.language || 'en';
 
         const CapabilityManager = require('../logic/CapabilityManager');
@@ -395,7 +400,7 @@ Rules:
 
     async chat({ text, messages, model }) {
         logger.info('[Gemini] Chatting...');
-        const targetModel = model || "gemini-2.5-flash";
+        const targetModel = this._resolveModel(model, "gemini-2.5-flash");
         const lang = this.config.language || 'en';
         const PromptBuilder = require('../logic/prompt');
 
@@ -481,7 +486,7 @@ Rules:
             context.candidates = context.candidates.filter(cap => !cap.includes('[工作流名称:'));
         }
         logger.info(`[Gemini] Purpose Detection - Phase ${phase}${noWorkflow ? ' [noWorkflow]' : ''}`);
-        const targetModel = model || "gemini-2.5-flash";
+        const targetModel = this._resolveModel(model, "gemini-2.5-flash");
         const lang = this.config.language || 'en';
         const PromptBuilder = require('../logic/prompt');
 
@@ -546,7 +551,7 @@ Rules:
 
     async translateText({ text, targetLang, sourceLang, context, model }) {
         logger.info(`[Gemini] Translating to ${targetLang}...`);
-        const targetModel = model || "gemini-2.5-flash";
+        const targetModel = this._resolveModel(model, "gemini-2.5-flash");
 
         try {
             const genModel = this.genAI.getGenerativeModel({ model: targetModel });
@@ -585,11 +590,11 @@ Rules:
 
     async classifyImage({ image, categories, lang, model }) {
         logger.info('[Gemini] Classifying image against category list...');
-        const targetModel = model || 'gemini-2.5-flash';
+        const targetModel = this._resolveModel(model, 'gemini-2.5-flash');
         const targetLang = lang || this.config.language || 'zh';
 
         const catLines = (categories || [])
-            .map(c => `${c.id}: ${c.label?.[targetLang] || c.label?.zh || c.id}`)
+            .map(c => `${c.id || c.code}: ${c.label?.[targetLang] || c.label?.zh || c.name || c.id}`)
             .join('\n');
 
         const prompt = targetLang === 'zh'
@@ -604,7 +609,7 @@ Rules:
                 { inlineData: { data: base64Data, mimeType: 'image/jpeg' } },
             ]);
             const usage = result.response.usageMetadata;
-            if (usage) tokenLogger.log({ method: 'agent.image.classify', model: targetModel, provider: 'gemini', inputTokens: usage.promptTokenCount, outputTokens: usage.candidatesTokenCount });
+            if (usage) tokenLogger.log({ method: 'agent.image.classify', model: targetModel, provider: 'gemini', inputTokens: usage.promptTokenCount || 0, outputTokens: usage.candidatesTokenCount || 0 });
             const text = result.response.text();
             const match = text.match(/\{[\s\S]*\}/);
             if (match) {
@@ -618,172 +623,148 @@ Rules:
         }
     }
 
-    async psImage({ image, prompt, model }) {
-        logger.info('[Gemini] PS Image (background removal)...');
-        const targetModel = model || 'gemini-2.5-flash-image';
+    async psImage({
+        image,
+        mimeType,
+        images,
+        mask,
+        prompt,
+        model,
+        aspectRatio,
+        imageSize,
+        responseModalities,
+        n = 1,
+        postProcess = 'none',
+        background = '#FFFFFF',
+        targetSize = null,
+        allowModelFallback = true,
+        fulfillmentId,
+        profileId,
+        _methodName = 'agent.image.ps',
+    } = {}) {
+        logger.info(`[Gemini] Image edit/PS (${_methodName})...`);
+        const effectivePrompt = prompt || '去除图片背景，替换为纯净 #FFFFFF 白色背景，完整保留商品真实几何结构与材质细节，输出适合电商平台的高清主图。';
         try {
-            const genModel = this.genAI.getGenerativeModel({
-                model: targetModel,
-                generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
+            const out = await runGeminiImageGeneration({
+                config: this.config,
+                prompt: effectivePrompt,
+                model: model || 'gemini-2.5-flash-image',
+                image,
+                mimeType,
+                images,
+                mask,
+                aspectRatio,
+                imageSize,
+                responseModalities,
+                n,
+                postProcess,
+                background,
+                targetSize,
+                allowModelFallback,
             });
 
-            const base64Data = image.replace(/^data:image\/\w+;base64,/, '');
-            const result = await genModel.generateContent([
-                prompt || '去除图片背景，替换为纯白色背景，保持商品完整清晰，输出适合电商平台的主图。',
-                { inlineData: { data: base64Data, mimeType: 'image/jpeg' } },
-            ]);
+            tokenLogger.log({
+                method: _methodName,
+                model: out.effectiveModel || out.requestedModel,
+                provider: 'gemini',
+                inputTokens: out.usage.inputTokens,
+                outputTokens: out.usage.outputTokens,
+                images: out.items.length,
+                hasImageOutput: true,
+                fulfillmentId,
+                profileId,
+            });
 
-            const usage = result.response.usageMetadata;
-            const usageData = usage ? {
-                inputTokens: usage.promptTokenCount,
-                outputTokens: usage.candidatesTokenCount,
-                totalTokens: usage.totalTokenCount
-            } : null;
-
-            if (usage) {
-                logger.info(`[Gemini] psImage tokens — input: ${usage.promptTokenCount}, output: ${usage.candidatesTokenCount}, total: ${usage.totalTokenCount}`);
-                tokenLogger.log({ method: 'agent.image.ps', model: targetModel, provider: 'gemini', inputTokens: usage.promptTokenCount, outputTokens: usage.candidatesTokenCount, hasImageOutput: true });
-            }
-
-            const parts = result.response.candidates?.[0]?.content?.parts ?? [];
-            for (const part of parts) {
-                if (part.inlineData?.data) {
-                    const mimeType = part.inlineData.mimeType || 'image/png';
-                    const rawData = part.inlineData.data;
-
-                    // Post-process with sharp: trim → pad → sharpen → JPEG
-                    try {
-                        const sharp = require('sharp');
-                        const buf = Buffer.from(rawData, 'base64');
-
-                        // Step 1: trim background edges (detects corner pixel color)
-                        const trimmed = await sharp(buf)
-                            .trim({ threshold: 15 })
-                            .toBuffer();
-
-                        // Step 2: calc 8% padding from trimmed dimensions
-                        const { width, height } = await sharp(trimmed).metadata();
-                        const pad = Math.round(Math.max(width, height) * 0.08);
-                        const bg = { r: 245, g: 245, b: 245 };
-
-                        // Step 3: add even padding + resize to 800×800 + sharpen + JPEG
-                        const finalBuf = await sharp(trimmed)
-                            .extend({ top: pad, bottom: pad, left: pad, right: pad, background: bg })
-                            .resize(800, 800, { fit: 'contain', background: bg })
-                            .sharpen({ sigma: 0.8, m1: 1.5, m2: 2.0 })
-                            .jpeg({ quality: 88 })
-                            .toBuffer();
-
-                        logger.info(`[Gemini] psImage post-processed: trim+pad(${pad}px)+sharpen → 800×800 JPEG`);
-                        return {
-                            success: true,
-                            image: finalBuf.toString('base64'),
-                            mimeType: 'image/jpeg',
-                            metadata: { provider: 'gemini', model: targetModel, usage: usageData },
-                        };
-                    } catch (sharpErr) {
-                        logger.warn('[Gemini] psImage sharp post-processing failed, returning raw:', sharpErr.message);
-                        return {
-                            success: true,
-                            image: rawData,
-                            mimeType,
-                            metadata: { provider: 'gemini', model: targetModel, usage: usageData },
-                        };
-                    }
-                }
-            }
-            throw new Error('No image in Gemini response');
+            const first = out.items[0];
+            return {
+                success: true,
+                image: first.buffer.toString('base64'),
+                mimeType: first.mimeType,
+                ...(first.width ? { width: first.width } : {}),
+                ...(first.height ? { height: first.height } : {}),
+                size: first.buffer.length,
+                _rawItems: out.items,
+                metadata: {
+                    provider: 'gemini',
+                    model: out.effectiveModel,
+                    requestedModel: out.requestedModel,
+                    count: out.items.length,
+                    ...(out.strippedImageSize ? { strippedImageSize: true } : {}),
+                    usage: out.usage,
+                },
+            };
         } catch (error) {
-            logger.error('[Gemini] psImage Error:', error.message);
+            logger.error(`[Gemini] ${_methodName} Error:`, error.message);
             throw error;
         }
     }
-    async classifyImage({ image, categories, lang, model }) {
-        logger.info('[Gemini] Classifying image...');
-        const targetModel = model || "gemini-2.5-flash";
-        const targetLang = lang || this.config.language || 'zh';
 
-        const catLines = (categories || [])
-            .map(c => `${c.id || c.code}: ${c.label?.[targetLang] || c.label?.zh || c.name || c.id}`)
-            .join('\n');
-
-        const systemPrompt = targetLang === 'zh'
-            ? `你是商品分类专家。请根据图片中的商品，从下列系统分类中选出最匹配的一个。\n\n分类列表：\n${catLines}\n\n只返回 JSON，格式：{"categoryId":"...","categoryName":"...","confidence":0.0-1.0,"reason":"一句话说明"}`
-            : `You are a product classification expert. Based on the product in the image, choose the best matching category from the list below.\n\nCategory list:\n${catLines}\n\nReturn JSON only: {"categoryId":"...","categoryName":"...","confidence":0.0-1.0,"reason":"one sentence"}`;
-
+    async generateImage({
+        prompt,
+        model,
+        image,
+        mimeType,
+        images,
+        aspectRatio,
+        imageSize,
+        responseModalities,
+        n = 1,
+        postProcess = 'none',
+        background = '#FFFFFF',
+        targetSize = null,
+        allowModelFallback = true,
+        fulfillmentId,
+        profileId,
+    } = {}) {
+        logger.info('[Gemini] Generating image from prompt...');
         try {
-            const genModel = this.genAI.getGenerativeModel({ 
-                model: targetModel
-            }, { apiVersion: 'v1' });
-
-            const base64Data = image.replace(/^data:image\/\w+;base64,/, "");
-            
-            const result = await genModel.generateContent([
-                { text: systemPrompt },
-                {
-                    inlineData: {
-                        data: base64Data,
-                        mimeType: "image/jpeg"
-                    }
-                },
-                { text: targetLang === 'zh' ? '请分类这张图片。' : 'Please classify this image.' }
-            ]);
-
-            const response = await result.response;
-            const text = response.text();
-            
-            const usage = response.usageMetadata;
-            if (usage) tokenLogger.log({ method: 'agent.image.classify', model: targetModel, provider: 'gemini', inputTokens: usage.promptTokenCount || 0, outputTokens: usage.candidatesTokenCount || 0 });
-
-            const match = text.match(/\{[\s\S]*\}/);
-            if (match) {
-                const res = JSON.parse(match[0]);
-                return {
-                    success: true,
-                    categoryId: res.categoryId,
-                    categoryName: res.categoryName,
-                    confidence: res.confidence,
-                    reason: res.reason,
-                    metadata: { provider: 'gemini', model: targetModel }
-                };
-            }
-            throw new Error('No JSON found in response');
-        } catch (error) {
-            logger.error('[Gemini] classifyImage Error:', error.message);
-            return { success: false, error: error.message, metadata: { provider: 'gemini', model: targetModel } };
-        }
-    }
-
-
-    async generateImage({ prompt, model }) {
-        logger.info('[Gemini] Generating image from text prompt...');
-        const targetModel = model || 'gemini-2.5-flash-image';
-        try {
-            const genModel = this.genAI.getGenerativeModel({
-                model: targetModel,
-                generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
+            const out = await runGeminiImageGeneration({
+                config: this.config,
+                prompt,
+                model: model || 'gemini-2.5-flash-image',
+                image,
+                mimeType,
+                images,
+                aspectRatio,
+                imageSize,
+                responseModalities,
+                n,
+                postProcess,
+                background,
+                targetSize,
+                allowModelFallback,
             });
 
-            const result = await genModel.generateContent(prompt);
+            tokenLogger.log({
+                method: 'agent.image.generate',
+                model: out.effectiveModel || out.requestedModel,
+                provider: 'gemini',
+                inputTokens: out.usage.inputTokens,
+                outputTokens: out.usage.outputTokens,
+                images: out.items.length,
+                hasImageOutput: true,
+                fulfillmentId,
+                profileId,
+            });
 
-            const usage = result.response.usageMetadata;
-            if (usage) {
-                tokenLogger.log({ method: 'agent.image.generate', model: targetModel, provider: 'gemini', inputTokens: usage.promptTokenCount, outputTokens: usage.candidatesTokenCount, hasImageOutput: true });
-            }
-
-            const parts = result.response.candidates?.[0]?.content?.parts ?? [];
-            for (const part of parts) {
-                if (part.inlineData?.data) {
-                    const mimeType = part.inlineData.mimeType || 'image/png';
-                    return {
-                        success: true,
-                        image: part.inlineData.data,
-                        mimeType,
-                        metadata: { provider: 'gemini', model: targetModel },
-                    };
-                }
-            }
-            throw new Error('No image in Gemini response');
+            const first = out.items[0];
+            return {
+                success: true,
+                image: first.buffer.toString('base64'),
+                mimeType: first.mimeType,
+                ...(first.width ? { width: first.width } : {}),
+                ...(first.height ? { height: first.height } : {}),
+                size: first.buffer.length,
+                _rawItems: out.items,
+                metadata: {
+                    provider: 'gemini',
+                    model: out.effectiveModel,
+                    requestedModel: out.requestedModel,
+                    count: out.items.length,
+                    ...(out.strippedImageSize ? { strippedImageSize: true } : {}),
+                    usage: out.usage,
+                },
+            };
         } catch (error) {
             logger.error('[Gemini] generateImage Error:', error.message);
             throw error;
@@ -794,7 +775,7 @@ Rules:
         logger.info('[Gemini] Suggesting category attributes for:', categoryPath.join(' > '));
         const PromptBuilder = require('../logic/prompt');
         const { system, user } = PromptBuilder.buildCategoryAttrSuggest(categoryPath);
-        const targetModel = model || 'gemini-2.5-flash';
+        const targetModel = this._resolveModel(model, 'gemini-2.5-flash');
         const { GoogleGenerativeAI } = require('@google/generative-ai');
         const genAI = new GoogleGenerativeAI(this.config.geminiApiKey);
         const genModel = genAI.getGenerativeModel({ model: targetModel });

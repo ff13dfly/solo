@@ -13,6 +13,9 @@ const authHandlers = require('./handlers/auth');
 const introspectionMethods = require('./handlers/introspection');
 const jsonrpc = require('./handlers/jsonrpc');
 const tokenLogger = require('./lib/tokenLogger');
+const imageAssetBridge = require('./lib/imageAssetBridge');
+const { createRelay } = require('../../library/relay');
+const loggerLib = require('../../library/logger');
 const { mountHealth } = require('../../library/health');
 
 // --- SERVICE CONSTANTS ---
@@ -65,6 +68,14 @@ const redisClient = redis.createClient({
     url: config.redisUrl
 });
 
+const relay = createRelay({
+    redis: redisClient,
+    serviceName: config.serviceName,
+    routerUrl: `${config.routerUrl}/jsonrpc`,
+    walLogger: (key, data) => loggerLib.insert(key, data),
+});
+imageAssetBridge.setRelay(relay);
+
 redisClient.on('error', (err) => logger.error('Redis Client Error', err));
 redisClient.connect().then(() => {
     logger.info('Redis Connected');
@@ -93,13 +104,16 @@ app.post('/auth/verify', (req, res) => authHandlers.handleVerify(req, res, confi
 const { walContext, requestContext } = require('../../library/entity');
 
 app.post('/jsonrpc', async (req, res) => {
-    await walContext.run(requestContext(req), async () => {
+    const reqCtx = { ...requestContext(req), permit: req.permit || null };
+    await walContext.run(reqCtx, async () => {
         const { jsonrpc: jsonrpc_version, method, params, id } = req.body;
 
         try {
+            const isAdmin = req.permit === 'admin';
             const handlers = {
                 'agent.image.parse': (p) => Methods.agent.image.parse(p),
                 'agent.image.ps': (p) => Methods.agent.image.ps(p),
+                'agent.image.edit': (p) => Methods.agent.image.edit(p),
                 'agent.image.classify': (p) => Methods.agent.image.classify(p),
                 'agent.image.generate': (p) => Methods.agent.image.generate(p),
                 'agent.image.process':  (p) => Methods.agent.image.process(p),
@@ -153,8 +167,20 @@ app.post('/jsonrpc', async (req, res) => {
                 },
                 // Per-capability model selection (admin) — gated by Router permit (agent.model.*) + defense-in-depth handler guard.
                 'agent.model.list':  () => { tokenLogger.assertStatsReadAuthorized(req); return require('./logic/model_config').listModels(); },
-                'agent.model.set':   (p) => { if (req.permit !== 'admin') throw jsonrpc.UNAUTHORIZED(); return require('./logic/model_config').setModel(p); },
-                'agent.model.reset': (p) => { if (req.permit !== 'admin') throw jsonrpc.UNAUTHORIZED(); return require('./logic/model_config').resetModel(p); },
+                'agent.model.set':   (p) => { if (!isAdmin) throw jsonrpc.UNAUTHORIZED(); return require('./logic/model_config').setModel(p); },
+                'agent.model.reset': (p) => { if (!isAdmin) throw jsonrpc.UNAUTHORIZED(); return require('./logic/model_config').resetModel(p); },
+                // Relay bot token lifecycle (admin only, for storage.asset direct bridge)
+                'agent.token.set':    async (p) => {
+                    if (!isAdmin) throw jsonrpc.UNAUTHORIZED();
+                    try {
+                        await relay.setToken(p || {});
+                        return { ok: true };
+                    } catch (e) {
+                        throw jsonrpc.INVALID_PARAMS(e.message);
+                    }
+                },
+                'agent.token.status': async ()  => { if (!isAdmin) throw jsonrpc.UNAUTHORIZED(); return relay.status(); },
+                'agent.token.clear':  async ()  => { if (!isAdmin) throw jsonrpc.UNAUTHORIZED(); await relay.clear(); return { ok: true }; },
                 'ping': () => ({
                     status: 'ok',
                     service: config.serviceName,
@@ -177,7 +203,7 @@ app.post('/jsonrpc', async (req, res) => {
             // Auto-reported to Redis via logger
             logger.error(`Error processing ${method}:`, err, { request: params });
 
-            jsonrpc.error(res, err.code ? err : jsonrpc.INTERNAL_ERROR(err.message), id);
+            jsonrpc.error(res, Number.isInteger(err.code) ? err : jsonrpc.INTERNAL_ERROR(err.message), id);
         }
     });
 });

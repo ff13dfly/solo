@@ -97,7 +97,8 @@ module.exports = [
             { name: 'mimeType', type: 'string', maxLength: 64, desc: 'MIME type' },
             { name: 'visibility', type: 'string', maxLength: 16, desc: 'public | internal | private (default: internal)' },
             { name: 'ttlSec', type: 'number', desc: 'Optional time-to-live in seconds (max 31536000) for temporary assets' },
-            { name: 'delegateDelete', type: 'string', maxLength: 64, pattern: 'id', desc: 'Optional principal UID permitted to delete this asset on behalf of owner' }
+            { name: 'delegateDelete', type: 'string', maxLength: 64, pattern: 'id', desc: 'Optional principal UID permitted to delete this asset on behalf of owner' },
+            { name: 'onBehalfOf', type: 'string', maxLength: 64, desc: 'Admin / system.* bot only: assign asset ownership to the originating caller UID' }
         ],
         returns: ['id', 'sha256', 'size', 'url'],
         returns_schema: ASSET_UPLOAD,
@@ -114,7 +115,8 @@ module.exports = [
             { name: 'mimeType', type: 'string', maxLength: 64, desc: 'MIME type (bound into the PUT signature)' },
             { name: 'visibility', type: 'string', maxLength: 16, desc: 'public | internal | private (default: internal)' },
             { name: 'ttlSec', type: 'number', desc: 'Optional time-to-live in seconds for temporary assets' },
-            { name: 'delegateDelete', type: 'string', maxLength: 64, pattern: 'id', desc: 'Optional principal UID permitted to delete this asset' }
+            { name: 'delegateDelete', type: 'string', maxLength: 64, pattern: 'id', desc: 'Optional principal UID permitted to delete this asset' },
+            { name: 'onBehalfOf', type: 'string', maxLength: 64, desc: 'Admin / system.* bot only: assign asset ownership to the originating caller UID' }
         ],
         returns: ['ticket', 'alreadyExists', 'key', 'contentType', 'expiresAt'],
         returns_schema: ASSET_PRESIGN,

@@ -95,6 +95,22 @@ describe('agent.* — actual return satisfies declared returns_schema (mock prov
         }
     });
 
+    test('agent.image.ps / edit / generate → { success, image, mimeType, items, metadata } match contract', async () => {
+        const onePxB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+        const psRes = await Methods.agent.image.ps({ image: onePxB64, prompt: 'white studio' });
+        expect(checkReturn(method('agent.image.ps'), psRes)).toEqual([]);
+        expect(psRes.success).toBe(true);
+        expect(Array.isArray(psRes.items)).toBe(true);
+
+        const editRes = await Methods.agent.image.edit({ image: onePxB64, prompt: 'lifestyle scene', n: 2 });
+        expect(checkReturn(method('agent.image.edit'), editRes)).toEqual([]);
+        expect(editRes.items).toHaveLength(2);
+
+        const genRes = await Methods.agent.image.generate({ prompt: 'minimalist lamp', n: 2 });
+        expect(checkReturn(method('agent.image.generate'), genRes)).toEqual([]);
+        expect(genRes.items).toHaveLength(2);
+    });
+
     // agent.focus is intentionally NOT driven here — see the header NOTE (its logic path eagerly
     // requires the Redis-connecting CapabilityManager singleton). Its contract is static-derived.
 });

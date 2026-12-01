@@ -224,13 +224,21 @@ module.exports = {
         }
     },
 
-    async psImage({ image, prompt, model }) {
-        logger.info('[Qwen/Wanxiang] PS Image (background erase)...');
+    async psImage({ image, mimeType, prompt, model, n = 1, fulfillmentId, profileId, _methodName = 'agent.image.ps' } = {}) {
+        logger.info(`[Qwen/Wanxiang] ${_methodName}...`);
         const { WANX_EDIT_API, MODEL_WANX_EDIT } = require('./constants');
-        const targetModel = model || MODEL_WANX_EDIT;
+        const rawModel = String(model || '').trim().replace(/^qwen[/:]/i, '').trim();
+        const targetModel = rawModel || MODEL_WANX_EDIT;
+        const count = Math.max(1, Math.min(4, Math.trunc(Number(n) || 1)));
 
         try {
-            const dataUri = image.startsWith('data:') ? image : `data:image/jpeg;base64,${image}`;
+            let dataUri;
+            if (Buffer.isBuffer(image)) {
+                dataUri = `data:${mimeType || 'image/png'};base64,${image.toString('base64')}`;
+            } else {
+                const str = String(image || '');
+                dataUri = str.startsWith('data:') ? str : `data:${mimeType || 'image/jpeg'};base64,${str}`;
+            }
 
             // Step 1: Submit async task
             const submitRes = await this._callApi(WANX_EDIT_API, {
@@ -239,7 +247,7 @@ module.exports = {
                     image: dataUri,
                     ...(prompt ? { prompt } : {}),
                 },
-                parameters: { n: 1 },
+                parameters: { n: count },
             }, targetModel, { 'X-DashScope-Async': 'enable' });
 
             const taskId = submitRes.output?.task_id;
@@ -248,17 +256,30 @@ module.exports = {
 
             // Step 2: Poll until done
             const result = await this._pollTask(taskId);
-            const url = result.output?.results?.[0]?.url;
+            const urls = (result.output?.results || []).map((r) => r && r.url).filter(Boolean);
+            const url = urls[0];
             if (!url) throw new Error('No output URL in Wanxiang result');
+
+            tokenLogger.log({
+                method: _methodName,
+                model: targetModel,
+                provider: 'qwen',
+                images: urls.length,
+                hasImageOutput: true,
+                fulfillmentId,
+                profileId,
+            });
 
             return {
                 success: true,
-                url,          // temporary CDN URL (valid ~24h)
-                metadata: { provider: 'qwen/wanxiang', model: targetModel, task_id: taskId }
+                url,
+                mimeType: 'image/png',
+                _rawItems: urls.map((u) => ({ url: u, mimeType: 'image/png' })),
+                metadata: { provider: 'qwen/wanxiang', model: targetModel, task_id: taskId, count: urls.length }
             };
         } catch (error) {
             if (error._isNetwork) throw error;
-            logger.error('[Qwen/Wanxiang] psImage Error:', error.message);
+            logger.error(`[Qwen/Wanxiang] ${_methodName} Error:`, error.message);
             throw error;
         }
     },

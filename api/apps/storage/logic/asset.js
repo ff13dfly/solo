@@ -226,6 +226,24 @@ module.exports = (redisClient, config, store) => {
         return Boolean(ctx && typeof ctx.user === 'string' && ctx.user.startsWith('system.') && !isScopedExternal(ctx));
     }
 
+    const PRINCIPAL_ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+    function resolveOwner(onBehalfOf, ctx) {
+        if (onBehalfOf !== undefined && onBehalfOf !== null && onBehalfOf !== '') {
+            const allowed = ctx === undefined
+                || (ctx && ctx.permit === 'admin' && !isScopedExternal(ctx))
+                || isSystemBot(ctx);
+            if (!allowed) {
+                throw jsonrpc.FORBIDDEN('Only admin or system.* bot may set onBehalfOf');
+            }
+            if (typeof onBehalfOf !== 'string' || !PRINCIPAL_ID_RE.test(onBehalfOf.trim())) {
+                throw jsonrpc.INVALID_PARAMS('onBehalfOf must be a valid principal identifier (1..64 chars)');
+            }
+            return onBehalfOf.trim();
+        }
+        return effectiveUser(ctx);
+    }
+
     function isExpired(meta) {
         if (!meta || !meta.expiresAt) return false;
         const expMs = new Date(meta.expiresAt).getTime();
@@ -499,11 +517,11 @@ module.exports = (redisClient, config, store) => {
         /**
          * upload — hash, dedup, persist bytes to the provider, generate thumbnails.
          */
-        async upload({ file, filename, mimeType, visibility, ttlSec, delegateDelete }, ctx) {
+        async upload({ file, filename, mimeType, visibility, ttlSec, delegateDelete, onBehalfOf }, ctx) {
             const buffer = Buffer.from(file, 'base64');
 
             // toFix §6.4 — ownership + visibility recorded at birth.
-            const owner = effectiveUser(ctx);
+            const owner = resolveOwner(onBehalfOf, ctx);
             const vis = visibility || (config.storage && config.storage.defaultVisibility) || 'internal';
             if (!VISIBILITIES.includes(vis)) {
                 throw jsonrpc.INVALID_PARAMS(`visibility must be one of: ${VISIBILITIES.join(', ')}`);
@@ -560,7 +578,7 @@ module.exports = (redisClient, config, store) => {
         /**
          * presign — issue a short-lived direct-upload ticket + presigned PUT URL (or CAS instant dedup).
          */
-        async presign({ filename, mimeType, size, sha256, visibility, ttlSec, delegateDelete } = {}, ctx) {
+        async presign({ filename, mimeType, size, sha256, visibility, ttlSec, delegateDelete, onBehalfOf } = {}, ctx) {
             if (!sha256 || typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(sha256)) {
                 throw jsonrpc.INVALID_PARAM('sha256 must be a 64-character lowercase hex string');
             }
@@ -574,7 +592,8 @@ module.exports = (redisClient, config, store) => {
                 throw jsonrpc.INVALID_PARAMS(`visibility must be one of: ${VISIBILITIES.join(', ')}`);
             }
             const ttlSecVal = validateTtlSec(ttlSec);
-            const owner = effectiveUser(ctx);
+            const owner = resolveOwner(onBehalfOf, ctx);
+            const issuer = effectiveUser(ctx);
             const ext = filename ? path.extname(filename) : '';
             const key = keyFor(cleanSha, ext);
             const contentType = mimeType || 'application/octet-stream';
@@ -603,6 +622,7 @@ module.exports = (redisClient, config, store) => {
                 delegateDelete: delegateDelete ? String(delegateDelete) : null,
                 key,
                 owner,
+                issuer,
                 createdAt: nowMs,
                 expiresAt: expiresAtMs,
             };
@@ -638,7 +658,8 @@ module.exports = (redisClient, config, store) => {
 
             const caller = effectiveUser(ctx);
             const isAdmin = ctx === undefined || (ctx && ctx.permit === 'admin' && !isScopedExternal(ctx));
-            if (!isAdmin && (ticketData.owner || null) !== (caller || null)) {
+            const ticketIssuer = ticketData.issuer !== undefined ? ticketData.issuer : ticketData.owner;
+            if (!isAdmin && (ticketIssuer || null) !== (caller || null) && (ticketData.owner || null) !== (caller || null)) {
                 throw jsonrpc.FORBIDDEN('Cannot commit another principal\'s upload ticket');
             }
 

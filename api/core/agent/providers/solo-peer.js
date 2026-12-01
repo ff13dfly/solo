@@ -54,6 +54,9 @@ class SoloPeerProvider {
         const usage = res && res.metadata && res.metadata.usage;
         const inputTokens = Number((usage && (usage.inputTokens ?? usage.prompt_tokens ?? usage.promptTokenCount)) || 0);
         const outputTokens = Number((usage && (usage.outputTokens ?? usage.completion_tokens ?? usage.candidatesTokenCount)) || 0);
+        const images = Array.isArray(res && res.items)
+            ? res.items.length
+            : (res && (res.image || res.assetId || res.url) && /^agent\.image\.(?:ps|edit|generate|process)$/.test(method) ? 1 : 0);
         tokenLogger.log({
             method,
             model: downstreamModel,
@@ -61,6 +64,7 @@ class SoloPeerProvider {
             tier: 'peer',
             inputTokens,
             outputTokens,
+            images,
             costUsd: 0,
         });
     }
@@ -134,6 +138,95 @@ class SoloPeerProvider {
             model: downstreamModel,
         }, { propagateHop: true });
         return this._decorateMetadata(res, downstreamModel, 'agent.image.classify');
+    }
+
+    resolveImageDownstreamModel(model) {
+        const raw = String(model || '').trim();
+        if (!raw || raw.toLowerCase() === 'solo-peer') return undefined;
+        return stripSoloPeerPrefix(raw, undefined);
+    }
+
+    _preparePeerImageParams(params = {}) {
+        const {
+            _methodName,
+            sourceAssetId: _dropSrcAsset,
+            storeAsset: _dropStore,
+            assetVisibility: _dropVis,
+            visibility: _dropVis2,
+            assetTtlSec: _dropTtl,
+            returnBase64: _dropRetB64,
+            fulfillmentId: _dropFid,
+            profileId: _dropProf,
+            ...rest
+        } = params;
+
+        const out = { ...rest };
+        if (Buffer.isBuffer(out.image)) {
+            const mime = out.mimeType || 'image/png';
+            out.image = `data:${mime};base64,${out.image.toString('base64')}`;
+        }
+        if (Buffer.isBuffer(out.mask)) {
+            out.mask = `data:image/png;base64,${out.mask.toString('base64')}`;
+        }
+        if (Array.isArray(out.images)) {
+            out.images = out.images.map((it) => {
+                if (Buffer.isBuffer(it)) {
+                    return { data: it.toString('base64'), mimeType: 'image/png' };
+                }
+                if (it && typeof it === 'object' && Buffer.isBuffer(it.buffer)) {
+                    return { data: it.buffer.toString('base64'), mimeType: it.mimeType || 'image/png' };
+                }
+                if (it && typeof it === 'object') {
+                    const { assetId: _dropItemAsset, buffer: _dropBuf, ...cleanIt } = it;
+                    return cleanIt;
+                }
+                return it;
+            });
+        }
+        return out;
+    }
+
+    _attachRawItemsFromPeer(res) {
+        if (!res || typeof res !== 'object' || res.success === false) return res;
+        if (Array.isArray(res.items) && res.items.length > 0) {
+            const rawItems = res.items.map((it) => {
+                if (it && typeof it.image === 'string' && it.image) {
+                    return {
+                        buffer: Buffer.from(it.image, 'base64'),
+                        mimeType: it.mimeType || 'image/png',
+                        width: it.width || null,
+                        height: it.height || null,
+                    };
+                }
+                if (it && typeof it.url === 'string' && it.url) {
+                    return { url: it.url, mimeType: it.mimeType || 'image/png' };
+                }
+                return null;
+            }).filter(Boolean);
+            if (rawItems.length > 0) {
+                return { ...res, _rawItems: rawItems };
+            }
+        }
+        return res;
+    }
+
+    async psImage(params = {}) {
+        const downstreamModel = this.resolveImageDownstreamModel(params.model);
+        const targetMethod = params._methodName === 'agent.image.edit' ? 'agent.image.edit' : 'agent.image.ps';
+        const rpcParams = this._preparePeerImageParams(params);
+        if (downstreamModel) rpcParams.model = downstreamModel;
+        else delete rpcParams.model;
+        const res = await this.peerRelay.call(targetMethod, rpcParams, { propagateHop: true });
+        return this._attachRawItemsFromPeer(this._decorateMetadata(res, downstreamModel || res?.metadata?.model || 'remote-default', targetMethod));
+    }
+
+    async generateImage(params = {}) {
+        const downstreamModel = this.resolveImageDownstreamModel(params.model);
+        const rpcParams = this._preparePeerImageParams(params);
+        if (downstreamModel) rpcParams.model = downstreamModel;
+        else delete rpcParams.model;
+        const res = await this.peerRelay.call('agent.image.generate', rpcParams, { propagateHop: true });
+        return this._attachRawItemsFromPeer(this._decorateMetadata(res, downstreamModel || res?.metadata?.model || 'remote-default', 'agent.image.generate'));
     }
 
     async scanLabel(params = {}) {

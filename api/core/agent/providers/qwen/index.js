@@ -17,12 +17,19 @@ class QwenProvider {
         this.apiKey = config.qwenApiKey;
     }
 
+    _resolveModel(model, fallback = 'qwen-turbo') {
+        const raw = String(model || '').trim().replace(/^qwen[/:]/i, '').trim();
+        if (!raw || raw.toLowerCase() === 'qwen') return fallback;
+        return raw;
+    }
+
     async _callApi(path, body, model, extraHeaders = {}) {
         return new Promise((resolve, reject) => {
             if (!this.apiKey) return reject(new Error('Missing DashScope API Key'));
 
+            const cleanModel = this._resolveModel(model, model);
             const payload = JSON.stringify({
-                model: model,
+                model: cleanModel,
                 input: body.input,
                 parameters: body.parameters || {}
             });

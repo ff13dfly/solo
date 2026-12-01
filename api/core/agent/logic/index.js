@@ -4,9 +4,72 @@ const jsonrpc = require('../handlers/jsonrpc');
 const ProviderFactory = require('../providers');
 const modelConfig = require('./model_config');
 const decideLogic = require('./decide');
+const imageAssetBridge = require('../lib/imageAssetBridge');
 const { createLogger } = require('../../../library/logger');
 
 const logger = createLogger(config.serviceName || 'agent');
+
+function assertValidCandidateCount(n) {
+    if (n === undefined || n === null) return;
+    const num = Number(n);
+    if (!Number.isInteger(num) || num < 1 || num > 4) {
+        throw jsonrpc.INVALID_PARAMS('n must be an integer between 1 and 4');
+    }
+}
+
+async function resolveProviderAndModel(capability, paramsModel) {
+    const { model: rawModel, explicit } = await modelConfig.resolveSpec(capability, paramsModel);
+    const { providerType, modelName } = ProviderFactory.parseModelSpec(config, rawModel, { capability, explicit });
+    const provider = ProviderFactory.getProvider(config, rawModel, { capability, explicit });
+    return { provider, providerType, model: modelName || undefined, rawModel, explicit };
+}
+
+async function runImageEditOrPs(params = {}, methodName = 'agent.image.ps', capability = 'image.ps') {
+    assertValidCandidateCount(params.n);
+    const hydrated = await imageAssetBridge.hydrateImageInputs(params, null, config);
+    const hasRef = Boolean(
+        hydrated.image
+        || (Array.isArray(hydrated.images) && hydrated.images.length > 0)
+    );
+    if (!hasRef) {
+        throw jsonrpc.MISSING_PARAM('image (or sourceAssetId / images[])');
+    }
+
+    const { provider, model, explicit } = await resolveProviderAndModel(capability, hydrated.model);
+
+    // Only delegate to legacy RemoveBgProvider when REMOVE_BG_API_KEY is set, provider is not mock,
+    // AND caller gave no explicit model, prompt, multi-image reference, or Gemini Image 3 layout/storage options.
+    if (
+        methodName === 'agent.image.ps'
+        && config.provider !== 'mock'
+        && config.removeBgApiKey
+        && !explicit
+        && !hydrated.prompt
+        && !hydrated.images
+        && !hydrated.aspectRatio
+        && !hydrated.imageSize
+        && !hydrated.storeAsset
+    ) {
+        const RemoveBgProvider = require('../providers/removebg');
+        const rbg = new RemoveBgProvider(config);
+        const rawRbg = await rbg.psImage({
+            ...hydrated,
+            image: Buffer.isBuffer(hydrated.image) ? hydrated.image.toString('base64') : hydrated.image,
+        });
+        return imageAssetBridge.finalizeImageOutput(rawRbg, hydrated, null, config);
+    }
+
+    if (!provider || typeof provider.psImage !== 'function') {
+        throw jsonrpc.INTERNAL_ERROR(`Selected AI provider does not support ${methodName}`);
+    }
+
+    const rawRes = await provider.psImage({
+        ...hydrated,
+        model,
+        _methodName: methodName,
+    });
+    return imageAssetBridge.finalizeImageOutput(rawRes, hydrated, null, config);
+}
 
 // --- AGENT LOGIC ENTRY ---
 
@@ -62,80 +125,77 @@ async function withRetryableError(fn, methodName) {
 const methods = {
     agent: {
         image: {
-            parse: async (params) => {
+            parse: async (params = {}) => {
                 return withRetryableError(async () => {
-                    const model = await modelConfig.resolve('image.parse', params.model);
-                    const provider = ProviderFactory.getProvider(config, model);
+                    const { provider, model } = await resolveProviderAndModel('image.parse', params.model);
                     if (params.mode === 'product') {
                         return await provider.extractProductInfo({ ...params, model });
                     }
                     return await provider.parseImage({ ...params, model });
                 }, 'agent.image.parse');
             },
-            ps: async (params) => {
-                return withRetryableError(async () => {
-                    if (config.removeBgApiKey && !params.model) {
-                        const RemoveBgProvider = require('../providers/removebg');
-                        const rbg = new RemoveBgProvider(config);
-                        return await rbg.psImage(params);
-                    }
-                    const model = await modelConfig.resolve('image.ps', params.model);
-                    const provider = ProviderFactory.getProvider(config, model);
-                    return await provider.psImage({ ...params, model });
-                }, 'agent.image.ps');
+            ps: async (params = {}) => {
+                return withRetryableError(() => runImageEditOrPs(params, 'agent.image.ps', 'image.ps'), 'agent.image.ps');
             },
-            classify: async (params) => {
+            edit: async (params = {}) => {
+                return withRetryableError(() => runImageEditOrPs(params, 'agent.image.edit', 'image.edit'), 'agent.image.edit');
+            },
+            classify: async (params = {}) => {
                 return withRetryableError(async () => {
-                    const model = await modelConfig.resolve('image.classify', params.model);
-                    const provider = ProviderFactory.getProvider(config, model);
+                    const { provider, model } = await resolveProviderAndModel('image.classify', params.model);
                     return await provider.classifyImage({ ...params, model });
                 }, 'agent.image.classify');
             },
-            generate: async (params) => {
+            generate: async (params = {}) => {
                 return withRetryableError(async () => {
-                    const model = await modelConfig.resolve('image.generate', params.model);
-                    const provider = ProviderFactory.getProvider(config, model || 'gemini');
-                    return await provider.generateImage({ ...params, model });
+                    if (!params.prompt || typeof params.prompt !== 'string') {
+                        throw jsonrpc.MISSING_PARAM('prompt');
+                    }
+                    assertValidCandidateCount(params.n);
+                    const hydrated = await imageAssetBridge.hydrateImageInputs(params, null, config);
+                    const { provider, model } = await resolveProviderAndModel('image.generate', hydrated.model);
+                    if (!provider || typeof provider.generateImage !== 'function') {
+                        throw jsonrpc.INTERNAL_ERROR('Selected AI provider does not support agent.image.generate');
+                    }
+                    const rawRes = await provider.generateImage({ ...hydrated, model });
+                    return imageAssetBridge.finalizeImageOutput(rawRes, hydrated, null, config);
                 }, 'agent.image.generate');
             },
-            process: async (params) => {
+            process: async (params = {}) => {
                 return withRetryableError(async () => {
-                    const model = await modelConfig.resolve('image.process', params.model);
-                    const provider = ProviderFactory.getProvider(config, model);
-                    return await provider.processImage({ ...params, model });
+                    assertValidCandidateCount(params.n);
+                    const { provider, model } = await resolveProviderAndModel('image.process', params.model);
+                    const rawRes = await provider.processImage({ ...params, model });
+                    return imageAssetBridge.finalizeImageOutput(rawRes, params, null, config);
                 }, 'agent.image.process');
             }
         },
         label: {
-            scan: async (params) => {
+            scan: async (params = {}) => {
                 return withRetryableError(async () => {
-                    const model = await modelConfig.resolve('label.scan', params.model);
-                    const provider = ProviderFactory.getProvider(config, model);
+                    const { provider, model } = await resolveProviderAndModel('label.scan', params.model);
                     return await provider.scanLabel({ ...params, model });
                 }, 'agent.label.scan');
             }
         },
         audio: {
-            transcribe: async (params) => {
+            transcribe: async (params = {}) => {
                 return withRetryableError(async () => {
-                    const model = await modelConfig.resolve('audio.transcribe', params.model);
-                    const provider = ProviderFactory.getProvider(config, model);
+                    const { provider, model } = await resolveProviderAndModel('audio.transcribe', params.model);
                     return await provider.transcribeAudio({ ...params, model });
                 }, 'agent.audio.transcribe');
             }
         },
         text: {
-            parse: async (params) => {
+            parse: async (params = {}) => {
                 return withRetryableError(async () => {
-                    const model = await modelConfig.resolve('text.parse', params.model);
-                    const provider = ProviderFactory.getProvider(config, model);
+                    const { provider, model } = await resolveProviderAndModel('text.parse', params.model);
                     return await provider.parseText({ ...params, model });
                 }, 'agent.text.parse');
             },
-            translate: async (params) => {
+            translate: async (params = {}) => {
                 return withRetryableError(async () => {
-                    const model = await modelConfig.resolve('text.translate', params.model);
-                    const provider = ProviderFactory.getProvider(config, model);
+                    const { provider, model } = await resolveProviderAndModel('text.translate', params.model);
                     return await provider.translateText({ ...params, model });
                 }, 'agent.text.translate');
             }
@@ -147,10 +207,9 @@ const methods = {
          *   1. Resolves system capabilities.
          *   2. Hands over to the LLM provider for zero-shot or context-aware matching.
          */
-        purpose: async (params) => {
+        purpose: async (params = {}) => {
             return withRetryableError(async () => {
-                const model = await modelConfig.resolve('agent.purpose', params.model);
-                const provider = ProviderFactory.getProvider(config, model);
+                const { provider, model } = await resolveProviderAndModel('agent.purpose', params.model);
 
                 // Frontend-driven Two-Step Matching
                 if (params.phase && params.context) {
@@ -178,17 +237,15 @@ const methods = {
                 });
             }, 'agent.purpose');
         },
-        chat: async (params) => {
+        chat: async (params = {}) => {
             return withRetryableError(async () => {
-                const model = await modelConfig.resolve('agent.chat', params.model);
-                const provider = ProviderFactory.getProvider(config, model);
+                const { provider, model } = await resolveProviderAndModel('agent.chat', params.model);
                 return await provider.chat({ ...params, model });
             }, 'agent.chat');
         },
-        focus: async (params) => {
+        focus: async (params = {}) => {
             return withRetryableError(async () => {
-                const model = await modelConfig.resolve('agent.focus', params.model);
-                const provider = ProviderFactory.getProvider(config, model);
+                const { provider, model } = await resolveProviderAndModel('agent.focus', params.model);
 
                 if (!params.workflow_id || !params.user_input) {
                     throw jsonrpc.INTERNAL_ERROR('Missing required params: workflow_id, user_input');
@@ -219,10 +276,9 @@ const methods = {
             }, 'agent.focus');
         },
         case: {
-            generate: async (params) => {
+            generate: async (params = {}) => {
                 return withRetryableError(async () => {
-                    const model = await modelConfig.resolve('agent.case.generate', params.model);
-                    const provider = ProviderFactory.getProvider(config, model);
+                    const { provider, model } = await resolveProviderAndModel('agent.case.generate', params.model);
 
                     const CapabilityManager = require('./capability');
                     const allCapabilities = await CapabilityManager.getCapabilities();

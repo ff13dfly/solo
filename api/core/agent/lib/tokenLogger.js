@@ -27,21 +27,27 @@ const IDEMP_KEY_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const TTL_90_DAYS = 90 * 86400;
 const IDEMP_TTL_SEC = 86400;
 
-// ── 计费参考单价（$/M tokens）── 仅供相对比较，不作结算依据 ──────────────
+// ── 计费参考单价（$/M tokens + imageOut $/张）── 仅供相对比较，不作结算依据 ────
 // 注意：更具体的 key 必须排在前面，避免 'gemini-2.5-flash' 先于 'gemini-2.5-flash-image' 命中
 const PRICING = {
-    'gemini-2.5-flash-image': { in: 0.075, out: 0.30, imageOut: 0.04 }, // 图片输出 $0.04/张
-    'gemini-2.5-flash':       { in: 0.075, out: 0.30 },
-    'gemini-2.0-flash':       { in: 0.075, out: 0.30 },
-    'qwen-vl-max':            { in: 1.10,  out: 1.10  },
-    'qwen-vl-plus':           { in: 0.50,  out: 0.50  },
-    'qwen-max':               { in: 1.60,  out: 6.40  },
-    'qwen-plus':              { in: 0.12,  out: 0.36  },
-    'qwen-turbo':             { in: 0.05,  out: 0.15  },
-    'gpt-4o-mini':            { in: 0.15,  out: 0.60  },
-    'gpt-4o':                 { in: 2.50,  out: 10.00 },
-    'deepseek-chat':          { in: 0.14,  out: 0.28  },
-    'default':                { in: 0.10,  out: 0.30  },
+    'gemini-3-pro-image':          { in: 2.00,  out: 12.00, imageOut: 0.134 },
+    'gemini-3.1-flash-lite-image': { in: 0.25,  out: 1.50,  imageOut: 0.035 },
+    'gemini-3.1-flash-image':      { in: 0.50,  out: 3.00,  imageOut: 0.067 },
+    'gemini-nano-banana-2.1':      { in: 0.50,  out: 3.00,  imageOut: 0.067 },
+    'gemini-2.5-flash-image':      { in: 0.30,  out: 2.50,  imageOut: 0.039 },
+    'gemini-2.5-flash':            { in: 0.075, out: 0.30 },
+    'gemini-2.0-flash':            { in: 0.075, out: 0.30 },
+    'wanx':                        { in: 0,     out: 0,     imageOut: 0.012 },
+    'background-generation':       { in: 0,     out: 0,     imageOut: 0.012 },
+    'qwen-vl-max':                 { in: 1.10,  out: 1.10  },
+    'qwen-vl-plus':                { in: 0.50,  out: 0.50  },
+    'qwen-max':                    { in: 1.60,  out: 6.40  },
+    'qwen-plus':                   { in: 0.12,  out: 0.36  },
+    'qwen-turbo':                  { in: 0.05,  out: 0.15  },
+    'gpt-4o-mini':                 { in: 0.15,  out: 0.60  },
+    'gpt-4o':                      { in: 2.50,  out: 10.00 },
+    'deepseek-chat':               { in: 0.14,  out: 0.28  },
+    'default':                     { in: 0.10,  out: 0.30  },
 };
 
 function resolveTier(provider, explicitTier) {
@@ -55,7 +61,7 @@ function resolveTier(provider, explicitTier) {
     return 'cloud';
 }
 
-function estimateCost(model, inputTokens, outputTokens, hasImageOutput, { tier = 'cloud', explicitCostUsd } = {}) {
+function estimateCost(model, inputTokens, outputTokens, hasImageOutput, { tier = 'cloud', explicitCostUsd, images } = {}) {
     if (typeof explicitCostUsd === 'number' && Number.isFinite(explicitCostUsd) && explicitCostUsd >= 0) {
         return +explicitCostUsd.toFixed(6);
     }
@@ -63,15 +69,21 @@ function estimateCost(model, inputTokens, outputTokens, hasImageOutput, { tier =
     if (tier === 'local' || tier === 'peer' || tier === 'rpa') {
         return 0;
     }
-    const m = model || '';
+    const m = String(model || '').replace(/^(?:gemini|qwen|openai)[/:]/i, '');
     const key = Object.keys(PRICING).find(k => k !== 'default' && m === k)
              || Object.keys(PRICING).find(k => k !== 'default' && m.startsWith(k))
              || 'default';
     const p = PRICING[key];
     const inCost  = (inputTokens  / 1_000_000) * p.in;
     const outCost = (outputTokens / 1_000_000) * p.out;
-    const imgCost = hasImageOutput ? (p.imageOut || 0) : 0;
-    return +(inCost + outCost + imgCost).toFixed(6);
+    const imgCount = (typeof images === 'number' && Number.isFinite(images) && images > 0)
+        ? Math.trunc(images)
+        : (hasImageOutput ? 1 : 0);
+    // When PRICING defines per-image output cost (imageOut) and outputTokens are already billed by image count,
+    // use imageOut * imgCount plus input token cost (avoiding double-charging image candidate tokens when imageOut is set).
+    const imgCost = imgCount > 0 ? imgCount * (p.imageOut || 0) : 0;
+    const effectiveOutCost = (imgCount > 0 && p.imageOut) ? 0 : outCost;
+    return +(inCost + effectiveOutCost + imgCost).toFixed(6);
 }
 
 function cleanKeySegment(raw, fallback = 'unknown') {
@@ -124,12 +136,16 @@ async function _writeUsage(redis, {
     const costUsd = estimateCost(model, inputTokens, outputTokens, hasImageOutput || imageCount > 0, {
         tier,
         explicitCostUsd,
+        images: imageCount,
     });
 
     const store = walContext.getStore() || {};
-    const candFid = explicitFulfillmentId || store.fulfillmentId || null;
+    const isRowScopedCaller = Boolean(store.owner && typeof store.owner === 'object' && Object.keys(store.owner).length > 0);
+    const safeExplicitFid = !isRowScopedCaller ? explicitFulfillmentId : null;
+    const safeExplicitProf = !isRowScopedCaller ? explicitProfileId : null;
+    const candFid = safeExplicitFid || store.fulfillmentId || null;
     const fulfillmentId = (typeof candFid === 'string' && FULFILLMENT_ID_RE.test(candFid)) ? candFid : null;
-    const candProf = explicitProfileId || store.profileId || null;
+    const candProf = safeExplicitProf || store.profileId || null;
     const profileId = (typeof candProf === 'string' && FULFILLMENT_PROFILE_RE.test(candProf)) ? candProf : null;
     const uid = explicitUid || store.uid || null;
     const trace = explicitTrace || store.trace || null;
@@ -360,18 +376,25 @@ module.exports = {
             }
         }
 
-        const out = await _writeUsage(client, {
-            ...params,
-            tier,
-            method: params.method || 'agent.stats.record',
-            model: params.model || provider,
-        });
-        return {
-            recorded: true,
-            duplicate: false,
-            tier: out.tier,
-            costUsd: out.costUsd,
-        };
+        try {
+            const out = await _writeUsage(client, {
+                ...params,
+                tier,
+                method: params.method || 'agent.stats.record',
+                model: params.model || provider,
+            });
+            return {
+                recorded: true,
+                duplicate: false,
+                tier: out.tier,
+                costUsd: out.costUsd,
+            };
+        } catch (writeErr) {
+            if (idempotencyKey) {
+                await client.del(`AGENT:TOKEN:IDEMP:${idempotencyKey}`).catch(() => {});
+            }
+            throw writeErr;
+        }
     },
 
     /**

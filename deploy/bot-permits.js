@@ -49,6 +49,9 @@ const BOT_PERMITS = {
     // 缺席时优雅降级:无附件能力 + 失败只记台账 —— 普通 send 不依赖本 bot。
     'system.gateway':      { storage: ['storage.asset.get', 'storage.asset.resolve'], user: ['user.token.refresh'] },
 
+    // agent 图像资产直通桥:支持 sourceAssetId 按 ID 读源图及 storeAsset=true 将 2K/4K 生成图经 presign/commit 直落 Solo OSS。
+    'system.agent':        { storage: ['storage.asset.get', 'storage.asset.resolve', 'storage.asset.upload', 'storage.asset.presign', 'storage.asset.commit'], user: ['user.token.refresh'] },
+
     // fulfillment:emit EVENT:FULFILLMENT:*(经 Router 事件注册表)+ 调 agent.chat 做 profile.generate(NL → profile)
     // + 后台 reaper/delay 经 Router 触发 fulfillment.instance.{reap,flush} 以走标准 _tasks 白名单与租户降权链路。
     'system.fulfillment':  { agent: ['agent.chat'], fulfillment: ['fulfillment.instance.reap', 'fulfillment.instance.flush'], user: ['user.token.refresh'] },

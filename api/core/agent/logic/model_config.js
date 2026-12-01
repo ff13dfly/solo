@@ -15,14 +15,15 @@ const TTL_MS = 60_000;
 const HARDCODED_DEFAULTS = {
     // 图像
     'image.parse':              'gemini-2.5-flash',  // mode='product' 时也走此 key
-    'image.generate':           'gemini-2.0-flash-exp',
+    'image.generate':           null,                // null = 走 provider default (gemini-2.5-flash-image)
     'image.classify':           'qwen-vl-plus',
     // Only QwenProvider implements processImage (DashScope background-generation). The
     // name just selects the provider (must start with 'qwen' — see providers/index.js
     // auto-detect); processImage ignores it and uses MODEL_BG_GEN internally. A gemini
     // default here routed to a provider with no processImage -> runtime crash.
     'image.process':            'qwen-bg-gen',
-    'image.ps':                 null,           // null = 走 removebg / provider default
+    'image.ps':                 null,           // null = 走 provider default (gemini-2.5-flash-image) 或显式 removebg
+    'image.edit':               null,           // null = 走 provider default (gemini-2.5-flash-image)
     // 音频 / 标签
     'audio.transcribe':         'gemini-2.5-flash',
     'label.scan':               'qwen-vl-plus',
@@ -69,10 +70,10 @@ async function getModelMap() {
     const now = Date.now();
     if (!_cache || now - _cacheAt > TTL_MS) {
         const overrides = await _load();
-        _cache = { ...HARDCODED_DEFAULTS, ...overrides };
+        _cache = { map: { ...HARDCODED_DEFAULTS, ...overrides }, overrides };
         _cacheAt = now;
     }
-    return _cache;
+    return _cache.map;
 }
 
 /**
@@ -84,6 +85,23 @@ async function resolve(capability, paramsModel) {
     if (paramsModel) return paramsModel;
     const map = await getModelMap();
     return map[capability] || null;
+}
+
+/**
+ * 解析 capability 模型并标记是否来自显式指定（调用方 params.model 或 Redis 管理员覆盖），
+ * 以便 AI_PROVIDER=ollama 混合主从拓扑区分「硬编码兜底」与「显式云端模型路由」。
+ */
+async function resolveSpec(capability, paramsModel) {
+    if (paramsModel) {
+        return { model: paramsModel, explicit: true };
+    }
+    await getModelMap();
+    const overrides = (_cache && _cache.overrides) || {};
+    if (Object.prototype.hasOwnProperty.call(overrides, capability) && overrides[capability]) {
+        return { model: overrides[capability], explicit: true };
+    }
+    const map = (_cache && _cache.map) || HARDCODED_DEFAULTS;
+    return { model: map[capability] || null, explicit: false };
 }
 
 // ── Admin write path (agent.model.*) — replaces the redis-cli-only workflow ────────
@@ -136,4 +154,4 @@ async function resetModel({ capability } = {}) {
     return { capability, effective: HARDCODED_DEFAULTS[capability], reset: true };
 }
 
-module.exports = { init, resolve, getModelMap, listModels, setModel, resetModel, REDIS_KEY, HARDCODED_DEFAULTS };
+module.exports = { init, resolve, resolveSpec, getModelMap, listModels, setModel, resetModel, REDIS_KEY, HARDCODED_DEFAULTS };

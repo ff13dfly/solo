@@ -186,5 +186,6 @@ module.exports = {
         '<rootDir>/tests/unit/doctor-manifest.test.js',
         '<rootDir>/tests/unit/agent-fulfillment-metering.test.js',
         '<rootDir>/tests/unit/security-run2-v137.test.js',
+        '<rootDir>/tests/unit/agent-image-generation-hybrid.test.js',
     ],
 };

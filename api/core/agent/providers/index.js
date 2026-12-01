@@ -15,25 +15,57 @@ const { createLogger } = require('../../../library/logger');
 
 const logger = createLogger('agent');
 
+const OLLAMA_SUPPORTED_CAPABILITIES = new Set([
+    'agent.chat', 'chat', 'agent.purpose', 'agent.focus', 'agent.decide',
+    'text.parse', 'text.translate', 'image.parse', 'image.classify', 'label.scan',
+]);
+
+function detectVendorFromBareModel(rawModel, assertNotProductionMock) {
+    if (!rawModel) return null;
+    const low = rawModel.toLowerCase();
+    // Bare Ollama tag syntax like `qwen3.5:9b` or `deepseek-r1:8b` (colon tag)
+    if (/^[a-z0-9._-]+:[a-z0-9._-]+$/i.test(rawModel)) {
+        return 'ollama';
+    }
+    if (low.includes('gemini') || low.startsWith('imagen')) return 'gemini';
+    if (low.startsWith('qwen') || low.startsWith('wanx') || low === 'background-generation') return 'qwen';
+    if (low.startsWith('gpt') || low.startsWith('dall-e') || low.includes('openai')) return 'openai';
+    if (low === 'bitexing') return 'bitexing';
+    if (low.startsWith('mock')) return assertNotProductionMock('mock');
+    return null;
+}
+
+function hasLocalProviderKey(config = {}, providerType = '') {
+    switch (String(providerType || '').toLowerCase()) {
+        case 'gemini':   return Boolean(config.geminiApiKey);
+        case 'qwen':     return Boolean(config.qwenApiKey);
+        case 'openai':   return Boolean(config.openaiApiKey);
+        case 'bitexing': return Boolean(config.bitexingApiKey);
+        default:         return true;
+    }
+}
+
 class ProviderFactory {
     static instances = {};
 
     /**
-     * Resolve provider type from config and model identifier.
+     * Parse `{ providerType, modelName }` from config + rawModel + optional capability context.
      *
-     * Priority:
-     *   1. `config.provider === 'mock'` (hermetic test lock — always wins).
-     *   2. Explicit namespace prefix on `model`:
-     *      `solo-peer/<model>`, `ollama/<model>`, `openai/<model>`,
-     *      `qwen/<model>`, `gemini/<model>`, `bitexing/<model>`, `mock/<model>`
-     *      (also accepts `<provider>:<model>` when `<provider>` is an exact provider id).
-     *   3. Explicit `config.provider === 'ollama'` or `'solo-peer'` when `model` is bare
-     *      or uses an Ollama tag (`qwen3.5:9b`, `llama3.2:latest`, etc.).
-     *   4. Legacy bare model-name auto-detection (`qwen-*`, `gemini-*`, `gpt-*`, `bitexing`, `mock*`).
+     * Fixes hybrid `AI_PROVIDER=ollama` and `AI_PROVIDER=solo-peer` routing:
+     *   1. Strips explicit `<provider>/<model>` or `<provider>:<model>` namespace prefixes for
+     *      `gemini`, `qwen`, `openai`, `ollama`, `bitexing`, and `mock` (while preserving downstream
+     *      sub-prefix for `solo-peer` when a headless peer node lacks local cloud keys).
+     *   2. When `AI_PROVIDER=ollama`, keeps zero-cost local `ollama` for all supported text/vision
+     *      capabilities unless an explicit cloud model (`params.model` or Redis override) was given,
+     *      and automatically routes unsupported image-generation/editing capabilities (`image.ps`,
+     *      `image.edit`, `image.generate`, `image.process`, `audio.transcribe`) to the cloud provider.
      */
-    static resolveProviderType(config = {}, model = '') {
+    static parseModelSpec(config = {}, model = '', opts = {}) {
         const defaultType = String(config.provider || 'gemini').toLowerCase();
-        if (defaultType === 'mock') return 'mock';
+        const rawModel = String(model || '').trim();
+        if (defaultType === 'mock') {
+            return { providerType: 'mock', modelName: rawModel.replace(/^mock[/:]/i, '').trim() || 'mock-1' };
+        }
 
         const assertNotProductionMock = (candidate) => {
             if (candidate === 'mock' && process.env.NODE_ENV === 'production' && config.allowMockProvider !== true) {
@@ -42,41 +74,81 @@ class ProviderFactory {
             return candidate;
         };
 
-        const rawModel = String(model || '').trim();
         if (rawModel) {
             const prefixMatch = rawModel.match(/^(solo-peer|ollama|openai|qwen|gemini|bitexing|mock)[/:](.+)$/i);
             if (prefixMatch) {
-                return assertNotProductionMock(prefixMatch[1].toLowerCase());
+                const providerType = assertNotProductionMock(prefixMatch[1].toLowerCase());
+                const rest = prefixMatch[2].trim();
+                if (providerType === 'solo-peer' && /^solo-peer(?:$|[/:])/i.test(rest)) {
+                    throw new Error(`Recursive solo-peer model routing is not allowed ("${rawModel}")`);
+                }
+                if (defaultType === 'solo-peer' && providerType !== 'solo-peer' && providerType !== 'mock' && !hasLocalProviderKey(config, providerType)) {
+                    return { providerType: 'solo-peer', modelName: rawModel };
+                }
+                return {
+                    providerType,
+                    modelName: rest,
+                };
             }
             const exactProvider = rawModel.toLowerCase();
             if (['solo-peer', 'ollama', 'openai', 'qwen', 'gemini', 'bitexing', 'mock'].includes(exactProvider)) {
-                return assertNotProductionMock(exactProvider);
+                const validType = assertNotProductionMock(exactProvider);
+                if (defaultType === 'solo-peer' && validType !== 'solo-peer' && validType !== 'mock' && !hasLocalProviderKey(config, validType)) {
+                    return { providerType: 'solo-peer', modelName: rawModel };
+                }
+                return {
+                    providerType: validType,
+                    modelName: '',
+                };
             }
         }
 
-        // If AI_PROVIDER is explicitly set to 'ollama' or 'solo-peer', keep it unless
-        // the caller explicitly passed a cloud namespace prefix above.
-        if (defaultType === 'ollama' || defaultType === 'solo-peer') {
-            return defaultType;
+        const capability = String((opts && opts.capability) || '').trim();
+        const explicit = Boolean(opts && opts.explicit);
+
+        if (defaultType === 'solo-peer') {
+            if (explicit) {
+                const explicitVendor = detectVendorFromBareModel(rawModel, assertNotProductionMock);
+                if (explicitVendor && explicitVendor !== 'ollama' && hasLocalProviderKey(config, explicitVendor)) {
+                    return { providerType: explicitVendor, modelName: rawModel };
+                }
+            }
+            return { providerType: 'solo-peer', modelName: explicit ? rawModel : '' };
+        }
+
+        if (defaultType === 'ollama') {
+            const detected = detectVendorFromBareModel(rawModel, assertNotProductionMock);
+            const capabilitySupportedByOllama = !capability || OLLAMA_SUPPORTED_CAPABILITIES.has(capability);
+            if (explicit && detected && detected !== 'ollama') {
+                return { providerType: detected, modelName: rawModel };
+            }
+            if (!capabilitySupportedByOllama) {
+                if (detected && detected !== 'ollama') {
+                    return { providerType: detected, modelName: rawModel };
+                }
+                if (config.geminiApiKey) return { providerType: 'gemini', modelName: '' };
+                if (config.qwenApiKey) return { providerType: 'qwen', modelName: '' };
+                if (config.openaiApiKey) return { providerType: 'openai', modelName: '' };
+            }
+            return { providerType: 'ollama', modelName: explicit ? rawModel : '' };
         }
 
         if (rawModel) {
-            // Bare Ollama tag syntax like `qwen3.5:9b` or `deepseek-r1:8b` (colon tag)
-            if (/^[a-z0-9._-]+:[a-z0-9._-]+$/i.test(rawModel)) {
-                return 'ollama';
+            const detected = detectVendorFromBareModel(rawModel, assertNotProductionMock);
+            if (detected) {
+                return { providerType: detected, modelName: rawModel };
             }
-            if (rawModel.startsWith('qwen')) return 'qwen';
-            if (rawModel.includes('gemini')) return 'gemini';
-            if (rawModel.startsWith('gpt') || rawModel.includes('openai')) return 'openai';
-            if (rawModel === 'bitexing') return 'bitexing';
-            if (rawModel.startsWith('mock')) return assertNotProductionMock('mock');
         }
 
-        return defaultType;
+        return { providerType: defaultType, modelName: rawModel };
     }
 
-    static getProvider(config, model) {
-        const type = this.resolveProviderType(config, model);
+    static resolveProviderType(config = {}, model = '', opts = {}) {
+        return this.parseModelSpec(config, model, opts).providerType;
+    }
+
+    static getProvider(config, model, opts = {}) {
+        const type = this.resolveProviderType(config, model, opts);
         const agentsCfg = (config && config.agents) || {};
 
         if (!this.instances[type]) {

@@ -73,6 +73,7 @@ function isPrivateOrReservedIp(ip, { allowLoopback = false } = {}) {
  *   - Legacy Steward env: `STEWARD_OUTBOUND_ALLOW_TAILNET_IPS="100.68.103.124,100.71.109.85"` (matches `*.w3os.net` or direct IP)
  */
 function parseTrustedPeers(trustedPeersOpt) {
+    if (trustedPeersOpt === false) return [];
     const entries = [];
     const addEntry = (hostPattern, ip) => {
         const cleanIp = normalizeHostname(ip);
@@ -385,7 +386,7 @@ async function outboundRequest(urlInput, {
     }
 
     const effectiveTimeout = Math.min(Math.max(Number(timeoutMs) || DEFAULT_TIMEOUT_MS, 500), MAX_TIMEOUT_MS);
-    const effectiveMaxBody = Math.min(Math.max(Number(maxBodyBytes) || MAX_BODY_BYTES, 1024), MAX_BODY_BYTES * 10);
+    const effectiveMaxBody = Math.min(Math.max(Number(maxBodyBytes) || MAX_BODY_BYTES, 1024), 32 * 1024 * 1024);
     const redirectLimit = followRedirects ? Math.min(Math.max(Number(maxRedirects) || 0, 0), 10) : 0;
 
     let redirectsFollowed = 0;

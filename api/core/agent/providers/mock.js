@@ -105,4 +105,33 @@ module.exports = class MockProvider {
             metadata: { provider: 'mock', model: 'mock-1', echo: true },
         };
     }
+
+    async psImage({ prompt, model, n = 1, _methodName = 'agent.image.ps' } = {}) {
+        // Deterministic 1x1 white PNG for hermetic contract tests
+        const png1x1 = Buffer.from(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+            'base64'
+        );
+        const count = Math.max(1, Math.min(4, Math.trunc(Number(n) || 1)));
+        const items = Array.from({ length: count }, () => ({
+            buffer: png1x1,
+            mimeType: 'image/png',
+            width: 1,
+            height: 1,
+        }));
+        return {
+            success: true,
+            image: png1x1.toString('base64'),
+            mimeType: 'image/png',
+            width: 1,
+            height: 1,
+            size: png1x1.length,
+            _rawItems: items,
+            metadata: { provider: 'mock', model: model || 'mock-1', method: _methodName, promptEcho: prompt ?? '' },
+        };
+    }
+
+    async generateImage({ prompt, model, n = 1 } = {}) {
+        return this.psImage({ prompt, model, n, _methodName: 'agent.image.generate' });
+    }
 };
