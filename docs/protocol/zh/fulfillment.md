@@ -1,12 +1,15 @@
 # 履约生命周期协议 (Fulfillment Lifecycle Protocol)
 
 > [!NOTE]
-> **实现状态：🟢 v1 核心与跨栈 RPA 七项协同原语已落地（`v1.3.4+`）。** 声明式状态机、Profile 投稿审批与完整性锁（`approvedDigest`）、JsonLogic 条件与证据完整性门禁（`evidence`）、`_tasks` 异步发射、声明式跨栈异步委托（`peer_rpc_with_callback`）、批量工单扇入屏障（`fulfillment.barrier.*`）、乐观并发锁（`expectedTransitionId`）、状态停留超时自愈（`stateTtls` + `reap`）、任意态人工协办断点栈（`suspend` + `resume`）、一次性安全回调令牌（`token.issue` + `callback`）及来源幂等创建（`idempotent`）均已生产可用。§6.2 `ai_hooks` 与 `type: "workflow"` 编排器直调目前仍为 **🟡 草案·未实现**（跨服务动作统一走 `type: "task"` / `_tasks`、`kind: "peer_rpc_with_callback"` 或事件总线触发）。示例中的 erp/sale/commodity 等为业务举例，SOLO 本身不含这些服务。
+> **实现状态：🟢 v1.7 核心与跨栈 RPA 协同原语已全部落地（`v1.3.7`）；🟡 v1.8 声明式收敛原语（§2.2 动作扩展、§2.2.1~§2.2.4、§3.4、Lint 规则 10~15）协议已定稿，待引擎落地。**
+> - **🟢 已生产可用（`v1.3.7`）**：声明式状态机、Profile 投稿审批与完整性锁（`approvedDigest`）、JsonLogic 条件与 `meta_fields[].source` 自动补拉、反静默假成功证据门禁（`evidence`）、`_tasks` 与 Action 级声明式延迟（`delayMs` / `notBefore`）、声明式跨栈异步委托（`peer_rpc_with_callback` 含 `resultMetaKey` / `onError`）、批量工单扇入屏障（`fulfillment.barrier.*`）、乐观并发锁（`expectedTransitionId`）、状态停留超时自愈（`stateTtls` + `reap`）、任意态人工协办断点栈（`suspend` + `resume`）、一次性安全回调令牌（`token.issue` + `callback`）及来源幂等创建（`idempotent`）。
+> - **🟡 v1.8 新增声明式收敛规范（待引擎落地，全部 opt-in）**：① 动作级不可逆副作用锁 `once` / `onceKey` 与 `kind: "barrier_checkin"`；② `profile.stateGuards`（业务终态 `terminal` 与不可重入 `nonRepeatable`，纳入审批摘要；`state_meta.group` 仅作 UI 聚合）；③ `transition.prepare`（规则选定后的幂等前置准备与瞬态键 `transientKeys`）；④ `profile.concurrency`（`activeKey` 活跃单防重 + 跨 Profile 物理共享资源车道 `lane`）；⑤ `profile.assistPolicy`（确定性挂起分诊 + 引擎自管计数器 + `resumeEvent` 有界续跑；AI 诊断仍走 nexus 哨兵）。
+> - **🟡 远期草案**：§6.2 通用 `ai_hooks` 与 `type: "workflow"` 编排器直调。示例中的 erp/sale/commodity/company 等为业务举例，SOLO 本身不含这些业务服务。
 
 ---
 
-> **协议版本**: 1.7.0
-> **状态**: 已实现 (v1.3.4+)
+> **协议版本**: 1.8.0
+> **状态**: v1.0–v1.7 已实现 (`v1.3.7`) · v1.8 声明式收敛扩展已定稿（opt-in，向后兼容）
 > **作者**: Antigravity & Fuu & Claude
 
 ---
@@ -182,8 +185,9 @@
 | 字段 | 必填 | 说明 |
 |------|------|------|
 | `event` | 是 | 触发本次切换的事件名，同一 `(from, to)` 可有多个 event；同一 `(event, from)` 可有多条带不同 `condition` 的分支（按顺序取第一条满足条件的规则） |
-| `from` | 是 | 来源状态 |
-| `to` | 是 | 目标状态（由引擎根据命中规则派生，调用方从不传目标状态） |
+| `from` | 是 | 来源状态（支持 `'*'` 通配非终态来源，默认不可从内置终态 `COMPLETED`/`CANCELLED` 复活，除非管理员 `override`） |
+| `to` | 是 | 目标状态（由引擎根据命中规则派生，调用方从不传目标状态；受 `stateGuards[to].nonRepeatable` 约束，见 §2.2.1） |
+| `prepare` | 否 | **前置准备算子**（🟡 `v1.8`）：规则选定后、证据门禁前，在实例锁内调用本栈幂等准备方法；输出只供 `evidence` 与 `actions` 消费，瞬态键不落盘（见 §2.2.2） |
 | `condition` | 否 | JsonLogic 条件，缺省则无条件允许；数值比较（`<`/`<=`/`>`/`>=`）遇缺失字段（`undefined`/`null`/`""`）一律 fail-closed 判假 |
 | `evidence` | 否 | **反静默假成功证据门禁**（`v1.3.3`）：在状态落定前校验 `instance.meta` 证据完整性（见下方 `evidence` 字段表） |
 | `actions` | 否 | 切换成功后发射的动作列表（见下方 Action 类型） |
@@ -212,6 +216,7 @@
 |--------|------|----------|
 | `task`（默认） | 通过 `_tasks` 交 Router 异步派发单个本栈 RPC（自动注入 `idempotency_key: "{transition_id}:A{idx}"`） | 🟢 已实现 |
 | `peer_rpc_with_callback` | 声明式跨栈异步委托：引擎在状态落盘时自动签发绑定当前 `transition_id` 的单次 `flcb_...` 回调令牌，经 `library/peer-relay` 向对端 SOLO 栈（如 `steward.bridge.dispatch`）投递并注入 `upstream.callbackToken` | 🟢 已实现 |
+| `barrier_checkin` | 声明式批次屏障打卡：状态提交后由引擎进程内按实例冻结的 `$owner` 作用域幂等调用 `barrier.checkin`，齐套时唯一一次触发 `onSettled` | 🟡 `v1.8` 待落地 |
 | `workflow` | 调用编排器执行多步 workflow，支持 `on_complete` 回调 | 🟡 草案·未实现（当前统一通过 `type: "task"` 或 `EVENT:FULFILLMENT:TRANSITIONED` 事件触发编排器） |
 
 **`type: "task"` 专属字段：**
@@ -235,6 +240,208 @@
 | `resultMetaKey` | 可选，合法非敏感字段名。投递成功时将对端返回值（经 `stripSensitiveMeta` 脱敏）原子写回 `instance.meta[resultMetaKey]`（如保存 Steward `bridgeId`/`jobId`）；投递失败时写入 `{ ok: false, error }` |
 | `onError` | 可选，`{ event?: string, metaKey?: string, reasonCode?: string }`。当对端 `endpoint` 未配置或 RPC 投递失败时，引擎立即作废并清理刚签发的 `flcb_` 令牌，将 `{ method, endpoint, code, message, at }` 写入 `meta[metaKey]`，并在当前跃迁锁内携带 `expectedTransitionId` 自动触发 `onError.event`（支持填 Profile 中从目标态出发的事件名，或填内置 `'suspend'` 直接断点挂起至 `ASSIST_REQUIRED`）。此外，含该类动作的 `transition` 响应会附带 `_peerDispatch: [{ actionIndex, method, ok, result?, error? }]` 供调用方即时观测 |
 
+**`kind: "barrier_checkin"` 专属字段（🟡 `v1.8`）：**
+
+| 字段 | 说明 |
+|------|------|
+| `barrierKey` | 必填。汇聚屏障键（字符串常量或 JsonLogic，如 `{ "var": "instance.meta.batchBarrierKey" }`）。求值为空且 `skipIfEmpty !== false` 时静默跳过，使同一份 Profile 同时兼容单笔直跑与批量扇出 |
+| `itemId` | 可选，打卡子项标识（默认 `instance.id`） |
+| `outcome` | `'DONE'`（默认）\| `'FAILED'` \| `'SKIPPED'` |
+| `result` | 可选，写入 `barrier.items[itemId].result` 的摘要（按 §3.2 `actions.params` 规则求值，经 `stripSensitiveMeta` 脱敏） |
+| `skipIfEmpty` | 可选布尔值（默认 `true`） |
+
+执行语义：
+- **作用域取实例而非调用方**：屏障键按**实例创建时冻结的 `$owner` 作用域**派生，而不是按本次推进的调用方派生。`flcb_` 回调、`reap` 超时收割、延迟动作到期等无调用方 owner 的路径，也能命中正确的屏障；跨作用域的屏障一律视为不存在。
+- **进程内直调，不走 `_tasks`**：状态提交成功后，由引擎在进程内直接调用 `barrier.checkin`，不经过 Router `_tasks` 白名单。按 `(barrierKey, itemId)` 幂等，重复打卡无副作用。
+- **失败语义**：打卡异常不回滚已提交的状态，错误写入引擎自管字段 `instance.barrierCheckins[]`（调用方不可写），由 `fulfillment.barrier.reap` 的超时分支兜底。
+
+**通用动作字段 `once` / `onceKey`（🟡 `v1.8`，适用于 `task` 与 `peer_rpc_with_callback`）：**
+
+用于把不可逆副作用（如向税局提交蓝票、正式打款、正式发布）锁成**每个实例至多发射一次**。锁加在动作上，而不是加在状态上：同状态自环（如 `EXECUTING_TASK → EXECUTING_TASK` 的重派事件）照样会被拦住。
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `once` | `boolean?` | 为 `true` 时，引擎在提交跃迁的同一 CAS 事务内，把该动作的 `onceKey` 登记到引擎自管字段 `instance.firedOnce`（调用方不可写）。此后任何跃迁只要命中带同一 `onceKey` 的动作，**整条跃迁被拒绝**（错误码 `-32602`，`data.reason = 'ONCE_ACTION_ALREADY_FIRED'`），状态不变 |
+| `onceKey` | `string?` | 可选，显式指定幂等锁键（`/^[a-z][a-z0-9_]{0,63}$/`）。默认 `"{event}:{from}:A{idx}"`。多条跃迁共享同一不可逆副作用时（如 `pack_ready` 与 `retry_submit` 都会提交税局），应声明相同的 `onceKey`（如 `tax_submit`） |
+
+- 登记发生在**状态提交时**，而不是投递成功时：宁可投递失败后由人工核实，也绝不自动重放不可逆写操作。
+- 管理员 `override` 默认同样受 `once` 约束；只有显式传入 `replayOnce: true` 且附 `reason`，才可重放。该次跃迁写入 `history[].forced` 与 `history[].replayOnce`，永久可审计。
+
+#### 2.2.1 状态守卫与业务终态 (`profile.stateGuards`，🟡 `v1.8`)
+
+`stateGuards` 是**可执行块**，纳入审批摘要（`approvedDigest`），改动即触发回审。`state_meta` 仍然只是 UI 展示块（`label` / `group` / 展示用 `terminal`），**不纳入摘要、不影响引擎行为**。
+
+```json
+"stateGuards": {
+  "FAILED":        { "terminal": true },
+  "C1_TAX_SUBMIT": { "nonRepeatable": true }
+},
+"state_meta": {
+  "C1_TAX_SUBMIT": {
+    "label": { "zh": "税局蓝票开具提交", "en": "Tax Submit" },
+    "group": { "key": "EXECUTING", "label": { "zh": "执行开票中", "en": "Executing" } }
+  }
+}
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `stateGuards[S].terminal` | `boolean?` | 声明业务终态（引擎内置终态只有 `COMPLETED` / `CANCELLED`）。**仅被 v1.8 新原语消费**：释放 `concurrency.activeKey` 与车道租约、终止 `assistPolicy` 调度。存量行为（`'*'` 通配禁止复活、终态吊销回调令牌）保持只认内置终态，确保未声明新原语的 Profile 行为零变化 |
+| `stateGuards[S].nonRepeatable` | `boolean?` | 实例 `history` 中一旦进入过 `S`，此后任何**从其他状态**进入 `S` 的跃迁（含 `callback`、`reap`）都会被拒绝（错误码 `-32602`，`data.reason = 'NON_REPEATABLE_STATE'`）。**豁免**：① `resume` / 解除 `hold` 原路恢复到 `S`；② `S → S` 自环（自环上的不可逆副作用由动作级 `once` 约束）。管理员 `override` 必须附 `reason`，并记入 `history[].forced` |
+| `state_meta[S].group` | `string \| { key, label }` | 仅用于 UI 宏观阶段聚合。底层状态可以拆细，各自绑定 `evidence`、`stateTtls` 与 `stateGuards`，前端进度条按 `group` 聚合展示，避免在单一状态内嵌套二级 `meta.phase` 状态机 |
+
+#### 2.2.2 跃迁前置准备算子 (`transition.prepare`，🟡 `v1.8`)
+
+用于在派单前同步计算参数，或封装一次性加密凭据（如节点公钥 `sealedInputs`），替代业务仓自建的串行锁与二级 phase 分发器。
+
+```json
+{
+  "event": "pack_ready",
+  "from": "B_PACKING",
+  "to": "C1_TAX_SUBMIT",
+  "prepare": {
+    "service": "company",
+    "method": "company.invoice.prepare",
+    "params": { "instanceId": { "var": "instance.id" } },
+    "timeoutMs": 5000,
+    "transientKeys": ["pendingDispatch"],
+    "onError": { "event": "suspend", "reasonCode": "PREPARE_FAILED", "metaKey": "prepareError" }
+  },
+  "actions": [
+    {
+      "kind": "peer_rpc_with_callback",
+      "peer": "steward",
+      "method": "steward.bridge.dispatch",
+      "paramsFromMeta": "pendingDispatch",
+      "once": true,
+      "onceKey": "tax_submit",
+      "resultMetaKey": "activeBridge",
+      "onError": { "event": "suspend", "reasonCode": "BRIDGE_DISPATCH_FAILED" },
+      "callback": { "allowedEvents": ["tax_submitted_ok", "assist_requested", "execution_failed"] }
+    }
+  ]
+}
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `service` / `method` / `params` | — | 本栈准备方法（`params` 按 §3.2 规则求值） |
+| `timeoutMs` | `number?` | 默认 `5000`，上限 `8000`（必须留在 Router 上游 10s 转发预算之内）。超时按 `onError` 处理 |
+| `transientKeys` | `string[]?` | 瞬态键：只在**本次跃迁的内存上下文**中供同一跃迁的即时动作读取，落盘 `FULFILLMENT:INSTANCE:*`、写入 `history[].meta_update`、广播事件、返回 `_peerDispatch` 与打日志之前一律剥离 |
+| `onError` | `object?` | `{ event?: string \| 'suspend', reasonCode?: string, metaKey?: string }`。准备失败时状态**不推进**到 `to`：要么从 `from` 触发 `onError.event`，要么从 `from` 挂起；脱敏后的错误写入 `meta[metaKey]` |
+
+执行约束：
+1. **执行时机**：先用 `condition` 选定规则（只读取已存储的 meta、`metaUpdate` 与 `meta_fields[].source` 自动补拉的值，**不读取 `prepare` 输出**），再执行状态守卫与 `once` 校验，然后才调用 `prepare`。`prepare` 的输出只供 `evidence` 与 `actions` 消费，避免规则选择与准备结果循环依赖。
+2. **必须幂等、无不可逆副作用**：`prepare` 在实例锁内、CAS 提交之前执行。若随后 `evidence` 拒收，或 CAS 冲突（返回 `-32009`，由调用方重试整个推进），`prepare` 的结果会被丢弃，下次推进时会再执行一次。
+3. **身份与租户**：引擎经 relay 以 `system.fulfillment` 身份调用，**不会**自动携带调用方的 `$owner`。引擎会显式注入 `_fulfillment: { instanceId, profileId, fromState, toState, owner }`（`owner` 取实例冻结的作用域），目标方法必须自行校验。`system.fulfillment` 的 bot 权限必须逐个方法授予，禁止通配。
+4. **输出合并**：返回值必须是对象，键名须通过 `isSafeMetaKey`。非瞬态键随本次跃迁写入 `meta` 与 `history[].meta_update`，瞬态键按上表剥离。
+5. **瞬态键的消费限制**：消费瞬态键的动作（经 `paramsFromMeta` 或 `params` 中的 `instance.meta.<key>` 引用）**禁止**声明 `delayMs` / `notBefore`，否则到期时读到的是已剥离的空值。若提交之后、投递之前进程崩溃，瞬态值即丢失，因此目标状态必须声明 `stateTtls` 作为兜底（Lint 强制）。
+
+#### 2.2.3 活跃单防重与共享资源车道 (`profile.concurrency`，🟡 `v1.8`)
+
+用于替代业务仓的全表扫描防重、同浏览器节点多跳会话互斥租约（如多家店铺共用一个 Chrome 节点执行 `login → trigger → grab` 期间防切号串店）、接口冷却时间槽，以及节点异常时排队单的断路器连带挂起。
+
+```json
+"concurrency": {
+  "activeKey": {
+    "cat": [{ "var": "instance.meta.bookId" }, ":", { "var": "instance.meta.storeId" }, ":", { "var": "instance.meta.actionId" }]
+  },
+  "activeRejectMessage": "当前主体/店铺已有正在执行中的同类履约单",
+  "lane": {
+    "namespace": "browser_node_site",
+    "scope": { "cat": [{ "var": "instance.meta.nodeId" }, ":", { "var": "instance.meta.platform" }] },
+    "acquireOnStates": ["AUTH_LOGIN", "EXECUTING_TASK"],
+    "maxConcurrent": 1,
+    "minIntervalMs": 26000,
+    "maxHoldMs": 7200000,
+    "queueTimeoutMs": 2700000,
+    "onQueueTimeout": { "event": "suspend", "reasonCode": "LANE_QUEUE_TIMEOUT" },
+    "releaseOnSuspendCodes": ["NODE_OFFLINE", "WINDOW_MISSING"],
+    "cascadeSuspendCodes": ["LOGIN_REQUIRED", "NODE_OFFLINE", "WINDOW_MISSING"]
+  }
+}
+```
+
+**`activeKey`（活跃单防重）：**
+- **作用域**：按 `($owner, profileId)` 命名空间隔离（这是**业务唯一性**，天然按租户划分）。
+- **创建时冻结**：在 `instance.create` 时求值并冻结到引擎自管字段 `instance.activeKey`。之后 `instance.update` 修改 `meta.storeId` 等字段不会让键漂移。命中 `idempotent` 去重（`deduplicated: true`）时不做冲突检查。
+- **冲突判定**：若已有持有该键的实例，则拒绝新建（错误码 `-32009`，`data.reason = 'ACTIVE_KEY_CONFLICT'`，`message` 取 `activeRejectMessage`）。挂起在 `ASSIST_REQUIRED` 的实例仍算在途，继续占有该键。
+- **读取时核验**：查到持有者后，实时核验其是否仍然有效——实例不存在，或已处于内置终态 / `stateGuards[*].terminal`，即视为陈旧，原子接管。实例进入终态时（`transition` / `cancel` / `reap` / `override` / `callback` 任一路径）会尽力主动释放，但**正确性不依赖主动释放**，不会留下孤儿锁。
+
+**`lane`（共享资源车道）：**
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `namespace` | `string` | 车道命名空间（`/^[a-z][a-z0-9_]{0,63}$/`）。声明同一 `namespace` 的多个 Profile **共享同一组车道**（例如店铺采集与开票都要占用同一浏览器节点）。**不按 `$owner` 隔离**：浏览器节点是物理共享资源，按租户隔离会让两个租户各拿一把锁，照样互相踢掉会话 |
+| `scope` | `JsonLogic \| string` | 车道作用域表达式，在进入 `acquireOnStates` 时求值。求值为空串表示本实例不受车道约束 |
+| `acquireOnStates` | `string[]` | 需要持有租约的状态集合。持有者在这些状态之间跃迁时**无感续持**，不会重新排队 |
+| `maxConcurrent` | `number?` | 同一车道最大并发持有数（`1..32`，默认 `1`） |
+| `minIntervalMs` | `number?` | 同一车道两次**放行**之间的最小间隔（`0..3600000`，默认 `0`）。下一单的放行时刻 = `max(现在, 上次放行时刻 + minIntervalMs)` |
+| `maxHoldMs` | `number?` | 单次持有租约的安全上限（默认 `7200000`，即 2 小时）。超出后，持有者以 `reasonCode: 'LANE_HOLD_TIMEOUT'` 挂起并释放租约。这是防死锁兜底，不是正确性边界 |
+| `queueTimeoutMs` | `number?` | 排队超时（默认 `2700000`，即 45 分钟） |
+| `onQueueTimeout` | `object?` | `{ event?: string \| 'suspend', reasonCode?: string }`，默认以 `LANE_QUEUE_TIMEOUT` 挂起 |
+| `releaseOnSuspendCodes` | `string[]?` | 持有者挂起时，**只有** `reasonCode` 命中此列表才释放租约并唤醒队首。**默认挂起时保留租约**：人工扫码、处理验证码期间若释放租约，下一家店会登录同一浏览器，把人工正在处理的会话顶掉 |
+| `cascadeSuspendCodes` | `string[]?` | 持有者以命中此列表的 `reasonCode` 挂起时，同车道**排队中**的实例原地预防性挂起（`reasonCode: 'LANE_CASCADE'`，`suspension.cascadedFrom = 持有者 ID`），不再向已失效的节点盲派死单。持有者恢复后，引擎自动恢复这些连带挂起的实例，让它们重新排队（不计入 `assistPolicy` 的自动续跑次数） |
+
+执行语义：
+1. **排队不拒绝跃迁**：目标状态在 `acquireOnStates` 内、且实例未持有租约时，**状态照常提交**；但本次跃迁的即时动作（含 `peer_rpc_with_callback`）会挂起为绑定当前 `transition_id` 的 `pending_lane_actions`（引擎自管字段），响应附带 `_lane: { status: 'QUEUED', position }`。获批放行后，这些动作经 `FULFILLMENT:DELAYED` 立即发射；若此时实例已经离开该 `transition_id`（被取消、挂起或推进到别处），动作静默作废。
+2. **释放与唤醒**：持有者离开全部 `acquireOnStates`（进入其他状态、业务终态或被取消）时释放租约，并按 FIFO 与 `minIntervalMs` 唤醒队首。
+3. **租约有效性读取时核验**：持有者仍有效的条件是——实例存在、不在终态，且当前状态在 `acquireOnStates` 内，或处于挂起中、其 `blockedState` 在 `acquireOnStates` 内且未触发释放。正确性不依赖 TTL。
+4. **`stateTtls` 起算时刻**：对 `acquireOnStates` 内的状态，`stateTtls` 从**获批放行时刻**起算，排队期间由 `queueTimeoutMs` 单独约束。
+5. **信息最小暴露**：响应中只返回 `status` 与 `position`，绝不返回持有者实例 ID、店铺或租户信息（车道跨租户共享）。
+6. **跨进程原子性**：车道放行必须使用 Redis 原子操作（`WATCH/MULTI/EXEC`），不能依赖进程内实例锁。
+
+#### 2.2.4 挂起分诊与有界自愈 (`profile.assistPolicy`，🟡 `v1.8`)
+
+用于替代业务仓各自手写的 Redis Stream 哨兵消费者、去重键与自动续跑计数器。**只承载确定性规则**；AI 诊断继续走 `EVENT:FULFILLMENT:TRANSITIONED` + `nexus.sentinel`（[context.md](./context.md)），避免出现两套 AI 分诊入口，也不在挂起热路径上增加 LLM 延迟。
+
+```json
+"assistPolicy": {
+  "maxAutoResumes": 2,
+  "resetOnManualResume": true,
+  "neverAutoResumeFromStates": ["C2_TAX_VERIFY"],
+  "rules": [
+    {
+      "whenReasonCodeIn": ["JST_EXPORT_COOLDOWN", "JKY_ASYNC_EXPORT_PENDING", "REPORT_QUEUING"],
+      "disposition": "auto_resume",
+      "delayMs": 30000,
+      "resumeEvent": "retry_dispatch",
+      "resolution": "命中平台频率冷却或异步排队，退避 30s 自动重派"
+    },
+    {
+      "whenReasonCodeIn": ["TAB_TRANSIENT_CLOSED"],
+      "disposition": "auto_resume",
+      "maxAttempts": 1,
+      "delayMs": 15000,
+      "resumeEvent": "retry_dispatch",
+      "resolution": "采集标签页瞬态关闭，退避 15s 自动重派"
+    },
+    {
+      "whenReasonCodeIn": ["CAPTCHA_2FA", "LOGIN_REQUIRED", "NODE_OFFLINE", "WINDOW_MISSING"],
+      "disposition": "hold"
+    }
+  ]
+}
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `maxAutoResumes` | `number` | 单个实例自动续跑的总上限（`1..5`，默认 `2`），耗尽后一律降级为 `hold` |
+| `resetOnManualResume` | `boolean?` | 默认 `true`。非 `system.*` 身份的人工 `resume` 会把计数器归零 |
+| `neverAutoResumeFromStates` | `string[]?` | 禁止自动续跑的状态。此外，所有 `stateGuards[*].nonRepeatable` 状态**自动**纳入此列表 |
+| `rules[]` | `array` | 按顺序匹配，取第一条命中：`whenReasonCodeIn`（匹配 `suspension.reasonCode`）或 `condition`（JsonLogic，作用域为 `{ instance, suspension }`）→ `disposition: 'auto_resume' \| 'hold'`。**没有任何规则命中时默认 `hold`** |
+| `rules[].delayMs` | `number` | `auto_resume` 必填，退避延迟（`1000..86400000`） |
+| `rules[].resumeEvent` | `string` | `auto_resume` 必填。续跑时先 `resume` 回到 `blockedState`，再从 `blockedState` 触发该事件（通常是携带重派动作的自环，如 `retry_dispatch`）。**之所以必需**：`resume` 本身只恢复状态、不重新发射动作，没有 `resumeEvent` 的自动续跑什么都不会做 |
+| `rules[].maxAttempts` | `number?` | 本条规则的单独上限（不超过 `maxAutoResumes`） |
+| `rules[].resolution` | `string?` | 写入 `history[].resolution` 的说明 |
+
+执行语义：
+1. **计数器由引擎自管**：次数记在 `instance.assist = { autoResumes, byRule, lastDecision }`，**不放进 `meta`**。`instance.update` 与 `flcb_` 回调的 `metaUpdate` 都写不到它，外部无法通过清零计数器绕过上限。
+2. **延迟调度**：`suspend` 提交后，若未命中禁止列表、且计数未超限，引擎向 `FULFILLMENT:DELAYED` 写入一条 `kind: 'assist_resume'` 记录，绑定 `suspension.transitionId`。到期时，若实例已被人工恢复、取消或再次挂起（`transition_id` 已变化），该记录静默作废。
+3. **身份与审计**：自动续跑以 `system.fulfillment` 身份执行，`history[]` 记录 `event: 'resume'`、`auto: true`、命中的规则序号，以及随后由 `resumeEvent` 触发的那一跳。
+4. **连带挂起不参与分诊**：`LANE_CASCADE` 挂起由车道机制自动恢复，不经过 `assistPolicy`。
+5. **安全兜底**：`resumeEvent` 跃迁若命中已发射过的 `once` 动作，会被引擎拒绝；此时该实例转为 `hold` 并记录原因，绝不重放不可逆操作。
+
 ### 2.3 Profile 存储与双轴治理规范
 Profile 由 `library/entity.js` 存储在 Redis 中（支持软删除与投稿审批双轴）：
 
@@ -250,7 +457,8 @@ TTL:   无（持久化）
   - 管理员直建（`profile.create`）：无 `reviewState` 字段，创建后立即可用。
   - 投稿或追溯纳入审核（`profile.submit` / `enroll: true`）：通过静态 Lint 后置为 `PENDING_REVIEW`，此时任何 `instance.create` 与 `instance.transition` 均被激活闸拦截（`FORBIDDEN`）。
   - 审批激活（`profile.approve`）：校验职责分离（审批人不得在累积 `contributors` 贡献者列表中），置为 `APPROVED` 并记录可执行定义的 SHA-256 摘要 `approvedDigest`。
-  - 编辑回审锁（`profile.update`）：一旦修改已审批模板的可执行字段（`transitions` / `meta_fields` / `stateTtls`），引擎强制重跑 Lint 并将 `reviewState` 重置为 `PENDING_REVIEW`、清空 `approvedDigest`，冻结在途实例直至重新审批。
+  - 编辑回审锁（`profile.update`）：一旦修改已审批模板的可执行字段（`transitions` / `meta_fields` / `stateTtls`，以及 `v1.8` 起的 `stateGuards` / `concurrency` / `assistPolicy`；`prepare`、`once`、`barrier_checkin` 位于 `transitions` 内天然覆盖），引擎强制重跑 Lint 并将 `reviewState` 重置为 `PENDING_REVIEW`、清空 `approvedDigest`，冻结在途实例直至重新审批。`state_meta` 是纯 UI 块，修改不触发回审。
+  - **升级摘要兼容不变量（`execDigest`）**：`stateGuards`、`concurrency`、`assistPolicy` 与 `stateTtls` 一样，**仅在声明时**条件纳入规范化哈希；`state_meta` 永不纳入。未启用新字段的存量 `APPROVED` Profile 升级后 `approvedDigest` 字节级不变，在途实例不会被误冻结。
 
 ---
 
@@ -330,6 +538,37 @@ TTL:   无（持久化）
      - `fulfillment.barrier.create({ barrierKey, expectedCount, ttlMs?, onSettled?, meta? })`：按 `barrierKey` 幂等登记汇聚屏障；
      - `fulfillment.barrier.checkin({ barrierKey, itemId, outcome: 'DONE'|'FAILED'|'SKIPPED', result? })`：子任务终态幂等打卡，当 `completedCount === expectedCount` 时原子结算为 `SETTLED` 并**唯一一次**触发 `onSettled`（支持推进本栈 `fulfillment` 实例、派发本栈 `_tasks` 或通过 `peer-relay` 回调对端 SOLO 栈）；
      - `fulfillment.barrier.reap({ dryRun?, limit? })`：扫描超过 `expiresAt` 仍未齐套的 `PENDING` 屏障，原子结算为 `EXPIRED`（`timedOut: true`）并触发超时分支。
+
+### 3.4 v1.8 声明式收敛原语的运行机制与职责边界（🟡 待落地）
+
+#### 3.4.1 推进流水线（`advance`）中的插入点
+
+在 §3.1 的基础上，v1.8 原语按以下固定顺序插入，所有步骤都在单实例锁内完成：
+
+1. 挂起锁与 `expectedTransitionId` 乐观锁核验（同 §3.1）；
+2. 加载 Profile 并执行激活闸（同 §3.1）；
+3. 合并 `metaUpdate` 与 `meta_fields[].source` 自动补拉的值；
+4. 用 `condition` 选定规则（**不读取** `prepare` 输出）；
+5. **守卫**：`stateGuards[to].nonRepeatable`，以及规则动作的 `once` / `onceKey` 登记检查；
+6. **准备**：若规则声明了 `prepare`，在 `timeoutMs` 内调用；失败按 `prepare.onError` 处理，状态不推进到 `to`；
+7. **证据门禁**：在「已有 meta + `metaUpdate` + `prepare` 输出」上执行 `evidence`；
+8. **车道判定**：目标状态在 `acquireOnStates` 内时，决定续持、获批放行或排队；
+9. **CAS 提交**：一次性写入状态、`history`、引擎自管字段（`firedOnce`、`activeKey`、`lane`、`pending_lane_actions`、`assist`），瞬态键已剥离；
+10. **提交后**：释放 `activeKey` / 车道租约（离开时），进程内执行 `barrier_checkin`，发射即时动作或挂起为车道待发动作，投递 `peer_rpc_with_callback`（只有这里可以读到瞬态值），广播 `EVENT:FULFILLMENT:TRANSITIONED`。
+
+`suspend` 提交后依次执行：车道的 `releaseOnSuspendCodes` / `cascadeSuspendCodes` 处理 → `assistPolicy` 分诊与延迟调度。
+
+#### 3.4.2 已知边界（v1.8 不解决）
+
+- **`resume` 只能原路恢复到 `blockedState`**。需要恢复后改走别的分支时（例如税局刷脸后只走只读进度查询，不再上传），应在 `blockedState` 上声明对应事件，由人工 `resume` 后再触发该事件；或者交由 `assistPolicy.rules[].resumeEvent` 指向该分支事件。
+- **`_tasks` 仍是至多一次（at-most-once）投递**（见 [VERSION.md](../../planning/VERSION.md) §4）。`once` 保证的是「引擎不会二次发射」，不保证「下游一定收到」。不可逆写操作推荐走 `peer_rpc_with_callback`，配合 `onError` 与回调证据闭环。
+
+#### 3.4.3 框架声明式 JSON 与业务无状态算子的职责边界
+
+为避免把 Profile 写成不可调试的「JSON 编程语言」，双层职责划分如下：
+
+- **由 SOLO `fulfillment.profile` 纯 JSON 声明承载**：状态图、条件与证据门禁、活跃单防重、共享资源车道（互斥租约、冷却限流、连带挂起）、跨栈令牌签发与 `peer_rpc_with_callback` 投递、不可逆副作用锁（`once`、`nonRepeatable`）、超时收割、挂起的确定性分诊与有界续跑、批次扇入汇聚。
+- **保留在业务微服务中的无状态领域原子 RPC**（被 `prepare` 或 `actions` 调用）：节点公钥密码学信封封装（如 RSA-OAEP `sealedInputs`）、报表 / 税局 ZIP / PDF 解析与多维对账拆单、业务数据库（PostgreSQL 等）账本写入、图像几何测比与像素处理。这些方法**不得**再自建平行状态字段、裸 Redis 互斥锁 / 等待队列 / 冷却时间戳，或自定义哨兵 Stream 消费者。
 
 ---
 
@@ -504,10 +743,18 @@ Profile（§2.2）既可人工编写，也可由 AI 从自然语言生成。为�
 5. **状态图良构**：实例创建即处于初始态 `DRAFT`，故必须有转移**离开 DRAFT**；从「DRAFT 不可达态」出发的转移是**死分支**（warning）。
 6. **动作策略（可选，`options.allowedActions`）**：给定允许集时，每个 `task` action ∈ 允许集——镜像 workflow 的 **H6 footprint 预审**，让投稿面在激活前拒掉越权 Profile。
 7. **出口可达（可选，`options.taskWhitelist`）**：每个 `task` action 能通过 Router 的 `_tasks` 白名单（目标服务在表内、`fulfillment` 在其 `allowFrom`、方法在其 `allowMethods`，两处 `*` 通配与运行时同义）。**与规则 4 是两道互不相干的闸**：4 问"这个方法存不存在"，7 问"状态机够不够得着它"。7 之所以必须提前到激活前，是因为它在运行时**结构上不可能被观察到**——白名单是在响应发出**之后**才查的（Router 先 `res.json()`、再异步 `processTasks`），调用方拿到的是 200 + 干净 history，响应里连 `_tasks` 字段都被删了，被挡下只留一行服务器 `console.warn`。服务侧由 `profile.submit` / `profile.update` 自动读取当前白名单供给；读不到则该规则关闭（不阻断创作）。
-8. **AI 挂钩与辅助路由校验（Rule 8 / 9a / 9b）**：
-   - **Rule 8（`ai_hooks` 结构与可达性）**：每个 `ai_hook.invoke` 必须是已注册方法且通过 `allowedActions` 校验；`disposition` 必须为 `human_confirm` / `auto_execute` / `log_only`；非 `log_only` 时 `outcome_map` 映射到的目标 `event` 必须存在于 `transitions` 中。
-   - **Rule 9a（`assist.invoke` 存在性）**：若转移配置了 `assist.invoke`，该方法必须是已注册方法且通过 `allowedActions` 校验。
-   - **Rule 9b（`assist` 双出口对称性）**：若转移配置了 `assist`，必须同时在 `transitions` 中提供从 `assist.waiting_state` 出发的 `assist.resume_event`（继续推进）与 `assist.fallback_event`（降级兜底）两条出口，防止实例困死在等待态。
+8. **已落地的规则 8 / 9a / 9b**（编号与 `lint.js` 一致）：
+   - **Rule 8（`stateTtls`）**：每个状态键须声明正数 `ttlMs`，且 `event` 必须是从该状态出发的真实转移事件。
+   - **Rule 9a（`evidence`）**：字段白名单（`requiredFields` / `rejectMasked` / `rejectLoopbackUrls` / `minRows` / `minBytes`）与 `meta_fields` 耦合校验。
+   - **Rule 9b（状态名大小写漂移）**：拦截 `completed` 与 `COMPLETED` 这类大小写不一致导致的状态分裂。
+   - 🟡 §6.2 `ai_hooks` 与 `assist` 路由的结构校验随该草案一并**未实现**，不属于现行 Lint。
+9. **v1.8 新增规则（Rule 10 ~ Rule 15，🟡 随引擎同步落地）**：
+   - **Rule 10（`stateGuards`）**：键必须是状态图中存在的状态，值只允许 `terminal` / `nonRepeatable` 布尔字段；与 `state_meta[S].terminal` 不一致时给出 warning。
+   - **Rule 11（`once`）**：`once` 必须为布尔值，`onceKey` 符合 `/^[a-z][a-z0-9_]{0,63}$/`；`once` 用在 `type: "task"` 上时给出 warning（`_tasks` 为至多一次投递）。
+   - **Rule 12（`prepare`）**：方法必须已注册且通过 `allowedActions`；`timeoutMs <= 8000`；`transientKeys` 键名合法且不与同一跃迁 `evidence.requiredFields` 冲突；消费瞬态键的动作不得声明 `delayMs` / `notBefore`；声明了 `transientKeys` 的跃迁，其目标状态必须配置 `stateTtls`；`onError.event`（非 `'suspend'`）必须从 `from` 出发可达。
+   - **Rule 13（`concurrency`）**：`lane.namespace` 合法；`acquireOnStates` 均为可达的非终态（含 `stateGuards` 终态）；`maxConcurrent`、`minIntervalMs`、`maxHoldMs`、`queueTimeoutMs` 在取值范围内；`onQueueTimeout.event`（非 `'suspend'`）必须从每个 `acquireOnStates` 状态出发都有定义。
+   - **Rule 14（`assistPolicy`）**：`maxAutoResumes` 为 `1..5`；`auto_resume` 规则必须声明 `delayMs`（`1000..86400000`）与 `resumeEvent`，且 `resumeEvent` 至少从一个非禁止续跑的状态出发有定义；`neverAutoResumeFromStates` 引用的状态必须存在。
+   - **Rule 15（`barrier_checkin`）**：`barrierKey` 必填，`outcome` 属于 `'DONE' | 'FAILED' | 'SKIPPED'`。
 
 **机器不保证（必须人审 / 真 LLM eval）：**
 - **业务意图**：lint 证明"接线对、图能通"，**不证明"这条流程符合需求"**。阈值写反（`≤` 写成 `≥`）、状态语义错配、把"放行"接到"冻结"——lint 一律看不出来。
@@ -536,7 +783,7 @@ operator 门户「✨ 描述生成」即此路径的人审 UI：展示判定 + �
 > ✅ **实现状态**：§7.1（lint 九规则：1~7 + 8 + 9a/9b）+ §7.2（generate，含 `maxRepairs <= 5` 上限）+ §7.3 投稿面**核心已落地**（`api/apps/fulfillment/logic/{lint,generate,profile,instance}.js`）：
 > - `profile.submit`（lint 把关 → `PENDING_REVIEW`，broken 直接拒、不入队）/ `profile.create({ enroll: true })` / `profile.approve`（管理员，**审批人 ≠ 投稿人且不在 `contributors` 列表内**）/ `profile.reject`；
 > - `reviewState` 审批轴（独立于 Factory 的 `status`）+ **激活闸**：`instance.create` **与** `instance.transition`(advance) 都对非 `APPROVED` 的 profile 拒 `FORBIDDEN`（新建 + in-flight 实例都拦）；直建 profile（未传 `enroll: true`）无 `reviewState` → 仍即用，向后兼容；
-> - **激活后完整性闸**：`profile.update` 改可执行字段（`transitions`/`meta_fields`/`ai_hooks`）→ **重新 lint + 回落 `PENDING_REVIEW` + 将编辑者追加进 `contributors` + 清审批**（其 in-flight 实例随之冻结，待重审）；元数据改（name/desc）不触发。`approve` 落 **`approvedDigest`**（可执行定义的 sha256 规范化摘要，绑定「批了哪一版」，改一字即变、可验不可抵赖）。
+> - **激活后完整性闸**：`profile.update` 改可执行字段（`transitions`/`meta_fields`/`stateTtls`，v1.8 起含 `stateGuards`/`concurrency`/`assistPolicy`）→ **重新 lint + 回落 `PENDING_REVIEW` + 将编辑者追加进 `contributors` + 清审批**（其 in-flight 实例随之冻结，待重审）；元数据改（name/desc）不触发。`approve` 落 **`approvedDigest`**（可执行定义的 sha256 规范化摘要，绑定「批了哪一版」，改一字即变、可验不可抵赖）。
 
 ---
 
@@ -627,3 +874,7 @@ history 记录中的 `reason` 字段使用以下标准码：
 | `AI_RECOMMENDED` | AI 建议被采纳后触发 |
 | `SOURCE_DELETED` | 关联业务实体被删除 |
 | `SYSTEM` | 系统自动处理 |
+| `LANE_QUEUE_TIMEOUT` | 🟡 v1.8：共享资源车道排队超时 |
+| `LANE_HOLD_TIMEOUT` | 🟡 v1.8：车道租约持有超过 `maxHoldMs` |
+| `LANE_CASCADE` | 🟡 v1.8：车道持有者异常挂起导致排队单连带挂起 |
+| `PREPARE_FAILED` | 🟡 v1.8：`transition.prepare` 准备算子失败（建议值，可自定义） |
