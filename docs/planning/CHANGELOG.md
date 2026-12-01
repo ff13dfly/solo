@@ -13,6 +13,24 @@ SOLO 各发布版本的变更记录。**消费者升级前读这个。**
 
 ---
 
+## [v1.3.8] — 2026-12-01
+
+### 🟢 履约协议 `v1.8.0` 五大声明式收敛原语、AI 生图/修图生产契约与 `storage` 直连桥接、全栈 E2E 及两轮 `run-2` 对抗性安全深审收口（`../protocol/zh/fulfillment.md`、`../feedback/done/2026-12-01-agent-image-generation-contract-and-hybrid-routing.md`、`../feedback/done/security-audit-v138-fulfillment-v18-run2.md`）
+
+- **`apps/fulfillment` 履约生命周期协议 `v1.8.0` 五大声明式收敛原语（`api/apps/fulfillment/`、`api/library/{jsonrpc,relay}.js`、`e2e/suites/114-fulfillment-v18-convergence.e2e.test.js`）**：
+  - **动作级不可逆幂等锁（`once` / `onceKey`）与显式重放（`override.replayOnce`）**：引擎顶层字段 `instance.firedOnce` 持久化已触发动作指纹；同态自环重试与普通管理员 `override` 均以 `-32602`（`data.reason = 'ONCE_ACTION_ALREADY_FIRED'`）强拦截，仅 `override({ replayOnce: true, reason })` 放行并审计留痕。
+  - **可执行状态守卫（`profile.stateGuards`）与条件式 `execDigest` 向后兼容治理**：支持自定义业务终态 `terminal: true`（自动释放 `activeKey` 与 `lane`，保留内置终态回调吊销语义不变）与不可重入态 `nonRepeatable: true`（阻断跨态重入并返回 `NON_REPEATABLE_STATE`，豁免同态自环与 `suspend`/`hold` → `resume`）；`stateGuards` / `concurrency` / `assistPolicy` 按需纳入 `execDigest` 与重审冻结门禁，既有未声明 v1.8 字段的已审批 Profile 摘要逐字节兼容，纯展示 `state_meta` 严格排除在执行摘要外。
+  - **规则选中后前置计算（`transition.prepare`）与零落盘瞬态密钥（`transientKeys`）**：先基于已有 `meta` 匹配唯一 `transition` 并过守卫，再由 `system.fulfillment` 调用业务 RPC（支持单次 `timeoutMs <= 8000` 并自动注入固化租户归属的 `_fulfillment`），失败按 `prepare.onError` 原地挂起或跳转而不误入目标态；`transientKeys` 仅在进程内存中供即时出站动作与 `evidence` 消费，全链路零落盘（严禁写入 Redis 实例、`history`、事件流或 `barrier_checkin`）。
+  - **双层并发控制（`concurrency.activeKey` & 跨 Profile/跨租户物理资源车道 `concurrency.lane`）**：`activeKey` 在 `($owner, profileId)` 内于 `create` 冻结并读时验活，在途冲突返回 `-32009`（`CONFLICT`, `data.reason = 'ACTIVE_KEY_CONFLICT'`）；物理车道 `lane`（`namespace` + `scope`）经 Redis `WATCH/MULTI/EXEC` 原子协调跨进程 FIFO 排队、多跳 `acquireOnStates` 无缝续持、`minIntervalMs` 冷却唤醒、`pending_lane_actions` 暂存派发、授权时刻起算 `stateTtls`、`reap` 扫描 `queueTimeoutMs`/`maxHoldMs`（含 `ASSIST_REQUIRED` 超时驱逐租约）、`releaseOnSuspendCodes` 及 `cascadeSuspendCodes`（`LANE_CASCADE` 预防性级联挂起且跨租户零 ID 泄露，持有者 `resume`/`cancel` 自动恢复等待者），响应仅暴露 `_lane: { status, position }`。
+  - **声明式协办分诊（`profile.assistPolicy`）、进程内屏障签到（`kind: "barrier_checkin"`）与 Lint 规则 10～15**：顶层防篡改计数器 `instance.assist`、按 `whenReasonCodeIn` + JsonLogic `condition` 判定 `auto_resume` / `hold`、到期自动 `resume` + 推进 `resumeEvent`（命中 `once`/`nonRepeatable` 安全降级 `hold`）、人工 `resume` 重置计数；`barrier_checkin` 按实例固化 `_ownerScope` 执行同进程幂等签到；新增 16 服务全栈 E2E（`114-fulfillment-v18-convergence.e2e.test.js`）与 `run-2` 对抗性深审闭环修复 `F-01`～`F-10`。
+- **`core/agent` 与 `apps/storage` 生产级生图/修图契约、混合本地+云端路由与资产直连桥接（`api/core/agent/`、`api/apps/storage/`、`deploy/bot-permits.js`）**：
+  - 扩展 `agent.image.{generate,edit}` 生产契约：支持最多 6 张参考图输入（`assetId` / 签名 URL / `data:` URL）、`aspectRatio`、`imageSize`（`1K`/`2K`/`4K`）、`responseModalities`、`negativePrompt`、`seed` 及 `persist: { enabled, category, visibility, owner }` 自动经 `system.agent` 直传 `storage.asset.upload` 落库（零进程外 Base64 往返並严格透传调用方 `$owner`）。
+  - 混合算力路由与用量归因：本地文本 `OllamaProvider` 节点配置云端 Gemini/Qwen 生图密钥或 `SOLO_IMAGE_PEER_URL` 时，`agent.image.*` 自动分流至云端或对端算力箱，按张数/分辨率精确计量 `byModality.image` 与 `X-Fulfillment-Id` 归因，并完成 `run-2` 安全审计收口。
+
+下游 action：无。全部改动向后兼容；`finance`、`catalog`、`steward`、`procurement` 等消费方直接执行 `bash ../solo/deploy/scaffold/upgrade.sh .` 升至 `v1.3.8` 即可（若消费方启用 `agent.image` 自动直传 `storage` 或 `transition.prepare` 调内部业务方法，重跑一次 `node deploy/seed-bots.js` 同步服务 Bot 权限）。
+
+---
+
 ## [v1.3.7] — 2026-11-30
 
 ### 🟢 履约声明式延迟动作（`delayMs` / `notBefore`）、Nexus 日历 Cron / 活跃时段窗口 / 补发策略、每次改动强制安全审计铁律与 `run-2` 对抗性深审收口（`../feedback/done/fulfillment-transition-action-declarative-delay.md`、`../feedback/done/nexus-schedule-cron-timezone-and-active-window.md`、`../security/V1_3_7_RUN2_AUDIT_REPORT.md`）
