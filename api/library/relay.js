@@ -267,12 +267,15 @@ function createRelay(options) {
             if (typeof effProfileId === 'string' && FULFILLMENT_PROFILE_RE.test(effProfileId)) {
                 traceHeaders['X-Fulfillment-Profile'] = effProfileId;
             }
+            const effTimeoutMs = (callOpts && Number.isFinite(callOpts.timeoutMs) && callOpts.timeoutMs > 0)
+                ? Math.trunc(callOpts.timeoutMs)
+                : requestTimeoutMs;
             const req = client.request({
                 hostname: url.hostname,
                 port: url.port,
                 path: url.pathname + (url.search || ''),
                 method: 'POST',
-                timeout: requestTimeoutMs,
+                timeout: effTimeoutMs,
                 headers: {
                     'Content-Type': 'application/json',
                     'Content-Length': Buffer.byteLength(body),
@@ -305,7 +308,7 @@ function createRelay(options) {
             });
             // Socket idle-timeout: for a buffered JSON response this bounds total wait,
             // so a Router that accepts but never replies can't hang the caller forever.
-            req.on('timeout', () => req.destroy(ERR.RPC_TIMEOUT(requestTimeoutMs)));
+            req.on('timeout', () => req.destroy(ERR.RPC_TIMEOUT(effTimeoutMs)));
             req.on('error', e => reject(e instanceof RelayError ? e : ERR.RPC_FAILED(e.message)));
             req.write(body);
             req.end();

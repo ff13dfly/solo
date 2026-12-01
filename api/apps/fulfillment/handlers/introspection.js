@@ -48,6 +48,12 @@ const INSTANCE_BASE = [
     { name: 'pending_callbacks',       type: 'array' },            // [] at create; populated by instance.token.issue
     { name: 'pending_delayed_actions', type: 'array' },            // populated when transition actions declare delayMs / notBefore > 0
     { name: 'lastDelayedAction',       type: 'object' },           // { transitionId, firedAt } stamped when flush dispatches a delayed action
+    { name: 'firedOnce',               type: 'object' },           // engine-managed v1.8 once-action lock map { [onceKey]: { transitionId, at, event } }
+    { name: 'activeKey',               type: 'object' },           // engine-managed v1.8 frozen activeKey { rawKey, indexKey }
+    { name: 'lane',                    type: 'object' },           // engine-managed v1.8 lane state { namespace, scope, status, grantedAt?, queuedAt?, position? }
+    { name: 'pending_lane_actions',    type: 'array' },            // engine-managed v1.8 actions parked while lane status is QUEUED
+    { name: 'assist',                  type: 'object' },           // engine-managed v1.8 assist triage counters { autoResumes, byRule, lastDecision? }
+    { name: 'barrierCheckins',         type: 'array' },            // engine-managed v1.8 in-process barrier_checkin audit/error trail
     { name: 'suspension',              type: 'object' },           // populated while suspended in ASSIST_REQUIRED; null/absent otherwise
     { name: 'deduplicated',     type: 'boolean' },                  // true when create({ idempotent: true }) replays existing instance
     { name: 'updatedAt',        type: 'number' },                   // only stamped by instance.update()
@@ -59,18 +65,23 @@ const INSTANCE_WITH_TASKS = [
     ...INSTANCE_BASE,
     { name: '_tasks', type: 'array', required: true },
     { name: '_peerDispatch', type: 'array' }, // present when transition executes peer_rpc_with_callback actions
+    { name: '_lane', type: 'object' },        // present when target state participates in profile.concurrency.lane ({ status, position })
 ];
 
 // Profile = Entity-Factory record (library/entity.js). create/get/update/restore/delete all
 // resolve to a stored record: id + status always present; the rest stamped by create.
 const PROFILE_RETURN = [
-    { name: 'id',          type: 'string', required: true },
-    { name: 'status',      type: 'string', required: true },   // ENTITY lifecycle: ACTIVE | DELETED (no `state` key)
-    { name: 'name',        type: 'string' },
-    { name: 'transitions', type: 'array'  },                   // optional create param
-    { name: 'stateTtls',   type: 'object' },                   // optional per-state timeout map { STATE: { ttlMs, event, reason? } }
-    { name: 'createdAt',   type: 'number' },
-    { name: 'updatedAt',   type: 'number' },
+    { name: 'id',           type: 'string', required: true },
+    { name: 'status',       type: 'string', required: true },   // ENTITY lifecycle: ACTIVE | DELETED (no `state` key)
+    { name: 'name',         type: 'string' },
+    { name: 'transitions',  type: 'array'  },                   // optional create param
+    { name: 'stateTtls',    type: 'object' },                   // optional per-state timeout map { STATE: { ttlMs, event, reason? } }
+    { name: 'stateGuards',  type: 'object' },                   // optional v1.8 executable state guards { STATE: { terminal?, nonRepeatable? } }
+    { name: 'concurrency',  type: 'object' },                   // optional v1.8 activeKey + cross-profile shared resource lane
+    { name: 'assistPolicy', type: 'object' },                   // optional v1.8 deterministic suspension triage & bounded auto-resume
+    { name: 'state_meta',   type: 'object' },                   // optional UI-only presentation metadata (label/group/terminal; excluded from execDigest)
+    { name: 'createdAt',    type: 'number' },
+    { name: 'updatedAt',    type: 'number' },
 ];
 const LIST_RETURN = [
     { name: 'items', type: 'array',  required: true },
@@ -255,9 +266,10 @@ const methods = [
     {
         name: 'fulfillment.instance.override',
         params: [
-            { name: 'id',     type: 'string', required: true, maxLength: 64,  pattern: 'id', description: 'Instance ID' },
-            { name: 'event',  type: 'string', required: true, maxLength: 64,  description: 'Event to force; target state comes from the matched rule, condition is skipped' },
-            { name: 'reason', type: 'string', required: true, maxLength: 512, description: 'Override justification (audited; history entry marked forced:true)' }
+            { name: 'id',         type: 'string',  required: true,  maxLength: 64,  pattern: 'id', description: 'Instance ID' },
+            { name: 'event',      type: 'string',  required: true,  maxLength: 64,  description: 'Event to force; target state comes from the matched rule, condition is skipped' },
+            { name: 'reason',     type: 'string',  required: true,  maxLength: 512, description: 'Override justification (audited; history entry marked forced:true)' },
+            { name: 'replayOnce', type: 'boolean', required: false, description: 'When true, permits re-firing actions locked with once:true (recorded in history[].replayOnce; default false)' }
         ],
         description: 'Admin force-advance, skipping the JsonLogic condition. Requires admin permit.',
         returns_schema: INSTANCE_WITH_TASKS,   // advance() → { ...instance, _tasks } (history entry forced:true)
@@ -285,11 +297,15 @@ const methods = [
     {
         name: 'fulfillment.profile.create',
         params: [
-            { name: 'id',          type: 'string', required: true,  maxLength: 64, pattern: 'id', description: 'Profile unique key (e.g. standard_trade)' },
-            { name: 'name',        type: 'string', required: true,  maxLength: 128, description: 'Human-readable profile name' },
-            { name: 'transitions', type: 'array',  required: false, description: 'Transition rules array (optional evidence gate per rule)' },
-            { name: 'meta_fields', type: 'array',  required: false, description: 'Sourced/metaUpdate fields' },
-            { name: 'stateTtls',   type: 'object', required: false, description: 'Optional per-state TTL map { STATE: { ttlMs, event, reason? } } swept by instance.reap' }
+            { name: 'id',           type: 'string', required: true,  maxLength: 64, pattern: 'id', description: 'Profile unique key (e.g. standard_trade)' },
+            { name: 'name',         type: 'string', required: true,  maxLength: 128, description: 'Human-readable profile name' },
+            { name: 'transitions',  type: 'array',  required: false, description: 'Transition rules array (optional evidence gate and prepare per rule)' },
+            { name: 'meta_fields',  type: 'array',  required: false, description: 'Sourced/metaUpdate fields' },
+            { name: 'stateTtls',    type: 'object', required: false, description: 'Optional per-state TTL map { STATE: { ttlMs, event, reason? } } swept by instance.reap' },
+            { name: 'stateGuards',  type: 'object', required: false, description: 'Optional v1.8 executable state guards { STATE: { terminal?, nonRepeatable? } }' },
+            { name: 'concurrency',  type: 'object', required: false, description: 'Optional v1.8 activeKey + cross-profile shared resource lane configuration' },
+            { name: 'assistPolicy', type: 'object', required: false, description: 'Optional v1.8 deterministic suspension triage & bounded auto-resume rules' },
+            { name: 'state_meta',   type: 'object', required: false, description: 'Optional UI-only presentation metadata (label/group/terminal; excluded from execDigest)' }
         ],
         description: 'Create a fulfillment profile (state machine configuration)',
         returns_schema: PROFILE_RETURN,   // entity.create() → { status, ...params, id, createdAt, updatedAt }
@@ -314,11 +330,15 @@ const methods = [
     {
         name: 'fulfillment.profile.update',
         params: [
-            { name: 'id',          type: 'string', required: true,  maxLength: 64, pattern: 'id', description: 'Profile ID' },
-            { name: 'name',        type: 'string', required: false, maxLength: 128, description: 'Human-readable profile name' },
-            { name: 'transitions', type: 'array',  required: false, description: 'Transition rules array' },
-            { name: 'meta_fields', type: 'array',  required: false, description: 'Sourced/metaUpdate fields' },
-            { name: 'stateTtls',   type: 'object', required: false, description: 'Optional per-state TTL map { STATE: { ttlMs, event, reason? } }' }
+            { name: 'id',           type: 'string', required: true,  maxLength: 64, pattern: 'id', description: 'Profile ID' },
+            { name: 'name',         type: 'string', required: false, maxLength: 128, description: 'Human-readable profile name' },
+            { name: 'transitions',  type: 'array',  required: false, description: 'Transition rules array' },
+            { name: 'meta_fields',  type: 'array',  required: false, description: 'Sourced/metaUpdate fields' },
+            { name: 'stateTtls',    type: 'object', required: false, description: 'Optional per-state TTL map { STATE: { ttlMs, event, reason? } }' },
+            { name: 'stateGuards',  type: 'object', required: false, description: 'Optional v1.8 executable state guards { STATE: { terminal?, nonRepeatable? } }' },
+            { name: 'concurrency',  type: 'object', required: false, description: 'Optional v1.8 activeKey + cross-profile shared resource lane configuration' },
+            { name: 'assistPolicy', type: 'object', required: false, description: 'Optional v1.8 deterministic suspension triage & bounded auto-resume rules' },
+            { name: 'state_meta',   type: 'object', required: false, description: 'Optional UI-only presentation metadata (label/group/terminal; excluded from execDigest)' }
         ],
         description: 'Update a fulfillment profile',
         returns_schema: PROFILE_RETURN,   // entity.update() → merged record + updatedAt
@@ -379,10 +399,14 @@ const methods = [
         params: [
             { name: 'name',           type: 'string', required: false, maxLength: 128, description: 'Profile name (id derived from it if id absent)' },
             { name: 'id',             type: 'string', required: false, maxLength: 64,  description: 'Optional explicit profile id' },
-            { name: 'transitions',    type: 'array',  required: false, description: 'Transition rules' },
-            { name: 'meta_fields',    type: 'array',  required: false, description: 'Sourced/metaUpdate fields' },
-            { name: 'stateTtls',      type: 'object', required: false, description: 'Optional per-state TTL map { STATE: { ttlMs, event, reason? } }' },
-            { name: 'allowedActions', type: 'array',  required: false, description: 'Optional action allow-list (policy/footprint pre-check)' },
+            { name: 'transitions',    type: 'array',   required: false, description: 'Transition rules' },
+            { name: 'meta_fields',    type: 'array',   required: false, description: 'Sourced/metaUpdate fields' },
+            { name: 'stateTtls',      type: 'object',  required: false, description: 'Optional per-state TTL map { STATE: { ttlMs, event, reason? } }' },
+            { name: 'stateGuards',    type: 'object',  required: false, description: 'Optional v1.8 executable state guards { STATE: { terminal?, nonRepeatable? } }' },
+            { name: 'concurrency',    type: 'object',  required: false, description: 'Optional v1.8 activeKey + cross-profile shared resource lane configuration' },
+            { name: 'assistPolicy',   type: 'object',  required: false, description: 'Optional v1.8 deterministic suspension triage & bounded auto-resume rules' },
+            { name: 'state_meta',     type: 'object',  required: false, description: 'Optional UI-only presentation metadata (label/group/terminal; excluded from execDigest)' },
+            { name: 'allowedActions', type: 'array',   required: false, description: 'Optional action allow-list (policy/footprint pre-check)' },
             { name: 'enroll',         type: 'boolean', required: false, description: 'Admin only: move the EXISTING trusted profile {id} into the review lane (re-lints it; its instances freeze until approved) instead of creating a new one' }
         ],
         // Submit CREATES a new profile in the review lane: lint-gated → PENDING_REVIEW (NOT

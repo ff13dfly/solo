@@ -23,6 +23,9 @@ function execDigest(profile) {
         transitions: profile.transitions || [],
         meta_fields: profile.meta_fields || [],
         ...(profile.stateTtls ? { stateTtls: profile.stateTtls } : {}),
+        ...(profile.stateGuards ? { stateGuards: profile.stateGuards } : {}),
+        ...(profile.concurrency ? { concurrency: profile.concurrency } : {}),
+        ...(profile.assistPolicy ? { assistPolicy: profile.assistPolicy } : {}),
     })).digest('hex');
 }
 
@@ -144,9 +147,12 @@ module.exports = (redis, config, relay) => {
             const existing = await factory.get({ id: clean.id });
             if (!existing.reviewState) return factory.update(clean);
             const execChanged =
-                ('transitions' in clean && canonical(clean.transitions) !== canonical(existing.transitions)) ||
-                ('meta_fields' in clean && canonical(clean.meta_fields) !== canonical(existing.meta_fields)) ||
-                ('stateTtls' in clean && canonical(clean.stateTtls) !== canonical(existing.stateTtls));
+                ('transitions'  in clean && canonical(clean.transitions)  !== canonical(existing.transitions))  ||
+                ('meta_fields'  in clean && canonical(clean.meta_fields)  !== canonical(existing.meta_fields))  ||
+                ('stateTtls'    in clean && canonical(clean.stateTtls)    !== canonical(existing.stateTtls))    ||
+                ('stateGuards'  in clean && canonical(clean.stateGuards)  !== canonical(existing.stateGuards))  ||
+                ('concurrency'  in clean && canonical(clean.concurrency)  !== canonical(existing.concurrency))  ||
+                ('assistPolicy' in clean && canonical(clean.assistPolicy) !== canonical(existing.assistPolicy));
             if (!execChanged) return factory.update(clean);   // metadata-only edit — no re-review
             const lintReport = lintProfile({ ...existing, ...clean }, localMethodIndex(), await lintOptions());
             if (lintReport.errors.length) {
@@ -299,3 +305,4 @@ module.exports = (redis, config, relay) => {
         },
     };
 };
+module.exports.execDigest = execDigest;

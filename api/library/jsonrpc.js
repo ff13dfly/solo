@@ -34,11 +34,11 @@ const error = (res, err, id, httpStatus = 200) => {
 
 // ── 标准协议错误（JSON-RPC 2.0） ──────────────────────────────────────────────
 
-const INVALID_REQUEST  = ()       => ({ code: -32600, message: 'Invalid Request' });
-const METHOD_NOT_FOUND = (method) => ({ code: -32601, message: `Method ${method} not found` });
-const INVALID_PARAMS   = (msg)    => ({ code: -32602, message: msg || 'Invalid params' });
-const MISSING_PARAM    = (name)   => ({ code: -32602, message: `Missing parameter: ${name}` });
-const INTERNAL_ERROR   = (msg)    => ({ code: -32603, message: msg || 'Internal Error' });
+const INVALID_REQUEST  = ()          => ({ code: -32600, message: 'Invalid Request' });
+const METHOD_NOT_FOUND = (method)    => ({ code: -32601, message: `Method ${method} not found` });
+const INVALID_PARAMS   = (msg, data) => ({ code: -32602, message: msg || 'Invalid params', ...(data && typeof data === 'object' ? { data } : {}) });
+const MISSING_PARAM    = (name)      => ({ code: -32602, message: `Missing parameter: ${name}` });
+const INTERNAL_ERROR   = (msg)       => ({ code: -32603, message: msg || 'Internal Error' });
 
 // ── 安全 / 权限错误 ───────────────────────────────────────────────────────────
 
@@ -56,6 +56,7 @@ const SERVICE_NOT_READY  = ()       => ({ code: -32006, message: 'Service not re
 
 const NOT_FOUND      = (entity = 'Resource') => ({ code: -32002, message: `${entity} not found` });
 const ALREADY_EXISTS = (entity = 'Resource') => ({ code: -32004, message: `${entity} already exists` });
+const CONFLICT       = (msg, data)           => ({ code: -32009, message: msg || 'Conflict', ...(data && typeof data === 'object' ? { data } : {}) });
 
 // ── 兼容旧名称 ────────────────────────────────────────────────────────────────
 // logic 层部分代码用 INVALID_PARAM（无 S），保持向后兼容
@@ -86,6 +87,7 @@ const CODES = {
     // — 业务域 —
     '-32002': { canonical: 'NOT_FOUND', aliases: ['RESOURCE_NOT_FOUND', 'USER_NOT_FOUND', 'ASSET_NOT_FOUND'] },
     '-32004': { canonical: 'ALREADY_EXISTS', aliases: [] },
+    '-32009': { canonical: 'CONFLICT', aliases: [], note: 'optimistic concurrency / activeKey conflict (fulfillment v1.8)' },
     // — router 内部 inline（非 helper，登记以求覆盖；非 shim 守门范围）—
     '-32010': { canonical: 'CATEGORY_INVALID', aliases: [], note: 'router/handlers/category.js inline' },
     '-32011': { canonical: 'CATEGORY_NOT_FOUND', aliases: [], note: 'router/handlers/category.js inline' },
@@ -106,7 +108,7 @@ module.exports = {
     // Infrastructure errors
     SERVICE_NOT_READY,
     // Business errors
-    NOT_FOUND, RESOURCE_NOT_FOUND, ALREADY_EXISTS,
+    NOT_FOUND, RESOURCE_NOT_FOUND, ALREADY_EXISTS, CONFLICT,
     // Central code registry (single source of truth; guarded by deploy/check-error-codes.js)
     CODES,
 };

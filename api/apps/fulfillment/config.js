@@ -29,6 +29,8 @@ module.exports = {
         delayedQueueZset:    'FULFILLMENT:DELAYED',
         barrierPrefix:       'FULFILLMENT:BARRIER:', // RESERVED: used by logic/barrier.js
         barrierIndex:        'FULFILLMENT:BARRIER:INDEX', // RESERVED: used by logic/barrier.js
+        activeKeyPrefix:     'FULFILLMENT:ACTIVEKEY:', // RESERVED: used by logic/lanes.js
+        lanePrefix:          'FULFILLMENT:LANE:', // RESERVED: used by logic/lanes.js
         profilePrefix:       'FULFILLMENT:PROFILE:',
         profileIndex:        'FULFILLMENT:PROFILE:INDEX',
 

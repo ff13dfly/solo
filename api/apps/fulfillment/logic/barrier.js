@@ -462,6 +462,89 @@ module.exports = (redis, config, { relay = null, instanceLogic = null } = {}) =>
         },
 
         /**
+         * Internal in-process checkin for v1.8 `kind: "barrier_checkin"` actions (§2.2).
+         * Derives the exact Redis barrier key from the instance's frozen `_ownerScope` (NOT caller `req`
+         * or ambient `walContext`), guaranteeing exact scope bijection on callback/reap/flush paths
+         * while treating any cross-scope barrier as non-existent (`NOT_FOUND`).
+         */
+        async checkinForInstance({ barrierKey, itemId, outcome = 'DONE', result = null, instanceOwnerScope = null, actorUser = null } = {}) {
+            if (!itemId || typeof itemId !== 'string') {
+                throw jsonrpc.MISSING_PARAM('itemId');
+            }
+            const normOutcome = String(outcome || 'DONE').toUpperCase();
+            if (!VALID_OUTCOMES.has(normOutcome)) {
+                throw jsonrpc.INVALID_PARAM(`outcome must be one of: ${Array.from(VALID_OUTCOMES).join(', ')}`);
+            }
+            const hasScope = Boolean(instanceOwnerScope && instanceOwnerScope.field && instanceOwnerScope.value !== undefined && instanceOwnerScope.value !== null && instanceOwnerScope.value !== '');
+            const scopedPrefix = hasScope ? `${instanceOwnerScope.field}=${instanceOwnerScope.value}` : '';
+            const key = validateBarrierKey(barrierKey, scopedPrefix);
+
+            return withBarrierLock(key, async () => {
+                const initialRaw = await redis.get(key);
+                if (!initialRaw) throw jsonrpc.NOT_FOUND(`Barrier ${barrierKey}`);
+
+                let justSettled = false;
+
+                const updated = await optimisticUpdate(redis, key, (current) => {
+                    justSettled = false;
+                    const docScope = current && current._ownerScope && current._ownerScope.field ? current._ownerScope : null;
+                    if (hasScope) {
+                        if (!docScope || docScope.field !== instanceOwnerScope.field || docScope.value !== instanceOwnerScope.value) {
+                            throw jsonrpc.NOT_FOUND(`Barrier ${barrierKey}`);
+                        }
+                    } else if (docScope) {
+                        throw jsonrpc.NOT_FOUND(`Barrier ${barrierKey}`);
+                    }
+                    if (current.status !== 'PENDING') {
+                        return current;
+                    }
+                    const now = clock.now();
+                    const nextItems = { ...(current.items || {}) };
+                    nextItems[itemId] = {
+                        itemId,
+                        outcome:     normOutcome,
+                        result:      result !== undefined ? result : null,
+                        checkedInAt: nextItems[itemId]?.checkedInAt || now,
+                        updatedAt:   now,
+                    };
+
+                    const completedCount = Object.keys(nextItems).length;
+                    const reached = completedCount >= current.expectedCount;
+                    justSettled = reached;
+
+                    return {
+                        ...current,
+                        status:    reached ? 'SETTLED' : 'PENDING',
+                        items:     nextItems,
+                        settledAt: reached ? now : current.settledAt,
+                    };
+                });
+
+                const summary = summarizeItems(updated.items);
+                let _tasks = [];
+                if (justSettled) {
+                    const settleOwner = hasScope ? { field: instanceOwnerScope.field, value: instanceOwnerScope.value } : null;
+                    const settleReq = {
+                        user: actorUser || 'system.fulfillment',
+                        permit: updated.creatorPermit === 'admin' ? 'admin' : 'user',
+                        constraints: settleOwner ? { $owner: settleOwner } : null,
+                    };
+                    const ambient = walContext.getStore() || {};
+                    const dispatched = await walContext.run({ ...ambient, uid: settleReq.user, owner: settleOwner }, () =>
+                        dispatchOnSettled(updated, summary, settleReq)
+                    );
+                    _tasks = dispatched._tasks || [];
+                    logger.info(`Barrier ${barrierKey} SETTLED via barrier_checkin (${summary.completedCount}/${updated.expectedCount}: ${summary.succeeded} done, ${summary.failed} failed, ${summary.skipped} skipped)`);
+                }
+
+                return formatBarrierResponse(updated, {
+                    justSettled,
+                    _tasks,
+                });
+            });
+        },
+
+        /**
          * fulfillment.barrier.get — inspect a barrier's current progress and child results.
          */
         async get({ barrierKey } = {}, req) {

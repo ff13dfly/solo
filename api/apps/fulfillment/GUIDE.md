@@ -93,8 +93,8 @@ await call('setting.task.update', { whitelist: wl }); // ← 整体替换，不�
 
 **激活闸（关键）**：`fulfillment.instance.create` **和** `fulfillment.instance.transition` 都会拒绝 reviewState 存在且 ≠ APPROVED
 的 profile（FORBIDDEN）——新建和 in-flight 实例都拦。改一个已 APPROVED 模板的**可执行字段**
-（`transitions`/`meta_fields`）会**重新 lint + 回落 PENDING_REVIEW + 清审批**，其 in-flight 实例随之冻结待重审；
-只改 `name` 等元数据不触发。
+（`transitions` / `meta_fields` / `stateTtls` / `stateGuards` / `concurrency` / `assistPolicy`）会**重新 lint + 回落 PENDING_REVIEW + 清审批**，其 in-flight 实例随之冻结待重审；
+只改 `name` 或 UI 展示块 `state_meta`（`label` / `group` / 展示用 `terminal`）不触发回审。
 
 ## 坑与约定
 
@@ -122,6 +122,12 @@ await call('setting.task.update', { whitelist: wl }); // ← 整体替换，不�
 - **任意态人工协助断点栈（`suspend` + `resume`）**：RPA 遇验证码/扫码/DOM 漂移时无需在每个状态写 N×M 条 `hold_requested` 规则，直接调 `fulfillment.instance.suspend { id, reason, reasonCode?, checkpoint?, aiSuggestion?, metaUpdate?, expectedTransitionId? }` 进入 `ASSIST_REQUIRED` 并保存 `suspension.blockedState` 与 `checkpoint`；人工排障后调 `fulfillment.instance.resume { id, resolution?, metaUpdate?, expectedTransitionId? }` 原路恢复至阻塞前状态。
 - **反静默假成功证据闸门（`transition.evidence`）**：每条 transition 可选配 `evidence: { requiredFields?, rejectMasked?, rejectLoopbackUrls?, minRows?, minBytes? }`，在状态落定前自动拦截 `••••••`/`****` 脱敏乱码、`127.0.0.1`/`localhost` 死链、空表（0 行）等伪成功回执；lint 规则 9b 同时拦截同一模板中 `completed` vs `COMPLETED` 大小写状态分裂。
 - **外部执行手最小权限单次回调凭证（`token.issue` + `callback`）**：派单方调 `fulfillment.instance.token.issue { id, allowedEvents, ttlMs?, bindCurrentTransition? }` 签发绑定单实例、允许事件白名单与当前 `transition_id` 的一次性 `flcb_...` 凭证（仅存 SHA-256，同步登记在 `instance.pending_callbacks`）；外部执行手/跨箱回调经 `POST /jsonrpc` public 方法 `fulfillment.instance.callback`（优先走 `Authorization: Bearer flcb_...` 或 `X-Callback-Token` 头，不赋予全局状态推进权限）原子单次消费推进状态。
+- **v1.8 声明式收敛五原语（消灭业务仓平行状态机与散装锁）**：
+  1. **动作级不可逆幂等锁（`once` / `onceKey`）**：在 `task` 或 `peer_rpc_with_callback` 上设 `once: true`（可选 `onceKey: "tax_submit"`），状态提交时原子登记至引擎自管 `instance.firedOnce`，二次触发（含同状态自环与普通 `override`）一律报 `-32602`（`data.reason = 'ONCE_ACTION_ALREADY_FIRED'`）；仅管理员显式传 `override { id, event, reason, replayOnce: true }` 才允许重放并留痕。
+  2. **可执行状态守卫（`profile.stateGuards`）**：`stateGuards[S].terminal = true` 声明业务终态（如 `FAILED`），供 `activeKey`、共享车道与 `assistPolicy` 释放/收口；`stateGuards[S].nonRepeatable = true` 拦截从其他状态重入 `S`（`-32602 NON_REPEATABLE_STATE`，豁免 `resume` 与 `S -> S` 自环）。
+  3. **跃迁前置准备与零落盘瞬态键（`transition.prepare` + `transientKeys`）**：规则选定后、证据门禁前以 `system.fulfillment` 身份调用本栈幂等算子（自动注入 `_fulfillment: { instanceId, profileId, fromState, toState, owner }`，`timeoutMs <= 8000`）；`transientKeys` 仅在当跳内存中供即时动作读取（如一次性加密口令 `sealedInputs`），落盘 `meta`、`history`、事件与日志前强制剥离。
+  4. **活跃单防重与跨 Profile 物理资源车道（`profile.concurrency`）**：`activeKey` 按 `($owner, profileId)` 在建单时冻结防重（冲突报 `-32009 ACTIVE_KEY_CONFLICT`，读取时自动核验持有者活性防孤儿锁）；`lane` 按物理 `namespace + scope` 跨 Profile、跨租户互斥排队（多跳 `acquireOnStates` 无感续持、`minIntervalMs` 放行间隔、`suspend` 默认保租约防顶号、`releaseOnSuspendCodes` 释放、`cascadeSuspendCodes` 连带预防性挂起 `LANE_CASCADE` 并在持有者恢复后自动归队，响应仅暴露最小信息 `_lane: { status, position }`）。
+  5. **确定性挂起分诊与进程内屏障打卡（`profile.assistPolicy` + `kind: "barrier_checkin"`）**：`assistPolicy` 按 `whenReasonCodeIn` / `condition` 驱动 `FULFILLMENT:DELAYED` 有界自动续跑（引擎自管防篡改计数 `instance.assist.autoResumes` + 必带 `resumeEvent` 重派）；`barrier_checkin` 按实例创建时冻结的 `$owner` 作用域进程内直调 `barrier.checkin`，支持 `flcb_` 回调与 `reap` 超时路径精准扇入汇聚。
 - **时间戳是 epoch 毫秒数字**（`stateChangedAt`/`createdAt`），不是 ISO 字符串；例外：`hold` 的
   `expectedResume` 参数按 ISO 8601 字符串传。
 - **外键 `{targetService}Id`**：`profileId` 指模板；`sourceId` 是外部订单号，刻意不带命名空间（来自任意上游）。

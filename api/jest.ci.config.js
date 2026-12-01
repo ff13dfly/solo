@@ -182,6 +182,8 @@ module.exports = {
         // v1.3.6–v1.3.7 增量能力与对抗性安全深审纯内存回归套件（2026-11-30）
         '<rootDir>/apps/fulfillment/tests/peer-dispatch-enhancements.test.js',
         '<rootDir>/apps/fulfillment/tests/delayed-actions.test.js',
+        '<rootDir>/apps/fulfillment/tests/v18-convergence.test.js',
+        '<rootDir>/apps/fulfillment/tests/security-audit-v18-run2.test.js',
         '<rootDir>/core/nexus/tests/cron-schedule.test.js',
         '<rootDir>/tests/unit/doctor-manifest.test.js',
         '<rootDir>/tests/unit/agent-fulfillment-metering.test.js',

@@ -23,7 +23,7 @@
 | [QR 路由协议](./qr) | 物理标签 URL 规范、前缀分配与业务关联流程 |
 | [视觉搜索协议](./vision) | 🟡 草案·未实现 — 以图识图：Embedding 生成、向量索引、KNN 查询与置信度分级 |
 | [流程协议](./process) | 实体状态机 UI 映射与动态操作按钮 |
-| [履约生命周期协议](./fulfillment) | 🟢 v1.7 已实现 (`v1.3.7`) · 🟡 v1.8 声明式收敛扩展已定稿 — 声明式状态机、Profile 投稿审批与完整性锁、跨栈异步委托（`peer_rpc_with_callback` + `delayMs`）、批次屏障；v1.8 新增动作级 `once` 与 `barrier_checkin`、`stateGuards`（业务终态 / 不可重入）、幂等 `prepare`、`concurrency`（活跃单防重 + 物理共享车道）、`assistPolicy`（确定性分诊 + `resumeEvent` 有界续跑） |
+| [履约生命周期协议](./fulfillment) | 🟢 v1.8 已实现 — 声明式状态机、Profile 投稿审批与完整性锁、跨栈异步委托（`peer_rpc_with_callback` + `delayMs`）、批次屏障、动作级不可逆锁 `once` 与进程内 `barrier_checkin`、`stateGuards`（业务终态 / 不可重入）、幂等前置 `prepare`（含零落盘 `transientKeys`）、`concurrency`（活跃单防重 `activeKey` + 跨 Profile 物理共享车道 `lane`）及 `assistPolicy`（确定性分诊 + `resumeEvent` 有界续跑） |
 | [信息提取协议](./extraction) | AI 辅助产品信息提取与多语言翻译 |
 | [Passport 协议](./passport) | 🟢 v1 已实现 — 外部主体身份（管理员发证、自助 OTP、设备 TOFU `device.issue`、身份升级 `upgrade`、Bot 权限路由） |
 | [Authority 协议](./authority) | 🟢 v1 已实现 — **统一角色 RBAC** `user.role.*` + 外部主体可管理实体 `user.passport.*` + 铸受限 session + Router 方法墙 + **`library/entity.js` 通用 `$owner` 行级隔离** + `portal/operator` 管理页 |
