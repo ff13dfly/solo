@@ -305,9 +305,11 @@ describe('Fulfillment v1.8 run-2 Adversarial Security Audit Regressions (F-01 ..
                 { event: 'settled', from: 'WAITING', to: 'COMPLETED', actions: [] },
             ],
         });
-        await logic.profile.create({
+        // Seed directly into Redis to test runtime defense-in-depth even if a legacy/tampered record bypassed profile.create lint
+        await redis.set(`${config.redis.profilePrefix}f03-child`, JSON.stringify({
             id: 'f03-child',
             name: 'F03 Child',
+            status: 'ACTIVE',
             stateTtls: { DONE_STEP: { ttlMs: 10000, event: 'fin' } },
             transitions: [
                 {
@@ -326,7 +328,7 @@ describe('Fulfillment v1.8 run-2 Adversarial Security Audit Regressions (F-01 ..
                 },
                 { event: 'fin', from: 'DONE_STEP', to: 'COMPLETED', actions: [] },
             ],
-        });
+        }));
 
         const parent = await logic.instance.create({ sourceId: 'P03', profileId: 'f03-parent' }, ADMIN_REQ);
         await logic.instance.transition({ id: parent.id, event: 'wait' }, ADMIN_REQ);

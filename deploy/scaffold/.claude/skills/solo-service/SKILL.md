@@ -33,7 +33,8 @@ Before writing anything, read — in this order:
    to write is auth / entity CRUD / categories / indexing / permits / validation / IDs, it's
    almost certainly already in `api/library/` — `require` it, don't rewrite it.
 4. If your service **emits or consumes events** → `docs/authoring/events.md`.
-5. If you're composing an **orchestrator workflow** → `docs/authoring/workflows.md` (+ `workflow-examples/`).
+5. If you're composing a **short synchronous multi-step orchestrator workflow** → `docs/authoring/workflows.md` (+ `workflow-examples/`).
+6. If your feature drives a **stateful / long-running / RPA / external-callback fulfillment lifecycle** (or needs irreversible `once` locks, shared node `lane` queuing, or `suspend`/`assistPolicy` recovery) → `docs/authoring/fulfillment.md` (+ `fulfillment-examples/`). Never hand-roll parallel Redis state machines, custom lease locks, or `EXECUTING -> EXECUTING` + `meta.phase` sub-routers.
 
 The method **vocabulary** (what methods exist, params, returns) is discoverable at runtime from the
 Router capability catalog in Redis — you don't guess it. These docs supply the **grammar**.

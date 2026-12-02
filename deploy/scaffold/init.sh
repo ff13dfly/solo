@@ -187,15 +187,16 @@ log_info "Copied: autocheck, library, sample"
 # discoverable home, docs/, with docs/README.md as the manual index (the method VOCABULARY is
 # already discoverable at runtime via the Router capability catalog in Redis; these supply the
 # GRAMMAR). Version-pinned + re-templated, so upgrade.sh re-syncs the whole docs/ as one unit.
-mkdir -p "$NEW_DIR/docs/authoring/workflow-examples"
+mkdir -p "$NEW_DIR/docs/authoring/workflow-examples" "$NEW_DIR/docs/authoring/fulfillment-examples"
 sed -e "s|{{PROJECT_NAME}}|$PROJECT_NAME|g" -e "s|{{SOLO_VERSION}}|$SOLO_VERSION|g" \
     "$SCRIPT_DIR/docs/README.md" > "$NEW_DIR/docs/README.md"
-for _doc in modeling.md service.md events.md workflows.md; do
+for _doc in modeling.md service.md events.md workflows.md fulfillment.md; do
     sed -e "s|{{PROJECT_NAME}}|$PROJECT_NAME|g" -e "s|{{SOLO_VERSION}}|$SOLO_VERSION|g" \
         "$SCRIPT_DIR/docs/authoring/$_doc" > "$NEW_DIR/docs/authoring/$_doc"
 done
 cp "$SCRIPT_DIR/docs/authoring/workflow-examples/"*.json "$NEW_DIR/docs/authoring/workflow-examples/"
-log_info "Copied: docs/ (README index + authoring/{modeling,service,events,workflows}.md + $(ls "$SCRIPT_DIR/docs/authoring/workflow-examples/"*.json | wc -l | tr -d ' ') workflow examples)"
+cp "$SCRIPT_DIR/docs/authoring/fulfillment-examples/"*.json "$NEW_DIR/docs/authoring/fulfillment-examples/"
+log_info "Copied: docs/ (README index + authoring/{modeling,service,events,workflows,fulfillment}.md + examples)"
 
 # --- 6a-bis. Project root CLAUDE.md (the contract that applies BEFORE any code) ---
 # @why The solo-service skill only fires when someone edits api/apps/ — it governs wire

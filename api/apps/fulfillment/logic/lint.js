@@ -96,10 +96,15 @@ function resolveFullMethodName(spec) {
     return rawMethod;
 }
 
+const METHOD_SEGMENT_RE = /^[a-z][a-z0-9_-]*$/i;
+
 function isSafeMetaSourceMethod(fullMethod) {
     if (typeof fullMethod !== 'string' || !fullMethod.trim()) return false;
-    const parts = fullMethod.trim().split('.');
+    const trimmed = fullMethod.trim();
+    if (trimmed !== fullMethod) return false;
+    const parts = trimmed.split('.');
     if (parts.length < 2 || parts.length > 4) return false;
+    if (!parts.every((seg) => METHOD_SEGMENT_RE.test(seg) && !PROTO_KEYS.has(seg))) return false;
     const svc = parts[0].toLowerCase();
     const action = parts[parts.length - 1].toLowerCase();
     if (FORBIDDEN_SOURCE_SERVICES.has(svc)) return false;
@@ -113,7 +118,7 @@ function buildMethodIndex(introspectionArrays = []) {
     for (const arr of introspectionArrays) {
         if (!Array.isArray(arr)) continue;
         for (const m of arr) {
-            if (m && typeof m.name === 'string' && m.name) idx[m.name] = m;
+            if (m && typeof m.name === 'string' && m.name && !PROTO_KEYS.has(m.name)) idx[m.name] = m;
         }
     }
     return idx;
@@ -195,6 +200,34 @@ function collectConsumedTransientKeys(expr, transientSet, out = new Set()) {
     return out;
 }
 
+function collectConditionMetaKeys(condition, out = new Set()) {
+    if (!condition || typeof condition !== 'object') return out;
+    const addKey = (p) => {
+        if (typeof p !== 'string') return;
+        if (p.startsWith('instance.meta.')) {
+            const k = p.slice('instance.meta.'.length).split('.')[0];
+            if (k) out.add(k);
+        } else if (p.startsWith('meta.')) {
+            const k = p.slice('meta.'.length).split('.')[0];
+            if (k) out.add(k);
+        }
+    };
+    if (Array.isArray(condition)) {
+        condition.forEach((c) => collectConditionMetaKeys(c, out));
+        return out;
+    }
+    for (const [op, val] of Object.entries(condition)) {
+        if (op === 'var') {
+            addKey(Array.isArray(val) ? val[0] : val);
+        } else if (op === 'missing' || op === 'missing_some') {
+            stringLeaves(val).forEach(addKey);
+        } else {
+            collectConditionMetaKeys(val, out);
+        }
+    }
+    return out;
+}
+
 /**
  * Lint one fulfillment profile against a method index.
  * Returns { errors: string[], warnings: string[] }. Never throws.
@@ -205,7 +238,8 @@ function collectConsumedTransientKeys(expr, transientSet, out = new Set()) {
 function lintProfile(profile, methodIndex = {}, options = {}) {
     const errors = [];
     const warnings = [];
-    const pname = (profile && (profile.id || profile.name)) || '(profile)';
+    const checkMethodExistence = !(options && options.checkMethodExistence === false);
+    const pname = (profile && (profile.name || profile.id)) ? (profile.id || profile.name) : '(profile)';
     if (profile && profile.meta_fields !== undefined && !Array.isArray(profile.meta_fields)) {
         errors.push(`${pname}: meta_fields must be an array`);
     }
@@ -225,13 +259,19 @@ function lintProfile(profile, methodIndex = {}, options = {}) {
             continue;
         }
         const s = f.source;
-        if (!s.service || !s.method) {
+        const svcRaw = typeof s.service === 'string' ? s.service.trim() : '';
+        const methRaw = typeof s.method === 'string' ? s.method.trim() : '';
+        if (!svcRaw || !methRaw) {
             errors.push(`${pname}: meta_field '${f.key}' has an incomplete source (missing service/method)`);
             continue;
         }
-        const methodName = `${s.service}.${s.method}`;
+        if (svcRaw !== s.service || methRaw !== s.method) {
+            errors.push(`${pname}: meta_field '${f.key}' source service/method must not contain leading or trailing whitespace`);
+            continue;
+        }
+        const methodName = `${svcRaw}.${methRaw}`;
         const method = hasOwn(methodIndex, methodName) ? methodIndex[methodName] : null;
-        if (!method) {
+        if (checkMethodExistence && !method) {
             errors.push(`${pname}: meta_field '${f.key}' source method '${methodName}' is not a registered API method`);
             continue;
         }
@@ -253,11 +293,13 @@ function lintProfile(profile, methodIndex = {}, options = {}) {
             errors.push(`${pname}: meta_field '${f.key}' source '${methodName}' has no pick/field path`);
             continue;
         }
-        const verdict = checkPickPath(method, pick);
-        if (verdict.status === 'missing') {
-            errors.push(`${pname}: meta_field '${f.key}' picks '${pick}' from ${methodName} but ${verdict.reason}`);
-        } else if (verdict.status === 'unverifiable') {
-            warnings.push(`${pname}: meta_field '${f.key}' picks '${pick}' from ${methodName} — ${verdict.reason}`);
+        if (checkMethodExistence && method) {
+            const verdict = checkPickPath(method, pick);
+            if (verdict.status === 'missing') {
+                errors.push(`${pname}: meta_field '${f.key}' picks '${pick}' from ${methodName} but ${verdict.reason}`);
+            } else if (verdict.status === 'unverifiable') {
+                warnings.push(`${pname}: meta_field '${f.key}' picks '${pick}' from ${methodName} — ${verdict.reason}`);
+            }
         }
         // source.params can reference OTHER cached meta fields (the cross-instance pattern,
         // e.g. params:{ id:{var:'instance.meta.procurement_instance_id'} }). An unbacked param
@@ -521,7 +563,7 @@ function lintProfile(profile, methodIndex = {}, options = {}) {
                 }
                 continue;
             }
-            if (!hasOwn(methodIndex, a.method)) {
+            if (checkMethodExistence && !hasOwn(methodIndex, a.method)) {
                 errors.push(`${pname}: transition '${t.event || '?'}' action method '${a.method}' is not a registered API method`);
             }
             for (const pv of metaVarsInCondition(a.params)) {
@@ -723,7 +765,7 @@ function lintProfile(profile, methodIndex = {}, options = {}) {
         } else {
             if (FORBIDDEN_PREPARE_METHODS.has(fullPrepMethod)) {
                 errors.push(`${wherePrep} cannot invoke '${fullPrepMethod}' inside transition lock (self-reentrant deadlock risk)`);
-            } else if (!hasOwn(methodIndex, fullPrepMethod)) {
+            } else if (checkMethodExistence && !hasOwn(methodIndex, fullPrepMethod)) {
                 errors.push(`${wherePrep} method '${fullPrepMethod}' is not a registered API method`);
             }
             if (allowSet && !allowSet.has(fullPrepMethod)) {
@@ -1067,6 +1109,7 @@ module.exports = {
     lintProfile,
     buildMethodIndex,
     metaVarsInCondition,
+    collectConditionMetaKeys,
     isSafeMetaSourceMethod,
     READ_ONLY_SOURCE_SUFFIXES,
     FORBIDDEN_SOURCE_SERVICES,

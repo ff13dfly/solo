@@ -144,17 +144,19 @@ for (const rel of README_TEMPLATES) {
     });
 }
 
-// ── 5. 脚手架契约文档包（docs/）：必须存在，且 workflow 示例对引擎合法 ──────
-// init.sh 把 docs/{README.md,authoring/{modeling,service,events,workflows}.md,authoring/workflow-examples/*.json}
-// 下发给每个新项目，让下游 AI/人只凭脚手架就能写出 wire 兼容的服务/事件/workflow。这里守三件事：
-//   (a) 文档包还在（README 索引 + service/events/workflows 三份 + 至少一个示例）——别在重构脚手架时漏带；
-//   (b) 每个示例对照 orchestrator create()/runner 的硬规则仍然合法——示例若教错，
-//       下游照抄就炸。规则取自 logic/workflow.js create() 与 logic/runner.js。
+// ── 5. 脚手架契约文档包（docs/）：必须存在，且 workflow / fulfillment 示例对引擎合法 ──
+// init.sh 把 docs/{README.md,authoring/{modeling,service,events,workflows,fulfillment}.md,authoring/{workflow,fulfillment}-examples/*.json}
+// 下发给每个新项目，让下游 AI/人只凭脚手架就能写出 wire 兼容的服务/事件/workflow/fulfillment。这里守三件事：
+//   (a) 文档包还在（README 索引 + 五份编写指南 + 至少一个示例）——别在重构脚手架时漏带；
+//   (b) 每个示例对照 orchestrator create()/runner 与 fulfillment lintProfile 的硬规则仍然合法——示例若教错，
+//       下游照抄就炸。
 const WF_KIT = path.join(ROOT, 'deploy/scaffold/docs/authoring');
 const WF_EXAMPLES = path.join(WF_KIT, 'workflow-examples');
+const FF_EXAMPLES = path.join(WF_KIT, 'fulfillment-examples');
 let wfExampleCount = 0;
-// (a) whole-pack presence: README index + the three engine-aligned authoring guides.
-for (const _rel of ['docs/README.md', 'docs/authoring/modeling.md', 'docs/authoring/service.md', 'docs/authoring/events.md', 'docs/authoring/workflows.md']) {
+let ffExampleCount = 0;
+// (a) whole-pack presence: README index + the five engine-aligned authoring guides.
+for (const _rel of ['docs/README.md', 'docs/authoring/modeling.md', 'docs/authoring/service.md', 'docs/authoring/events.md', 'docs/authoring/workflows.md', 'docs/authoring/fulfillment.md']) {
     if (!fs.existsSync(path.join(ROOT, 'deploy/scaffold', _rel))) {
         errors.push(`deploy/scaffold/${_rel} 缺失——脚手架契约文档包未下发（init.sh 第 6a 步会复制 docs/）`);
     }
@@ -197,6 +199,27 @@ if (!fs.existsSync(WF_EXAMPLES)) {
                     errors.push(`${rel} step "${st.id}" 用了未知变量根 "$${root}"——runner 只认 $input/$config/$step/$context`);
                 }
             }
+        }
+    }
+}
+if (!fs.existsSync(FF_EXAMPLES)) {
+    errors.push('deploy/scaffold/docs/authoring/fulfillment-examples/ 缺失——至少要带一个可跑履约示例');
+} else {
+    const { lintProfile } = require(path.join(ROOT, 'api/apps/fulfillment/logic/lint.js'));
+    const ffFiles = fs.readdirSync(FF_EXAMPLES).filter((f) => f.endsWith('.json'));
+    if (ffFiles.length === 0) errors.push('deploy/scaffold/docs/authoring/fulfillment-examples/ 下没有任何 .json 示例');
+    for (const f of ffFiles) {
+        const rel = `deploy/scaffold/docs/authoring/fulfillment-examples/${f}`;
+        let prof;
+        try { prof = JSON.parse(fs.readFileSync(path.join(FF_EXAMPLES, f), 'utf8')); }
+        catch (e) { errors.push(`${rel} 不是合法 JSON：${e.message}`); continue; }
+        ffExampleCount++;
+        if (!prof.id || !prof.name) {
+            errors.push(`${rel} 缺顶层必填字段 "id" 或 "name"`);
+        }
+        const lintRes = lintProfile(prof, {}, { checkMethodExistence: false });
+        for (const le of lintRes.errors) {
+            errors.push(`${rel} 未通过 fulfillment 静态 lint：${le}`);
         }
     }
 }
@@ -295,4 +318,4 @@ if (errors.length) {
     console.error('\n修复：更新 CLAUDE.md §2 表格 / deploy/services.json，或同步 introspection 声明 ↔ index.js 注册。');
     process.exit(1);
 }
-console.log(`✅ 文档漂移检查通过：CLAUDE.md §2 ↔ services.json（${serviceNames.size} 服务 + 端口）+ config.js portFor 兜底 ↔ services.json 端口一致（端口单一真源）+ 各服务 introspection ↔ index 注册一致 + 脚手架 README 无硬编码 bundle 版本 + 契约文档包就位（docs/README + authoring/{modeling,service,events,workflows}.md + ${wfExampleCount} workflow 示例，引擎合法）+ 下游守门 skill 就位（solo-service，含 autocheck 门禁）+ e2e harness catalog ↔ services.json（服务清单不漏、端口/path 一致、全部进 full 档）+ 前端无原生弹窗调用（CLAUDE.md §8）。`);
+console.log(`✅ 文档漂移检查通过：CLAUDE.md §2 ↔ services.json（${serviceNames.size} 服务 + 端口）+ config.js portFor 兜底 ↔ services.json 端口一致（端口单一真源）+ 各服务 introspection ↔ index 注册一致 + 脚手架 README 无硬编码 bundle 版本 + 契约文档包就位（docs/README + authoring/{modeling,service,events,workflows,fulfillment}.md + ${wfExampleCount} workflow 示例 + ${ffExampleCount} fulfillment 示例，引擎合法）+ 下游守门 skill 就位（solo-service，含 autocheck 门禁）+ e2e harness catalog ↔ services.json（服务清单不漏、端口/path 一致、全部进 full 档）+ 前端无原生弹窗调用（CLAUDE.md §8）。`);

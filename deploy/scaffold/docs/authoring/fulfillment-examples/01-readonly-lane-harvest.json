@@ -1,0 +1,152 @@
+{
+  "id": "erp_readonly_harvest_v1",
+  "name": "跨店只读报表采集标准样板（车道互斥 + 自动分诊 + 证据门禁 + 屏障打卡）",
+  "stateGuards": {
+    "FAILED": { "terminal": true }
+  },
+  "stateTtls": {
+    "SCRAPING": {
+      "ttlMs": 900000,
+      "event": "scrape_timeout",
+      "reason": "单店报表采集超时 15 分钟"
+    }
+  },
+  "concurrency": {
+    "activeKey": {
+      "cat": [{ "var": "instance.meta.shopCode" }, ":", { "var": "instance.meta.bizDate" }]
+    },
+    "activeRejectMessage": "该店铺当日采集任务已在途，请勿重复发起",
+    "lane": {
+      "namespace": "rpa_browser_node",
+      "scope": {
+        "cat": [{ "var": "instance.meta.nodeId" }, ":", { "var": "instance.meta.platform" }]
+      },
+      "acquireOnStates": ["SCRAPING"],
+      "maxConcurrent": 1,
+      "minIntervalMs": 5000,
+      "maxHoldMs": 1800000,
+      "queueTimeoutMs": 2700000,
+      "releaseOnSuspendCodes": ["NODE_OFFLINE", "EXPORT_COOLDOWN"],
+      "cascadeSuspendCodes": ["NODE_OFFLINE"]
+    }
+  },
+  "assistPolicy": {
+    "maxAutoResumes": 2,
+    "resetOnManualResume": true,
+    "rules": [
+      {
+        "whenReasonCodeIn": ["EXPORT_COOLDOWN"],
+        "disposition": "auto_resume",
+        "delayMs": 60000,
+        "resumeEvent": "retry_scrape",
+        "resolution": "平台导出冷却期结束，自动恢复重采"
+      }
+    ]
+  },
+  "transitions": [
+    {
+      "event": "start_scrape",
+      "from": "DRAFT",
+      "to": "SCRAPING",
+      "actions": [
+        {
+          "kind": "peer_rpc_with_callback",
+          "peer": "steward",
+          "method": "steward.bridge.dispatch",
+          "params": {
+            "playbook": "erp_daily_export",
+            "shopCode": { "var": "instance.meta.shopCode" },
+            "bizDate": { "var": "instance.meta.bizDate" }
+          },
+          "resultMetaKey": "activeJob",
+          "callback": {
+            "allowedEvents": ["scrape_succeeded", "scrape_failed"],
+            "ttlMs": 1800000
+          },
+          "onError": {
+            "event": "suspend",
+            "reasonCode": "DISPATCH_FAILED",
+            "metaKey": "lastDispatchError"
+          }
+        }
+      ]
+    },
+    {
+      "event": "retry_scrape",
+      "from": "SCRAPING",
+      "to": "SCRAPING",
+      "actions": [
+        {
+          "kind": "peer_rpc_with_callback",
+          "peer": "steward",
+          "method": "steward.bridge.dispatch",
+          "params": {
+            "playbook": "erp_daily_export",
+            "shopCode": { "var": "instance.meta.shopCode" },
+            "bizDate": { "var": "instance.meta.bizDate" }
+          },
+          "resultMetaKey": "activeJob",
+          "callback": {
+            "allowedEvents": ["scrape_succeeded", "scrape_failed"],
+            "ttlMs": 1800000
+          },
+          "onError": {
+            "event": "suspend",
+            "reasonCode": "DISPATCH_FAILED",
+            "metaKey": "lastDispatchError"
+          }
+        }
+      ]
+    },
+    {
+      "event": "scrape_succeeded",
+      "from": "SCRAPING",
+      "to": "COMPLETED",
+      "evidence": {
+        "requiredFields": ["exportUrl", "rowCount"],
+        "rejectMasked": true,
+        "rejectLoopbackUrls": true,
+        "minRows": { "rowCount": 1 }
+      },
+      "actions": [
+        {
+          "kind": "barrier_checkin",
+          "barrierKey": { "var": "instance.meta.batchBarrierKey" },
+          "outcome": "DONE",
+          "skipIfEmpty": true,
+          "result": {
+            "shopCode": { "var": "instance.meta.shopCode" },
+            "exportUrl": { "var": "instance.meta.exportUrl" },
+            "rowCount": { "var": "instance.meta.rowCount" }
+          }
+        }
+      ]
+    },
+    {
+      "event": "scrape_failed",
+      "from": "SCRAPING",
+      "to": "FAILED",
+      "actions": [
+        {
+          "kind": "barrier_checkin",
+          "barrierKey": { "var": "instance.meta.batchBarrierKey" },
+          "outcome": "FAILED",
+          "skipIfEmpty": true
+        }
+      ]
+    },
+    {
+      "event": "scrape_timeout",
+      "from": "SCRAPING",
+      "to": "FAILED",
+      "actions": [
+        {
+          "kind": "barrier_checkin",
+          "barrierKey": { "var": "instance.meta.batchBarrierKey" },
+          "outcome": "SKIPPED",
+          "skipIfEmpty": true
+        }
+      ]
+    }
+  ]
+}

@@ -43,7 +43,9 @@ module.exports = {
         //   silently turns OFF (it is opt-in). That is the same failure class the rule
         //   exists to catch, so profile.js logs a warning when the key is missing rather
         //   than failing quiet.
-        routerTaskWhitelistKey: 'SYSTEM:CONFIG:TASK_WHITELIST'
+        routerTaskWhitelistKey:  'SYSTEM:CONFIG:TASK_WHITELIST',
+        routerActiveServicesKey: 'active_services', // RESERVED: read-only mirror for logic/profile.js bundle method discovery
+        routerCapabilityKey:     'system:capability:list' // RESERVED: read-only mirror for logic/profile.js bundle method discovery
     },
 
     description: {

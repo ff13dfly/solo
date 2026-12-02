@@ -71,6 +71,9 @@ assert_same "$PROJ/deploy/run.sh" "$SOLO_DIR/deploy/scaffold/run.sh" "deploy/run
 assert_eq "$(ls -A "$PROJ/api/apps" | wc -l | tr -d ' ')" "0" "api/apps starts empty"
 assert_grep '<!-- solo:begin -->' "$PROJ/docs/README.md" "docs/README.md carries the solo:begin marker"
 assert_grep '<!-- solo:end -->'   "$PROJ/docs/README.md" "docs/README.md carries the solo:end marker"
+assert_file "$PROJ/docs/authoring/fulfillment.md"
+assert_file "$PROJ/docs/authoring/fulfillment-examples/01-readonly-lane-harvest.json"
+assert_file "$PROJ/docs/authoring/fulfillment-examples/02-irreversible-prepare-once.json"
 # 项目根 CLAUDE.md —— 每轮会话自动加载的那份约束（feedback/done/org-container-per-person-mesh.md §1）
 assert_file "$PROJ/CLAUDE.md"
 assert_grep '<!-- solo:begin -->' "$PROJ/CLAUDE.md" "CLAUDE.md carries the solo:begin marker"

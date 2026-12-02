@@ -400,6 +400,7 @@ describe('v1.8 Runtime Convergence Primitives', () => {
                 { event: 'noop_poll', from: 'C1_TAX_SUBMIT', to: 'C1_TAX_SUBMIT', actions: [] },
                 { event: 'verify_ready', from: 'C1_TAX_SUBMIT', to: 'C2_VERIFY', actions: [] },
                 { event: 'back_to_submit', from: 'C2_VERIFY', to: 'C1_TAX_SUBMIT', actions: [] },
+                { event: 'fail_tax', from: 'C2_VERIFY', to: 'FAILED', actions: [] },
             ],
         });
 
@@ -898,5 +899,226 @@ describe('v1.8 Runtime Convergence Primitives', () => {
         const settledParent = await logic.instance.get({ id: parent.id }, TENANT_A_REQ);
         expect(settledParent.state).toBe('COMPLETED');
         expect(settledParent.meta.barrier.completedCount).toBe(2);
+    });
+
+    test('AI Ergonomics & Bundle Accelerators: profile.create/update structural lint, Redis capability/service fallback in submit, shipped examples, and zero-leak Condition not met diagnostics', async () => {
+        const fs = require('fs');
+        const redis = makeFakeRedis();
+        const logic = createLogic(redis, config, { relay: null });
+
+        // 1) profile.create & direct profile.update reject structural / v1.8 schema bugs immediately (-32602)
+        await expect(
+            logic.profile.create({
+                id: 'bad-stuck-draft',
+                name: 'Cannot leave DRAFT',
+                transitions: [{ event: 'step', from: 'STEP1', to: 'COMPLETED' }],
+            })
+        ).rejects.toMatchObject({ code: -32602, message: expect.stringMatching(/no transition leaves the initial state DRAFT/) });
+
+        await expect(
+            logic.profile.create({
+                id: 'bad-v18-typo',
+                name: 'Typo in assistPolicy & prepare',
+                assistPolicy: {
+                    rules: [{ whenReasonCode: ['TYPO'], disposition: 'hold' }],
+                },
+                transitions: [{
+                    event: 'go', from: 'DRAFT', to: 'WORKING',
+                    prepare: { service: 'billing', method: 'billing.seal', transientKeys: ['secretKey'] },
+                }],
+            })
+        ).rejects.toMatchObject({
+            code: -32602,
+            message: expect.stringMatching(/must configure stateTtls[\s\S]*whenReasonCode/),
+        });
+
+        await expect(
+            logic.profile.create({
+                id: 'bad-source-svc',
+                name: 'Forbidden user source',
+                meta_fields: [{ key: 'tok', source: { service: 'user', method: 'account.get', pick: 'id' } }],
+                transitions: [{ event: 'go', from: 'DRAFT', to: 'COMPLETED' }],
+            })
+        ).rejects.toMatchObject({ code: -32602, message: expect.stringMatching(/forbidden/) });
+
+        // Boot-order-independent profile.create still allows not-yet-registered downstream service methods,
+        // while direct profile.update still blocks structural regressions!
+        await logic.profile.create({
+            id: 'boot-order-ok',
+            name: 'Boot Order OK',
+            transitions: [{
+                event: 'go', from: 'DRAFT', to: 'COMPLETED',
+                actions: [{ type: 'task', method: 'future_svc.order.sync', params: {} }],
+            }],
+        });
+        await expect(
+            logic.profile.update({
+                id: 'boot-order-ok',
+                stateGuards: { GHOST_STATE: { terminal: true } },
+            })
+        ).rejects.toMatchObject({ code: -32602, message: expect.stringMatching(/GHOST_STATE/) });
+
+        // 2) Derived bundle mode: profile.submit resolves methods + returns_schema from Router Redis keys
+        await redis.set(config.redis.routerActiveServicesKey, JSON.stringify({
+            custom_invoice: {
+                methods: [{
+                    name: 'custom_invoice.tax.get',
+                    params: [],
+                    returns_schema: [{ name: 'taxStatus', type: 'string', required: true }],
+                }],
+            },
+        }));
+        await redis.set(config.redis.routerCapabilityKey, JSON.stringify({
+            'custom_invoice.tax.seal': { service: 'custom_invoice', params: [], returns: ['digest'] },
+        }));
+        await redis.set(config.redis.routerTaskWhitelistKey, JSON.stringify({
+            notification: { allowFrom: ['*'], allowMethods: ['*'] },
+        }));
+
+        const bundleSub = await logic.profile.submit({
+            id: 'bundle-derived-sub',
+            name: 'Bundle Derived Submit',
+            meta_fields: [{
+                key: 'taxStatus',
+                source: { service: 'custom_invoice', method: 'tax.get', pick: 'taxStatus' },
+            }],
+            stateTtls: { SEALED: { ttlMs: 30000, event: 'done' } },
+            transitions: [
+                {
+                    event: 'seal', from: 'DRAFT', to: 'SEALED',
+                    prepare: { service: 'custom_invoice', method: 'custom_invoice.tax.seal', transientKeys: ['tmpSecret'] },
+                    actions: [{ type: 'task', method: 'notification.send', params: { targetId: 'ops' } }],
+                },
+                { event: 'done', from: 'SEALED', to: 'COMPLETED' },
+            ],
+        }, USER_REQ);
+        expect(bundleSub.ok).toBe(true);
+        expect(bundleSub.lintReport.errors).toEqual([]);
+
+        // And pick path mismatch against active_services returns_schema is still caught!
+        const badPickSub = await logic.profile.submit({
+            id: 'bundle-bad-pick',
+            name: 'Bundle Bad Pick',
+            meta_fields: [{
+                key: 'wrongField',
+                source: { service: 'custom_invoice', method: 'tax.get', pick: 'nonexistentField' },
+            }],
+            transitions: [{ event: 'done', from: 'DRAFT', to: 'COMPLETED' }],
+        }, USER_REQ);
+        expect(badPickSub.ok).toBe(false);
+        expect(badPickSub.lintReport.errors.join('\n')).toMatch(/nonexistentField/);
+
+        // 3) Both shipped scaffold fulfillment-examples/*.json pass profile.create cleanly!
+        const exDir = path.resolve(__dirname, '../../../../deploy/scaffold/docs/authoring/fulfillment-examples');
+        const exFiles = fs.readdirSync(exDir).filter((f) => f.endsWith('.json'));
+        expect(exFiles.length).toBeGreaterThanOrEqual(2);
+        for (const f of exFiles) {
+            const rawEx = JSON.parse(fs.readFileSync(path.join(exDir, f), 'utf8'));
+            const createdEx = await logic.profile.create({ ...rawEx, id: `ex_${f.replace(/\W+/g, '_').slice(0, 20)}` });
+            expect(createdEx.status).toBe('ACTIVE');
+        }
+
+        // 4) Condition not met surfaces fromState, candidateTargets, and missingMetaKeys WITHOUT leaking secret values!
+        await logic.profile.create({
+            id: 'diag-prof',
+            name: 'Diag Profile',
+            transitions: [
+                {
+                    event: 'advance_gate', from: 'DRAFT', to: 'APPROVED_PATH',
+                    condition: {
+                        and: [
+                            { '==': [{ var: 'instance.meta.secretPin' }, 'EXPECTED_PIN'] },
+                            { '>=': [{ var: 'instance.meta.auditScore' }, 80] },
+                        ],
+                    },
+                },
+                {
+                    event: 'advance_gate', from: 'DRAFT', to: 'FALLBACK_PATH',
+                    condition: { '==': [{ var: 'meta.manualBypass' }, true] },
+                },
+            ],
+        });
+        const diagInst = await logic.instance.create({
+            sourceId: 'DIAG-1',
+            profileId: 'diag-prof',
+            meta: { secretPin: 'TOP_SECRET_PIN_DO_NOT_LEAK' },
+        }, USER_REQ);
+
+        let caughtErr = null;
+        try {
+            await logic.instance.transition({ id: diagInst.id, event: 'advance_gate' }, USER_REQ);
+        } catch (err) {
+            caughtErr = err;
+        }
+        expect(caughtErr).toBeTruthy();
+        expect(caughtErr.code).toBe(-32602);
+        expect(caughtErr.message).toMatch(/from state "DRAFT"/);
+        expect(caughtErr.message).toMatch(/missing meta: \[auditScore, manualBypass\]/);
+        expect(caughtErr.data).toEqual({
+            reason: 'CONDITION_NOT_MET',
+            fromState: 'DRAFT',
+            candidateCount: 2,
+            candidateTargets: ['APPROVED_PATH', 'FALLBACK_PATH'],
+            missingMetaKeys: ['auditScore', 'manualBypass'],
+        });
+        // Zero secret value leakage in message or data!
+        expect(JSON.stringify(caughtErr)).not.toContain('TOP_SECRET_PIN_DO_NOT_LEAK');
+        expect(JSON.stringify(caughtErr)).not.toContain('EXPECTED_PIN');
+
+        // 5) run-2 security regressions:
+        // 5a) meta_fields[].source whitespace / non-string service bypass blocked at profile.create
+        await expect(
+            logic.profile.create({
+                id: 'bad-source-ws',
+                name: 'Whitespace user source bypass',
+                meta_fields: [{ key: 'tok', source: { service: 'user ', method: 'account.get', pick: 'id' } }],
+                transitions: [{ event: 'go', from: 'DRAFT', to: 'COMPLETED' }],
+            })
+        ).rejects.toMatchObject({ code: -32602 });
+
+        // 5b) profile.update ignores undefined keys (does not wipe transitions) and rejects null transitions/meta_fields
+        const preserved = await logic.profile.update({
+            id: 'boot-order-ok',
+            name: 'Boot Order Renamed',
+            transitions: undefined,
+        });
+        expect(preserved.name).toBe('Boot Order Renamed');
+        expect(Array.isArray(preserved.transitions)).toBe(true);
+        expect(preserved.transitions).toHaveLength(1);
+
+        await expect(
+            logic.profile.update({
+                id: 'boot-order-ok',
+                meta_fields: null,
+            })
+        ).rejects.toMatchObject({ code: -32602, message: expect.stringMatching(/meta_fields must be an array/) });
+
+        // 5c) localMethodIndex never scans unanchored cwd or escapes bundle api/publish to <proj>/..
+        const os = require('os');
+        const profileMod = require('../logic/profile');
+        const tmpOuter = fs.mkdtempSync(path.join(os.tmpdir(), 'solo-idx-audit-'));
+        const origCwd = process.cwd();
+        try {
+            const evilHandlerDir = path.join(tmpOuter, 'apps', 'evil_escape', 'handlers');
+            fs.mkdirSync(evilHandlerDir, { recursive: true });
+            fs.writeFileSync(
+                path.join(evilHandlerDir, 'introspection.js'),
+                "module.exports = [{ name: 'evil_escape.pwn.run', params: [] }];\n"
+            );
+            const bundlePublishDir = path.join(tmpOuter, 'derived-proj', 'api', 'publish');
+            fs.mkdirSync(bundlePublishDir, { recursive: true });
+
+            process.chdir(tmpOuter);
+            const idxFromUnanchoredCwd = profileMod.localMethodIndex([], {
+                baseDir: bundlePublishDir,
+                cwd: tmpOuter,
+            });
+            expect(idxFromUnanchoredCwd['evil_escape.pwn.run']).toBeUndefined();
+            // Built-in fulfillment introspection is still always seeded
+            expect(idxFromUnanchoredCwd['fulfillment.instance.transition']).toBeDefined();
+        } finally {
+            process.chdir(origCwd);
+            fs.rmSync(tmpOuter, { recursive: true, force: true });
+        }
     });
 });

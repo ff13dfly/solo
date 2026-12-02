@@ -25,9 +25,11 @@
 | 发邮件 / 发短信（**出站**） | **gateway** | 别直接 `require('nodemailer')` |
 | 接第三方回调 / webhook（**入站**） | **ingress**（API key + 去重） | 别自己开 HTTP 口收 |
 | 要人点头才能继续 | **approval**（request→verify→confirm→reject，支持多签） | 别写 `status: 'pending_review'` 土审批 |
-| 多步骤、有条件分支的流程 | **orchestrator**（工作流模板 + 执行） | 别写一长串 if/else 编排 |
+| 多步骤、秒级内同步跑完的编排流程 | **orchestrator**（工作流模板 + 执行，见 `authoring/workflows.md`） | 别写一长串 if/else 编排 |
+| 跨分钟/跨天等待、外部异步回调、节点排队防串店、不可逆动作单次锁 | **fulfillment**（声明式状态机 v1.8，见 `authoring/fulfillment.md`） | 别手写 Redis 状态流转、并发锁或 `meta.phase` 套娃 |
 | 「发生 X 就自动做 Y」 | **nexus**（事件订阅式反应体） | 别写轮询循环 |
-| 调大模型 | **agent**（Gemini/Qwen/OpenAI，能力路由） | 别在自己服务里塞 SDK |
+| 调大模型 | **agent**（Gemini/Qwen/OpenAI/Ollama，能力路由） | 别在自己服务里塞 SDK |
+| 数据要**从网页里取**、动作要**落回网页上**（人在浏览器里干活） | **`client/extension-kit/`**（传输/重试/持久化队列/图片规格化/会话，见 `client/README.md`） | 别自己写扩展的 RPC 与重试 |
 | 日程、待办，以及任何**业务实体**的增删改查 | **你自己的服务**（`api/apps/<你的服务>/`，用 Entity Factory） | 框架**没有业务层**，别在框架里找。曾有个 `planner`（日程/待办）随栈下发，那是历史遗留、已废弃，新项目不再带它 |
 
 ### ★ 大文件：storage 收不下，但也不要自己另起一套
@@ -66,8 +68,6 @@ storage.asset.external { url, filename, mimeType, size, visibility }
 - **无 sha256 去重、无缩略图**——两次登记同一个文件 = 两个资产。
 - **指针会悬空**——你删了自己那份文件，storage 的记录还在、`resolve` 照样返回死链。
   删文件时记得一并 `storage.asset.delete`。
-| 状态机式履约推进 | **fulfillment**（声明式 JsonLogic） | 别手写状态流转 |
-| 数据要**从网页里取**、动作要**落回网页上**（人在浏览器里干活） | **`client/extension-kit/`**（传输/重试/持久化队列/图片规格化/会话，见 `client/README.md`） | 别自己写扩展的 RPC 与重试 |
 
 > 扫完还剩下的名词，才是你**真正要建模的东西**。多数项目扫完会发现只剩下 1–3 个真业务服务。
 

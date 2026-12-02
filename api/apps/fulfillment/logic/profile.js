@@ -6,6 +6,7 @@ const clock = require('../../../library/clock');
 const jsonrpc = require('../handlers/jsonrpc');
 const { buildMethodIndex, lintProfile } = require('./lint');
 const { generateProfile } = require('./generate');
+const fulfillmentIntrospection = require('../handlers/introspection');
 const { createLogger } = require('../../../library/logger');
 
 const logger = createLogger('fulfillment:profile');
@@ -41,34 +42,79 @@ const GOVERNANCE_FIELDS = new Set([
     'reReviewOf', 'rejectedBy', 'rejectedAt', 'rejectReason', 'enrolledBy', 'enrolledAt',
     'contributors', 'status', 'createdAt', 'updatedAt',
 ]);
+const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function stripGovernance(params = {}) {
     const clean = {};
     for (const [k, v] of Object.entries(params || {})) {
-        if (!GOVERNANCE_FIELDS.has(k)) clean[k] = v;
+        if (!GOVERNANCE_FIELDS.has(k) && v !== undefined) clean[k] = v;
     }
     return clean;
 }
 
 /**
- * Build the lint method index from co-located service introspection. SOLO is single-repo /
- * single-machine (CLAUDE.md §单机部署), so the introspection arrays are local static data —
- * no runtime cross-service RPC, no permit. Best-effort: an unloadable service is skipped; an
- * empty index just makes generation surface method-existence errors instead of silently passing.
- * (In a future multi-process bundle these paths shift — fall back to system.capability.list then.)
+ * Build the static method index from co-located service introspection across both unbundled
+ * (`api/apps/fulfillment/logic` → `../../../`) and derived-project bundle layouts
+ * (`<proj>/api/publish/solo.vX.Y.Z.js` → `../apps/*`), always seeding fulfillment's own
+ * bundled introspection array so built-in fulfillment methods are never missing.
+ *
+ * Security anchor: `__dirname` branches on layout (`fulfillment/logic` vs `publish`) so a
+ * derived bundle never traverses `../../..` into `<proj>/..`, and `process.cwd()` candidates
+ * require SOLO's `library/entity.js` anchor before `require()`-ing `introspection.js` files.
  */
-function localMethodIndex() {
-    const apiRoot = path.join(__dirname, '..', '..', '..');   // api/
-    const arrs = [];
-    for (const tier of ['core', 'apps']) {
-        const dir = path.join(apiRoot, tier);
-        let svcs = [];
-        try { svcs = fs.readdirSync(dir); } catch { continue; }
-        for (const svc of svcs) {
-            const f = path.join(dir, svc, 'handlers', 'introspection.js');
-            try { if (fs.existsSync(f)) arrs.push(require(f)); } catch { /* skip unloadable */ }
+function localMethodIndex(extraApiRoots = [], runtimeCtx = {}) {
+    const baseDir = runtimeCtx && typeof runtimeCtx.baseDir === 'string' ? runtimeCtx.baseDir : __dirname;
+    const cwdDir = runtimeCtx && typeof runtimeCtx.cwd === 'string' ? runtimeCtx.cwd : process.cwd();
+    const candidateRoots = [];
+
+    if (path.basename(baseDir) === 'logic' && path.basename(path.dirname(baseDir)) === 'fulfillment') {
+        candidateRoots.push(path.resolve(baseDir, '..', '..', '..'));
+    } else if (path.basename(baseDir) === 'publish') {
+        candidateRoots.push(path.resolve(baseDir, '..'));
+    }
+
+    for (const cwdCandidate of [path.resolve(cwdDir, 'api'), path.resolve(cwdDir)]) {
+        try {
+            if (fs.existsSync(path.join(cwdCandidate, 'library', 'entity.js'))) {
+                candidateRoots.push(cwdCandidate);
+            }
+        } catch { /* skip unreadable cwd */ }
+    }
+
+    if (Array.isArray(extraApiRoots)) {
+        for (const r of extraApiRoots) {
+            if (typeof r === 'string' && r) candidateRoots.push(path.resolve(r));
+        }
+    }
+
+    const seenFiles = new Set();
+    const arrs = [fulfillmentIntrospection];
+    for (const apiRoot of candidateRoots) {
+        for (const tier of ['core', 'apps']) {
+            const dir = path.join(apiRoot, tier);
+            let svcs = [];
+            try { svcs = fs.readdirSync(dir); } catch { continue; }
+            for (const svc of svcs) {
+                const f = path.join(dir, svc, 'handlers', 'introspection.js');
+                let real = f;
+                try {
+                    if (!fs.existsSync(f)) continue;
+                    real = fs.realpathSync(f);
+                } catch { continue; }
+                if (seenFiles.has(real)) continue;
+                seenFiles.add(real);
+                try { arrs.push(require(real)); } catch { /* skip unloadable */ }
+            }
         }
     }
     return buildMethodIndex(arrs);
+}
+
+function assertStructuralProfileLint(candidate) {
+    const report = lintProfile(candidate, {}, { checkMethodExistence: false });
+    if (report.errors.length > 0) {
+        throw jsonrpc.INVALID_PARAM(`Profile definition failed structural/schema validation: ${report.errors.join('; ')}`);
+    }
 }
 
 /**
@@ -122,6 +168,59 @@ module.exports = (redis, config, relay) => {
         };
     }
 
+    /**
+     * Resolve the full cross-service method index across BOTH disk introspection files
+     * (`localMethodIndex`) AND Router's live Redis registry (`active_services` +
+     * `system:capability:list`) so bundled core services (`notification.*`, `gateway.*`,
+     * `storage.*`, `agent.*`) and dynamically registered services are never falsely flagged
+     * as missing in derived bundle repositories.
+     */
+    async function resolveMethodIndex() {
+        const idx = localMethodIndex();
+        const activeKey = config && config.redis && config.redis.routerActiveServicesKey;
+        if (activeKey && redis && typeof redis.get === 'function') {
+            try {
+                const rawActive = await redis.get(activeKey);
+                if (rawActive) {
+                    const parsed = JSON.parse(rawActive);
+                    if (parsed && typeof parsed === 'object') {
+                        for (const svcEntry of Object.values(parsed)) {
+                            if (!svcEntry || !Array.isArray(svcEntry.methods)) continue;
+                            for (const m of svcEntry.methods) {
+                                if (m && typeof m.name === 'string' && m.name && !PROTO_KEYS.has(m.name) && !Object.prototype.hasOwnProperty.call(idx, m.name)) {
+                                    idx[m.name] = m;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch { /* best-effort read-only enrichment */ }
+        }
+        const capKey = config && config.redis && config.redis.routerCapabilityKey;
+        if (capKey && redis && typeof redis.get === 'function') {
+            try {
+                const rawCap = await redis.get(capKey);
+                if (rawCap) {
+                    const capMap = JSON.parse(rawCap);
+                    if (capMap && typeof capMap === 'object') {
+                        for (const [mName, spec] of Object.entries(capMap)) {
+                            if (!mName || PROTO_KEYS.has(mName) || Object.prototype.hasOwnProperty.call(idx, mName)) continue;
+                            if (spec && typeof spec === 'object') {
+                                idx[mName] = {
+                                    name: mName,
+                                    params: Array.isArray(spec.params) ? spec.params : [],
+                                    ...(spec.returns !== undefined ? { returns: spec.returns } : {}),
+                                    ...(spec.returns_schema !== undefined ? { returns_schema: spec.returns_schema } : {}),
+                                };
+                            }
+                        }
+                    }
+                }
+            } catch { /* best-effort read-only enrichment */ }
+        }
+        return idx;
+    }
+
     const factory = createEntity(redis, {
         serviceName: config.serviceName,
         entityName:  'profile',
@@ -131,12 +230,17 @@ module.exports = (redis, config, relay) => {
     });
 
     return {
-        create:  (params) => factory.create(stripGovernance(params)),
+        create: async (params) => {
+            const clean = stripGovernance(params);
+            assertStructuralProfileLint(clean);
+            return factory.create(clean);
+        },
         get:     (params) => factory.get(params),
         list:    (params) => factory.list(params),
 
-        // update: trusted direct-create profiles (no reviewState) are unrestricted. For a
-        // submission-lane profile, EXECUTABLE fields (transitions / meta_fields) are frozen
+        // update: trusted direct-create profiles (no reviewState) enforce self-contained
+        // structural/schema lint on executable edits without reopening governance review. For a
+        // submission-lane profile, EXECUTABLE fields (transitions / meta_fields / v1.8 blocks) are frozen
         // once submitted — editing them re-opens review: re-lint (reject if broken), reset to
         // PENDING_REVIEW, clear the prior approval. So a usable (APPROVED) profile is ALWAYS
         // exactly what was approved; the edited version must be re-approved (and its instances
@@ -145,16 +249,19 @@ module.exports = (redis, config, relay) => {
             if (!params.id) throw jsonrpc.MISSING_PARAM('id');
             const clean = stripGovernance(params);
             const existing = await factory.get({ id: clean.id });
-            if (!existing.reviewState) return factory.update(clean);
             const execChanged =
-                ('transitions'  in clean && canonical(clean.transitions)  !== canonical(existing.transitions))  ||
-                ('meta_fields'  in clean && canonical(clean.meta_fields)  !== canonical(existing.meta_fields))  ||
+                ('transitions'  in clean && (clean.transitions === null || canonical(clean.transitions)  !== canonical(existing.transitions)))  ||
+                ('meta_fields'  in clean && (clean.meta_fields === null || canonical(clean.meta_fields)  !== canonical(existing.meta_fields)))  ||
                 ('stateTtls'    in clean && canonical(clean.stateTtls)    !== canonical(existing.stateTtls))    ||
                 ('stateGuards'  in clean && canonical(clean.stateGuards)  !== canonical(existing.stateGuards))  ||
                 ('concurrency'  in clean && canonical(clean.concurrency)  !== canonical(existing.concurrency))  ||
                 ('assistPolicy' in clean && canonical(clean.assistPolicy) !== canonical(existing.assistPolicy));
+            if (!existing.reviewState) {
+                if (execChanged) assertStructuralProfileLint({ ...existing, ...clean });
+                return factory.update(clean);
+            }
             if (!execChanged) return factory.update(clean);   // metadata-only edit — no re-review
-            const lintReport = lintProfile({ ...existing, ...clean }, localMethodIndex(), await lintOptions());
+            const lintReport = lintProfile({ ...existing, ...clean }, await resolveMethodIndex(), await lintOptions());
             if (lintReport.errors.length) {
                 throw jsonrpc.INVALID_PARAM(`Profile edit failed lint (executable fields are re-checked on edit): ${lintReport.errors.join('; ')}`);
             }
@@ -187,8 +294,9 @@ module.exports = (redis, config, relay) => {
                 const r = await relay.call('agent.chat', { text: prompt });
                 return (r && (r.text || r.content)) || '';
             };
+            const methodIndex = await resolveMethodIndex();
             return generateProfile({
-                requirement, profileId, callLLM, methodIndex: localMethodIndex(),
+                requirement, profileId, callLLM, methodIndex,
                 ...(Number.isInteger(maxRepairs) ? { maxRepairs } : {}),
             });
         },
@@ -217,7 +325,7 @@ module.exports = (redis, config, relay) => {
                 if (existing.reviewState) {
                     throw jsonrpc.FORBIDDEN(`profile "${profile.id}" is already in the review lane (reviewState: ${existing.reviewState})`);
                 }
-                const lintReport = lintProfile(existing, localMethodIndex(), await lintOptions(allowedActions));
+                const lintReport = lintProfile(existing, await resolveMethodIndex(), await lintOptions(allowedActions));
                 if (lintReport.errors.length) {
                     // Refused at the gate (reviewer never sees broken ones); the profile STAYS
                     // trusted direct-create and remains usable — nothing changed.
@@ -241,7 +349,7 @@ module.exports = (redis, config, relay) => {
             if (!profile.id) {
                 profile.id = String(profile.name).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 32) || `p_${clock.now()}`;
             }
-            const lintReport = lintProfile(profile, localMethodIndex(), await lintOptions(allowedActions));
+            const lintReport = lintProfile(profile, await resolveMethodIndex(), await lintOptions(allowedActions));
             if (lintReport.errors.length) {
                 return { ok: false, id: profile.id, reviewState: null, lintReport };   // rejected at the gate; nothing stored
             }
@@ -306,3 +414,4 @@ module.exports = (redis, config, relay) => {
     };
 };
 module.exports.execDigest = execDigest;
+module.exports.localMethodIndex = localMethodIndex;

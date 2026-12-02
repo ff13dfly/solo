@@ -5,7 +5,7 @@ const { createLogger } = require('../../../library/logger');
 const { walContext } = require('../../../library/entity');
 const { optimisticUpdate } = require('../../../library/optimistic');
 const { createPeerRelay } = require('../../../library/peer-relay');
-const { isSafeMetaSourceMethod } = require('./lint');
+const { isSafeMetaSourceMethod, collectConditionMetaKeys } = require('./lint');
 const { createLaneManager, isV18TerminalState } = require('./lanes');
 const { execDigest } = require('./profile');
 const clock = require('../../../library/clock');
@@ -716,7 +716,32 @@ module.exports = (redis, config, relay = null) => {
                     ? candidates[0]
                     : candidates.find((t) => rules.evaluateCondition(t.condition, condLogicData));
                 if (!matchedRule) {
-                    throw jsonrpc.INVALID_PARAM(`Condition not met for event "${event}"`);
+                    const candidateTargets = Array.from(new Set(candidates.map((c) => c && c.to).filter(Boolean)));
+                    const referencedMeta = new Set();
+                    for (const c of candidates) {
+                        if (c && c.condition) collectConditionMetaKeys(c.condition, referencedMeta);
+                    }
+                    const checkedKeys = Array.from(referencedMeta).slice(0, 16);
+                    const missingMetaKeys = checkedKeys.filter((k) => {
+                        const v = baseMergedMeta && Object.prototype.hasOwnProperty.call(baseMergedMeta, k)
+                            ? baseMergedMeta[k]
+                            : undefined;
+                        return v === undefined || v === null || v === '';
+                    });
+                    const metaDiag = missingMetaKeys.length > 0
+                        ? `; missing meta: [${missingMetaKeys.join(', ')}]`
+                        : (checkedKeys.length > 0 ? `; checked meta: [${checkedKeys.join(', ')}]` : '');
+                    throw jsonrpc.INVALID_PARAM(
+                        `Condition not met for event "${event}" from state "${curFrom}" ` +
+                        `(evaluated ${candidates.length} rule(s) -> [${candidateTargets.join(', ')}]${metaDiag})`,
+                        {
+                            reason: 'CONDITION_NOT_MET',
+                            fromState: curFrom,
+                            candidateCount: candidates.length,
+                            candidateTargets,
+                            missingMetaKeys,
+                        }
+                    );
                 }
 
                 const targetSt = matchedRule.to;

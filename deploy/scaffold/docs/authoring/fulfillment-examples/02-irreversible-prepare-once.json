@@ -1,0 +1,154 @@
+{
+  "id": "irreversible_external_submit_v1",
+  "name": "不可逆外部提交标准样板（前置密封瞬态键 + 单次幂等锁 once + 超时转只读核验）",
+  "stateGuards": {
+    "C1_EXTERNAL_SUBMIT": { "nonRepeatable": true },
+    "FAILED": { "terminal": true }
+  },
+  "state_meta": {
+    "DRAFT": { "label": { "zh": "草稿" }, "group": { "key": "PREP", "label": { "zh": "准备阶段" } } },
+    "B_PACK_READY": { "label": { "zh": "待提交" }, "group": { "key": "PREP", "label": { "zh": "准备阶段" } } },
+    "C1_EXTERNAL_SUBMIT": { "label": { "zh": "执行外部提交" }, "group": { "key": "EXEC", "label": { "zh": "不可逆执行" } } },
+    "C2_READONLY_VERIFY": { "label": { "zh": "结果回查核验" }, "group": { "key": "VERIFY", "label": { "zh": "核验归档" } } },
+    "FAILED": { "label": { "zh": "执行失败" }, "terminal": true, "group": { "key": "END", "label": { "zh": "已结束" } } }
+  },
+  "stateTtls": {
+    "C1_EXTERNAL_SUBMIT": {
+      "ttlMs": 600000,
+      "event": "submit_callback_timeout",
+      "reason": "提交回调超时，自动转入只读回查态核实是否已生效（严禁盲目重提）"
+    },
+    "C2_READONLY_VERIFY": {
+      "ttlMs": 1800000,
+      "event": "verify_timeout"
+    }
+  },
+  "concurrency": {
+    "activeKey": { "var": "instance.sourceId" },
+    "activeRejectMessage": "该业务单号已有在途提交实例"
+  },
+  "transitions": [
+    {
+      "event": "pack_validated",
+      "from": "DRAFT",
+      "to": "B_PACK_READY",
+      "condition": { "==": [{ "var": "instance.meta.amountConfirmed" }, true] },
+      "actions": []
+    },
+    {
+      "event": "execute_submit",
+      "from": "B_PACK_READY",
+      "to": "C1_EXTERNAL_SUBMIT",
+      "prepare": {
+        "service": "billing",
+        "method": "billing.submission.seal",
+        "params": {
+          "orderNo": { "var": "instance.sourceId" }
+        },
+        "timeoutMs": 5000,
+        "transientKeys": ["sealedDispatchPayload"],
+        "onError": {
+          "event": "suspend",
+          "reasonCode": "PREPARE_SEAL_FAILED",
+          "metaKey": "lastPrepareError"
+        }
+      },
+      "evidence": {
+        "requiredFields": ["payloadDigest"]
+      },
+      "actions": [
+        {
+          "kind": "peer_rpc_with_callback",
+          "peer": "steward",
+          "method": "steward.bridge.dispatch",
+          "paramsFromMeta": "sealedDispatchPayload",
+          "once": true,
+          "onceKey": "external_irreversible_submit",
+          "resultMetaKey": "submitBridge",
+          "callback": {
+            "allowedEvents": ["submit_ack_ok", "submit_callback_timeout"],
+            "ttlMs": 1200000
+          },
+          "onError": {
+            "event": "suspend",
+            "reasonCode": "SUBMIT_DISPATCH_FAILED",
+            "metaKey": "lastDispatchError"
+          }
+        }
+      ]
+    },
+    {
+      "event": "submit_ack_ok",
+      "from": "C1_EXTERNAL_SUBMIT",
+      "to": "C2_READONLY_VERIFY",
+      "actions": [
+        {
+          "kind": "peer_rpc_with_callback",
+          "peer": "steward",
+          "method": "steward.bridge.dispatch",
+          "params": {
+            "playbook": "external_readonly_verify",
+            "orderNo": { "var": "instance.sourceId" }
+          },
+          "callback": {
+            "allowedEvents": ["verified_done", "verified_absent"]
+          }
+        }
+      ]
+    },
+    {
+      "event": "submit_callback_timeout",
+      "from": "C1_EXTERNAL_SUBMIT",
+      "to": "C2_READONLY_VERIFY",
+      "actions": [
+        {
+          "kind": "peer_rpc_with_callback",
+          "peer": "steward",
+          "method": "steward.bridge.dispatch",
+          "params": {
+            "playbook": "external_readonly_verify",
+            "orderNo": { "var": "instance.sourceId" }
+          },
+          "callback": {
+            "allowedEvents": ["verified_done", "verified_absent"]
+          }
+        }
+      ]
+    },
+    {
+      "event": "verified_done",
+      "from": "C2_READONLY_VERIFY",
+      "to": "COMPLETED",
+      "evidence": {
+        "requiredFields": ["externalReceiptNo", "archiveFileUrl"],
+        "rejectMasked": true,
+        "rejectLoopbackUrls": true
+      },
+      "actions": []
+    },
+    {
+      "event": "verified_absent",
+      "from": "C2_READONLY_VERIFY",
+      "to": "FAILED",
+      "actions": []
+    },
+    {
+      "event": "verify_timeout",
+      "from": "C2_READONLY_VERIFY",
+      "to": "FAILED",
+      "actions": []
+    },
+    {
+      "event": "cancel_requested",
+      "from": "DRAFT",
+      "to": "CANCELLED",
+      "actions": []
+    },
+    {
+      "event": "cancel_requested",
+      "from": "B_PACK_READY",
+      "to": "CANCELLED",
+      "actions": []
+    }
+  ]
+}

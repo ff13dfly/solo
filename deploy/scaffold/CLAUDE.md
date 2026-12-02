@@ -43,6 +43,7 @@
   确要存 ISO 就在 `handlers/entities.js` 上标 `format: 'iso'`，变成被声明的例外。
   读混合形态别手写兜底，用 `clock.toMs()` / `clock.toMsOr(v, 0)`。
 - **前端不许用 `window.alert/confirm/prompt`**，用页内组件。
+- **跨分钟/跨栈业务履约一律走 `fulfillment`（先读 `docs/authoring/fulfillment.md`）**：严禁在业务服务内手搓平行状态机、裸 Redis 节点并发锁、散装轮询队列或 `EXECUTING -> EXECUTING` + `meta.phase` 二级状态机套娃。
 
 ### 密钥
 
