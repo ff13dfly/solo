@@ -1358,4 +1358,197 @@ describe('peer_rpc_with_callback & fulfillment.barrier', () => {
         expect(transitioned.meta.paymentStatus).toBe('PAID');
         expect(relayCalls[0]).toEqual({ method: 'collection.payment.get', params: { orderId: 'ORD-SOURCED-1' } });
     });
+
+    describe('business idPrefix & task timeoutMs (2026-12-06 feedback)', () => {
+        const savedEnvPrefix = process.env.FULFILLMENT_ID_PREFIX;
+        beforeEach(async () => {
+            await redis.set(`${config.redis.profilePrefix}${SM_ID}`, JSON.stringify(SM_PROFILE));
+        });
+        afterEach(() => {
+            if (savedEnvPrefix === undefined) delete process.env.FULFILLMENT_ID_PREFIX;
+            else process.env.FULFILLMENT_ID_PREFIX = savedEnvPrefix;
+        });
+
+        test('3-tier idPrefix priority: create param > profile.idPrefix > FULFILLMENT_ID_PREFIX > FL, with per-prefix seqKey', async () => {
+            const pfxProfile = await logic.profile.create({
+                id: 'prof-inv',
+                name: 'Invoice Profile',
+                idPrefix: 'INV',
+                transitions: [{ event: 'go', from: 'DRAFT', to: 'COMPLETED' }],
+            });
+            // Stored profile idPrefix is normalized to canonical FL-INV
+            expect(pfxProfile.idPrefix).toBe('FL-INV');
+
+            process.env.FULFILLMENT_ID_PREFIX = 'ERP';
+
+            // Tier 3: env FULFILLMENT_ID_PREFIX applies when neither create param nor profile sets idPrefix
+            const cEnv = await logic.instance.create({ sourceId: 'ORD-P1', profileId: SM_ID }, MOCK_REQ);
+            expect(cEnv.id).toMatch(/^FL-ERP-\d{8}-0001$/);
+            expect(cEnv.history[0].transition_id).toBe(`${cEnv.id}-T0`);
+
+            // Tier 2: profile.idPrefix overrides env
+            const cProf1 = await logic.instance.create({ sourceId: 'ORD-P2', profileId: 'prof-inv' }, MOCK_REQ);
+            const cProf2 = await logic.instance.create({ sourceId: 'ORD-P3', profileId: 'prof-inv' }, MOCK_REQ);
+            expect(cProf1.id).toMatch(/^FL-INV-\d{8}-0001$/);
+            expect(cProf2.id).toMatch(/^FL-INV-\d{8}-0002$/); // independent bucket from FL-ERP
+
+            // Tier 1: create param idPrefix overrides profile.idPrefix (accepts both bare 'FIN' and 'FL-TAX' and 'FL')
+            const cParamBare = await logic.instance.create({ sourceId: 'ORD-P4', profileId: 'prof-inv', idPrefix: 'FIN' }, MOCK_REQ);
+            expect(cParamBare.id).toMatch(/^FL-FIN-\d{8}-0001$/);
+
+            const cParamFull = await logic.instance.create({ sourceId: 'ORD-P5', profileId: 'prof-inv', idPrefix: 'FL-TAX' }, MOCK_REQ);
+            expect(cParamFull.id).toMatch(/^FL-TAX-\d{8}-0001$/);
+
+            // Explicit 'FL' must stay 'FL-YYYYMMDD-NNNN' (NOT 'FL-FL-...')
+            const cExplicitFl = await logic.instance.create({ sourceId: 'ORD-P6', profileId: 'prof-inv', idPrefix: 'FL' }, MOCK_REQ);
+            expect(cExplicitFl.id).toMatch(/^FL-\d{8}-0001$/);
+
+            // Transition & get work seamlessly across prefixed and legacy FL- instances
+            const adv = await logic.instance.transition({ id: cProf1.id, event: 'go' }, MOCK_REQ);
+            expect(adv.state).toBe('COMPLETED');
+            expect(adv.history.at(-1).transition_id).toBe(`${cProf1.id}-T2`);
+        });
+
+        test('collision retry preserves custom idPrefix and rejects invalid idPrefix across create/profile.create/profile.update/profile.submit', async () => {
+            // Pre-occupy FL-CAT-<today>-0001 to force NX collision retry
+            const date = new Date(clock.now()).toISOString().slice(0, 10).replace(/-/g, '');
+            await redis.set(`${config.redis.instancePrefix}FL-CAT-${date}-0001`, JSON.stringify({ id: `FL-CAT-${date}-0001` }));
+
+            const collided = await logic.instance.create({ sourceId: 'ORD-COL', profileId: SM_ID, idPrefix: 'CAT' }, MOCK_REQ);
+            expect(collided.id).toMatch(new RegExp(`^FL-CAT-${date}-0001[0-9A-F]{4}$`));
+            expect(collided.history[0].transition_id).toBe(`${collided.id}-T0`);
+
+            // Invalid prefixes rejected with -32602
+            for (const bad of ['', 'a', 'inv', 'ABCDEFG', 'FL-', 'FL-inv', 'FL-A-B', 'INV:1', 123]) {
+                await expect(
+                    logic.instance.create({ sourceId: `ORD-BAD-${String(bad)}`, profileId: SM_ID, idPrefix: bad }, MOCK_REQ)
+                ).rejects.toMatchObject({ code: -32602 });
+            }
+
+            await expect(logic.profile.create({
+                id: 'prof-bad-pfx',
+                name: 'Bad Prefix',
+                idPrefix: 'bad!',
+                transitions: [{ event: 'go', from: 'DRAFT', to: 'COMPLETED' }],
+            })).rejects.toMatchObject({ code: -32602 });
+
+            const pGood = await logic.profile.create({
+                id: 'prof-upd-pfx',
+                name: 'Updatable Prefix',
+                transitions: [{ event: 'go', from: 'DRAFT', to: 'COMPLETED' }],
+            });
+            await expect(
+                logic.profile.update({ id: pGood.id, idPrefix: 'lowercase' }, ADMIN_REQ)
+            ).rejects.toMatchObject({ code: -32602 });
+
+            const pUpdated = await logic.profile.update({ id: pGood.id, idPrefix: 'PRC' }, ADMIN_REQ);
+            expect(pUpdated.idPrefix).toBe('FL-PRC');
+            const pCleared = await logic.profile.update({ id: pGood.id, idPrefix: null }, ADMIN_REQ);
+            expect(pCleared.idPrefix).toBeNull();
+
+            const subBad = await logic.profile.submit({
+                id: 'prof-sub-bad-pfx',
+                name: 'Sub Bad',
+                idPrefix: 'X',
+                transitions: [{ event: 'go', from: 'DRAFT', to: 'COMPLETED' }],
+            }, MOCK_REQ);
+            expect(subBad.ok).toBe(false);
+            expect(subBad.lintReport.errors.join('\n')).toMatch(/idPrefix/);
+        });
+
+        test('transition task action propagates optional timeoutMs across immediate and delayed _tasks', async () => {
+            const timeoutProfile = await logic.profile.create({
+                id: 'prof-task-timeout',
+                name: 'Task Timeout Profile',
+                transitions: [
+                    {
+                        event: 'run_heavy',
+                        from: 'DRAFT',
+                        to: 'PROCESSING',
+                        actions: [
+                            { service: 'notification', method: 'notification.send', timeoutMs: 45000, params: { msg: 'imm' } },
+                            { service: 'notification', method: 'notification.send', timeoutMs: 60000, delayMs: 5000, params: { msg: 'del' } },
+                        ],
+                    },
+                    { event: 'done', from: 'PROCESSING', to: 'COMPLETED' },
+                ],
+            });
+            expect(timeoutProfile.id).toBe('prof-task-timeout');
+
+            const inst = await logic.instance.create({ sourceId: 'ORD-TMO', profileId: 'prof-task-timeout' }, MOCK_REQ);
+            const adv = await logic.instance.transition({ id: inst.id, event: 'run_heavy' }, MOCK_REQ);
+            expect(adv._tasks).toHaveLength(1);
+            expect(adv._tasks[0].timeoutMs).toBe(45000);
+            expect(adv.pending_delayed_actions[0].taskSpec.timeoutMs).toBe(60000);
+        });
+
+        test('run-2 [B-01/B-03]: barrier.onSettled preserves task timeoutMs, and enroll / generate normalize bare idPrefix', async () => {
+            // [B-01] Parent coordinator instance with a heavy consolidation task (timeoutMs: 90000)
+            await logic.profile.create({
+                id: 'prof-barrier-coord',
+                name: 'Barrier Coordinator',
+                transitions: [
+                    {
+                        event: 'batch_settled',
+                        from: 'DRAFT',
+                        to: 'COMPLETED',
+                        actions: [
+                            { service: 'notification', method: 'notification.send', timeoutMs: 90000, params: { summary: 'done' } },
+                        ],
+                    },
+                ],
+            });
+            const coordInst = await logic.instance.create({
+                sourceId: 'BATCH-COORD-1',
+                profileId: 'prof-barrier-coord',
+                idPrefix: 'ERP',
+            }, ADMIN_REQ);
+            expect(coordInst.id).toMatch(/^FL-ERP-\d{8}-0001$/);
+
+            await logic.barrier.create({
+                barrierKey: 'erp-batch-timeout-test',
+                expectedCount: 1,
+                onSettled: { target: 'fulfillment', instanceId: coordInst.id, event: 'batch_settled' },
+            }, ADMIN_REQ);
+
+            const settled = await logic.barrier.checkin({
+                barrierKey: 'erp-batch-timeout-test',
+                itemId: 'child-1',
+                outcome: 'DONE',
+            }, ADMIN_REQ);
+            expect(settled.justSettled).toBe(true);
+            expect(settled._tasks).toHaveLength(1);
+            expect(settled._tasks[0].timeoutMs).toBe(90000);
+
+            // [B-03] Legacy seeded profile in Redis with bare idPrefix 'TAX' gets normalized on enroll: true
+            const rawSeeded = {
+                id: 'prof-legacy-seeded',
+                name: 'Legacy Seeded',
+                status: 'ACTIVE',
+                transitions: [{ event: 'go', from: 'DRAFT', to: 'COMPLETED' }],
+            };
+            rawSeeded['id' + 'Prefix'] = 'TAX';
+            await redis.set(`${config.redis.profilePrefix}prof-legacy-seeded`, JSON.stringify(rawSeeded));
+            const enrolled = await logic.profile.submit({ id: 'prof-legacy-seeded', enroll: true }, ADMIN_REQ);
+            expect(enrolled.ok).toBe(true);
+            const afterEnroll = await logic.profile.get({ id: 'prof-legacy-seeded' });
+            expect(afterEnroll.idPrefix).toBe('FL-TAX');
+
+            // [B-03] generateProfile normalizes bare idPrefix from LLM output
+            const { generateProfile } = require('../logic/generate');
+            const genRes = await generateProfile({
+                requirement: 'invoice flow',
+                profileId: 'gen-inv',
+                methodIndex: {},
+                callLLM: async () => JSON.stringify({
+                    id: 'gen-inv',
+                    name: 'Generated Invoice',
+                    idPrefix: 'INV',
+                    transitions: [{ event: 'go', from: 'DRAFT', to: 'COMPLETED' }],
+                }),
+            });
+            expect(genRes.ok).toBe(true);
+            expect(genRes.profile.idPrefix).toBe('FL-INV');
+        });
+    });
 });

@@ -16,6 +16,7 @@
  * 注入到 req：
  *   req.user        — uid 字符串（payload.user）
  *   req.permit      — 'admin' | 'user'
+ *   req.context     — 调用上下文（Router _tasks 为 'task'，常规转发为 null）
  *   req.constraints — 数据权限约束对象（Router 透传）
  *   req.meta        — 路由级元数据
  */
@@ -102,6 +103,7 @@ function createAuthHandlers(config, options = {}) {
     function middleware(req, res, next) {
         // Bypass: handshake endpoints
         if (req.path.startsWith('/auth/')) return next();
+        req.context = null;
 
         // Bypass: public JSON-RPC methods (Router discovery). Public = auth not
         // REQUIRED — not identity-blind: when the Router forwarded a valid identity
@@ -113,6 +115,7 @@ function createAuthHandlers(config, options = {}) {
                 const payload = parseRouterToken(req.headers, config.routerPublicKey);
                 req.user        = payload.user;
                 req.permit      = payload.permit;
+                req.context     = payload.context;
                 req.constraints = payload.constraints;
                 req.meta        = payload.meta;
             } catch (_) { /* anonymous public call */ }
@@ -135,6 +138,7 @@ function createAuthHandlers(config, options = {}) {
             const payload = parseRouterToken(req.headers, config.routerPublicKey);
             req.user        = payload.user;
             req.permit      = payload.permit;
+            req.context     = payload.context;
             req.constraints = payload.constraints;
             req.meta        = payload.meta;
             next();

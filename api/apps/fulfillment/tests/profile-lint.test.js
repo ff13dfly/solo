@@ -434,4 +434,55 @@ describe('lintProfile — robustness', () => {
         expect(r.errors.join('\n')).toMatch(/rejectMasked/);
         expect(r.errors.join('\n')).toMatch(/minRows/);
     });
+
+    test('validates optional profile.idPrefix and task action timeoutMs', () => {
+        const ok = lintProfile({
+            id: 'pfx-ok',
+            idPrefix: 'INV',
+            transitions: [{
+                event: 'go',
+                from: 'DRAFT',
+                to: 'COMPLETED',
+                actions: [{ service: 'notification', method: 'notification.send', timeoutMs: 30000, params: {} }],
+            }],
+        }, methodIndex);
+        expect(ok.errors).toEqual([]);
+
+        const bad = lintProfile({
+            id: 'pfx-bad',
+            idPrefix: 'fl-bad-lower',
+            transitions: [{
+                event: 'go',
+                from: 'DRAFT',
+                to: 'COMPLETED',
+                actions: [{ service: 'notification', method: 'notification.send', timeoutMs: 500, params: {} }],
+            }],
+        }, methodIndex);
+        expect(bad.errors.join('\n')).toMatch(/idPrefix/);
+        expect(bad.errors.join('\n')).toMatch(/timeoutMs/);
+
+        const deadActionTimeout = lintProfile({
+            id: 'pfx-dead-timeout',
+            transitions: [{
+                event: 'go',
+                from: 'DRAFT',
+                to: 'PROCESSING',
+                actions: [
+                    { kind: 'barrier_checkin', barrierKey: 'bk-1', timeoutMs: 10000 },
+                    {
+                        kind: 'peer_rpc_with_callback',
+                        peer: 'steward',
+                        method: 'steward.bridge.dispatch',
+                        timeoutMs: 10000,
+                        callback: { allowedEvents: ['done'] },
+                    },
+                ],
+            }, {
+                event: 'done',
+                from: 'PROCESSING',
+                to: 'COMPLETED',
+            }],
+        }, methodIndex);
+        expect(deadActionTimeout.errors.filter((e) => /timeoutMs/.test(e))).toHaveLength(2);
+    });
 });

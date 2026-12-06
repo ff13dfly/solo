@@ -46,10 +46,12 @@ describe('router-auth — happy path field extraction (CLAUDE.md §7)', () => {
             permit: 'admin',
             constraints: { tenantId: 't1', region: 'eu' },
             meta: { route: 'user.account.read' },
+            context: 'task',
         };
         const out = parseRouterToken(signHeaders(payload), ROUTER_PUB);
         expect(out.user).toBe('uid-abc123');
         expect(out.permit).toBe('admin');
+        expect(out.context).toBe('task');
         expect(out.constraints).toEqual({ tenantId: 't1', region: 'eu' });
         expect(out.meta).toEqual({ route: 'user.account.read' });
         expect(out.iss).toBe('router');
@@ -72,25 +74,33 @@ describe('router-auth — defaults for omitted fields', () => {
         expect(out.iss).toBe('router');
         expect(out.user).toBe('anonymous');
         expect(out.permit).toBe('user');
+        expect(out.context).toBeNull();
         expect(out.constraints).toEqual({});
         expect(out.meta).toEqual({});
     });
 
-    test('falsy individual fields fall back (empty user → anonymous)', () => {
+    test('falsy or non-string context falls back to null; falsy user → anonymous', () => {
         const out = parseRouterToken(
-            signHeaders({ user: '', permit: '', constraints: null, meta: null }),
+            signHeaders({ user: '', permit: '', context: '', constraints: null, meta: null }),
             ROUTER_PUB,
         );
         expect(out.user).toBe('anonymous'); // '' is falsy → default
         expect(out.permit).toBe('user');    // '' is falsy → default
+        expect(out.context).toBeNull();
         expect(out.constraints).toEqual({});
         expect(out.meta).toEqual({});
+
+        const nonStrCtx = parseRouterToken(
+            signHeaders({ user: 'u', context: { spoof: true } }),
+            ROUTER_PUB,
+        );
+        expect(nonStrCtx.context).toBeNull();
     });
 
-    test('return object exposes exactly the six documented keys', () => {
+    test('return object exposes exactly the seven documented keys', () => {
         const out = parseRouterToken(signHeaders({ user: 'u' }), ROUTER_PUB);
         expect(Object.keys(out).sort()).toEqual(
-            ['constraints', 'iat', 'iss', 'meta', 'permit', 'user'].sort(),
+            ['constraints', 'context', 'iat', 'iss', 'meta', 'permit', 'user'].sort(),
         );
     });
 });

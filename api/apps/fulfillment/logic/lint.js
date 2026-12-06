@@ -38,12 +38,15 @@ const clock = require('../../../library/clock');
 
 const MAX_ACTION_DELAY_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_PREPARE_TIMEOUT_MS = 8000;
+const MIN_TASK_TIMEOUT_MS = 1000;
+const MAX_TASK_TIMEOUT_MS = 120000;
 const MAX_LANE_CONCURRENT = 32;
 const MAX_LANE_MIN_INTERVAL_MS = 3600000;
 const MIN_ASSIST_DELAY_MS = 1000;
 const MAX_ASSIST_DELAY_MS = 86400000;
 
 const META_VAR_PREFIX = 'instance.meta.';
+const ID_PREFIX_RE = /^FL(-[A-Z0-9]{2,6})?$/;
 const ONCE_KEY_RE = /^[a-z][a-z0-9_]{0,63}$/;
 const LANE_NAMESPACE_RE = /^[a-z][a-z0-9_]{0,63}$/;
 const SAFE_META_KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
@@ -84,6 +87,16 @@ const isSafeKeyName = (k) => typeof k === 'string'
     && !PROTO_KEYS.has(k)
     && !k.startsWith('_')
     && !SENSITIVE_META_KEY_RE.test(k);
+
+function normalizeIdPrefix(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed !== raw) return null;
+    const candidate = (trimmed === 'FL' || trimmed.startsWith('FL-'))
+        ? trimmed
+        : `FL-${trimmed}`;
+    return ID_PREFIX_RE.test(candidate) ? candidate : null;
+}
 
 function resolveFullMethodName(spec) {
     if (!spec || typeof spec !== 'object') return null;
@@ -245,6 +258,11 @@ function lintProfile(profile, methodIndex = {}, options = {}) {
     }
     if (profile && profile.transitions !== undefined && !Array.isArray(profile.transitions)) {
         errors.push(`${pname}: transitions must be an array`);
+    }
+    if (profile && profile.idPrefix !== undefined && profile.idPrefix !== null) {
+        if (!normalizeIdPrefix(profile.idPrefix)) {
+            errors.push(`${pname}: idPrefix '${String(profile.idPrefix)}' is invalid — must be 'FL', a 2-6 char uppercase alphanumeric code (e.g. 'INV'), or 'FL-<CODE>'`);
+        }
     }
     const metaFields = Array.isArray(profile && profile.meta_fields) ? profile.meta_fields : [];
     const fieldKeys = new Set(metaFields.map((f) => f && f.key).filter(Boolean));
@@ -437,6 +455,9 @@ function lintProfile(profile, methodIndex = {}, options = {}) {
                 if (a.delayMs !== undefined || a.notBefore !== undefined) {
                     errors.push(`${whereBc} executes in-process post-commit and must not declare delayMs or notBefore`);
                 }
+                if (a.timeoutMs !== undefined) {
+                    errors.push(`${whereBc} executes in-process post-commit and must not declare Router _tasks timeoutMs`);
+                }
                 if (a.once !== undefined || a.onceKey !== undefined) {
                     errors.push(`${whereBc} is inherently idempotent per (barrierKey, itemId) and does not use once/onceKey`);
                 }
@@ -505,7 +526,15 @@ function lintProfile(profile, methodIndex = {}, options = {}) {
                     errors.push(`${pname}: transition '${t.event || '?'}' action '${a.method}' notBefore must be a timestamp or JsonLogic object`);
                 }
             }
+            if (!isPeerCallback && a.timeoutMs !== undefined) {
+                if (!Number.isInteger(a.timeoutMs) || a.timeoutMs < MIN_TASK_TIMEOUT_MS || a.timeoutMs > MAX_TASK_TIMEOUT_MS) {
+                    errors.push(`${pname}: transition '${t.event || '?'}' action '${a.method}' timeoutMs must be an integer in [${MIN_TASK_TIMEOUT_MS}, ${MAX_TASK_TIMEOUT_MS}]`);
+                }
+            }
             if (isPeerCallback) {
+                if (a.timeoutMs !== undefined) {
+                    errors.push(`${pname}: transition '${t.event || '?'}' peer_rpc_with_callback action '${a.method}' does not use Router _tasks timeoutMs`);
+                }
                 if ((!a.peer || typeof a.peer !== 'string' || !a.peer.trim()) && (!a.endpoint || typeof a.endpoint !== 'string' || !a.endpoint.trim())) {
                     errors.push(`${pname}: transition '${t.event || '?'}' peer_rpc_with_callback action '${a.method}' is missing a valid 'peer' or 'endpoint'`);
                 }
@@ -1111,6 +1140,8 @@ module.exports = {
     metaVarsInCondition,
     collectConditionMetaKeys,
     isSafeMetaSourceMethod,
+    normalizeIdPrefix,
+    ID_PREFIX_RE,
     READ_ONLY_SOURCE_SUFFIXES,
     FORBIDDEN_SOURCE_SERVICES,
 };

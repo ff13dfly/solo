@@ -13,6 +13,7 @@
  *   const payload = parseRouterToken(req.headers, config.routerPublicKey);
  *   req.user        = payload.user;
  *   req.permit      = payload.permit;       // 'admin' | 'user'
+ *   req.context     = payload.context;      // 'task' | null
  *   req.constraints = payload.constraints;  // 数据权限约束对象
  *   req.meta        = payload.meta;         // 路由级元数据
  */
@@ -52,7 +53,7 @@ function makeError(descriptor) {
  *
  * @param {object} headers         - Express req.headers (lowercase keys)
  * @param {string} routerPublicKey - Base58 Ed25519 public key from service config
- * @returns {{ iss, iat, user, permit, constraints, meta }} Decoded payload
+ * @returns {{ iss, iat, user, permit, context, constraints, meta }} Decoded payload
  * @throws {Error} err.code = -32001 on missing/invalid, -32000 on malformed
  */
 function parseRouterToken(headers, routerPublicKey) {
@@ -96,6 +97,7 @@ function parseRouterToken(headers, routerPublicKey) {
         iat:         payload.iat         || 0,
         user:        payload.user        || 'anonymous',
         permit:      payload.permit      || 'user',
+        context:     (typeof payload.context === 'string' && payload.context) ? payload.context : null,
         constraints: payload.constraints || {},
         meta:        payload.meta        || {}
     };

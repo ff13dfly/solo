@@ -171,6 +171,8 @@ module.exports = {
   tasks: {
     maxAttempts: intFromEnv('TASK_MAX_ATTEMPTS', 3),
     retryBaseMs: intFromEnv('TASK_RETRY_BASE_MS', 200),
+    timeoutMs: intFromEnv('TASK_TIMEOUT_MS', 5000),
+    maxTimeoutMs: intFromEnv('TASK_MAX_TIMEOUT_MS', 120000),
   },
 
   // --- Assets Serving (Option A: Direct Disk Access) ---

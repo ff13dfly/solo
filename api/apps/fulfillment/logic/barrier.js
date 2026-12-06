@@ -217,6 +217,9 @@ module.exports = (redis, config, { relay = null, instanceLogic = null } = {}) =>
                                 transition_id: t.transition_id || `barrier:${doc.barrierKey}`,
                                 ...(t.fulfillmentId ? { fulfillmentId: t.fulfillmentId } : {}),
                                 ...(t.profileId ? { profileId: t.profileId } : {}),
+                                ...(typeof t.timeoutMs === 'number' && Number.isFinite(t.timeoutMs) && t.timeoutMs > 0
+                                    ? { timeoutMs: Math.trunc(t.timeoutMs) }
+                                    : {}),
                                 ...(taskOwner ? { _owner: taskOwner } : {}),
                                 params:        t.params || {},
                             });
@@ -290,6 +293,9 @@ module.exports = (redis, config, { relay = null, instanceLogic = null } = {}) =>
                 service:       onSettled.service || String(onSettled.method).split('.')[0],
                 method:        onSettled.method,
                 transition_id: `barrier:${doc.barrierKey}`,
+                ...(typeof onSettled.timeoutMs === 'number' && Number.isFinite(onSettled.timeoutMs) && onSettled.timeoutMs > 0
+                    ? { timeoutMs: Math.trunc(onSettled.timeoutMs) }
+                    : {}),
                 params: {
                     ...(onSettled.params || {}),
                     barrier:         settlementPayload,

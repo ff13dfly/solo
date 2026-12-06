@@ -186,13 +186,15 @@ rm -rf "$S"
 
 ## 7. Router → 微服务通信约定（踩坑防坑）
 
-Router 转发请求时，在 `X-Router-Token` 里打包一个**压缩后的**身份载荷，用 Ed25519 私钥签名。微服务 auth middleware 解码后**只取以下三个字段**，绝不把整个 payload 当 `req.user`：
+Router 转发请求时，在 `X-Router-Token` 里打包一个**压缩后的**身份载荷，用 Ed25519 私钥签名。微服务 `library/auth.js` 中间件经 `parseRouterToken` 解码后注入以下字段，绝不把整个 payload 当 `req.user`：
 
 ```js
-// ✅ 正确 — 微服务 auth middleware 应该这样写
+// ✅ 正确 — 微服务 auth middleware 已统一封装（library/auth.js + library/router-auth.js）
 req.user        = payload.user;        // UID 字符串（如 'uid-abc123'）
 req.permit      = payload.permit;      // 压缩权限：'admin' | 'user'（字符串）
+req.context     = payload.context;     // 调用上下文：Router _tasks 派发时为 'task'，常规请求为 null
 req.constraints = payload.constraints; // 数据权限约束对象
+req.meta        = payload.meta;        // 路由追踪与履约归因元数据（trace / depth / fulfillmentId）
 
 // ❌ 错误 — 曾经的写法，已全部修复（2026-06-01）
 // req.user = payload;   // 把完整 payload 对象赋给 req.user

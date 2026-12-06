@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const createEntity = require('../../../library/entity');
 const clock = require('../../../library/clock');
 const jsonrpc = require('../handlers/jsonrpc');
-const { buildMethodIndex, lintProfile } = require('./lint');
+const { buildMethodIndex, lintProfile, normalizeIdPrefix } = require('./lint');
 const { generateProfile } = require('./generate');
 const fulfillmentIntrospection = require('../handlers/introspection');
 const { createLogger } = require('../../../library/logger');
@@ -233,6 +233,11 @@ module.exports = (redis, config, relay) => {
         create: async (params) => {
             const clean = stripGovernance(params);
             assertStructuralProfileLint(clean);
+            if (clean.idPrefix === null) {
+                delete clean.idPrefix;
+            } else if (clean.idPrefix !== undefined) {
+                clean.idPrefix = normalizeIdPrefix(clean.idPrefix);
+            }
             return factory.create(clean);
         },
         get:     (params) => factory.get(params),
@@ -248,6 +253,15 @@ module.exports = (redis, config, relay) => {
         update: async (params = {}, req) => {
             if (!params.id) throw jsonrpc.MISSING_PARAM('id');
             const clean = stripGovernance(params);
+            if (Object.prototype.hasOwnProperty.call(clean, 'idPrefix') && clean.idPrefix !== null) {
+                const normPfx = normalizeIdPrefix(clean.idPrefix);
+                if (!normPfx) {
+                    throw jsonrpc.INVALID_PARAM(
+                        `Invalid idPrefix "${String(clean.idPrefix)}": must be 'FL', a 2-6 char uppercase alphanumeric code (e.g. 'INV'), or 'FL-<CODE>'`
+                    );
+                }
+                clean.idPrefix = normPfx;
+            }
             const existing = await factory.get({ id: clean.id });
             const execChanged =
                 ('transitions'  in clean && (clean.transitions === null || canonical(clean.transitions)  !== canonical(existing.transitions)))  ||
@@ -334,14 +348,18 @@ module.exports = (redis, config, relay) => {
                 // enrolledBy, NOT submittedBy: enroll is a governance request, not content
                 // authoring (the definition already existed). Recording it as submittedBy would
                 // trip approve's "approver ≠ submitter" gate and deadlock single-admin systems.
-                const updated = await factory.update({
+                const enrollPatch = {
                     id: existing.id,
                     reviewState: REVIEW.PENDING,
                     approvals: [],
                     approvedDigest: null,
                     enrolledBy: req?.user || null,
                     enrolledAt: clock.now(),
-                });
+                };
+                if (existing.idPrefix !== undefined && existing.idPrefix !== null) {
+                    enrollPatch.idPrefix = normalizeIdPrefix(existing.idPrefix);
+                }
+                const updated = await factory.update(enrollPatch);
                 return { ok: true, id: updated.id, reviewState: REVIEW.PENDING, lintReport };
             }
 
@@ -352,6 +370,11 @@ module.exports = (redis, config, relay) => {
             const lintReport = lintProfile(profile, await resolveMethodIndex(), await lintOptions(allowedActions));
             if (lintReport.errors.length) {
                 return { ok: false, id: profile.id, reviewState: null, lintReport };   // rejected at the gate; nothing stored
+            }
+            if (profile.idPrefix === null) {
+                delete profile.idPrefix;
+            } else if (profile.idPrefix !== undefined) {
+                profile.idPrefix = normalizeIdPrefix(profile.idPrefix);
             }
             let created;
             try {

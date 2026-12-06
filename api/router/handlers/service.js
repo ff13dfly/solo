@@ -3,7 +3,10 @@ const chalk = require('chalk');
 const tweetnacl = require('tweetnacl');
 const bs58 = require('bs58').default || require('bs58');
 const config = require('../config');
-const { enrichCapabilityMap } = require('./capability');
+const { enrichCapabilityMap, syncServiceCapabilities } = require('./capability');
+
+const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const hasOwn = (obj, k) => Boolean(obj && typeof obj === 'object' && typeof k === 'string' && !PROTO_KEYS.has(k) && Object.prototype.hasOwnProperty.call(obj, k));
 
 // --- SERVICE DISCOVERY (Z-HANDSHAKE) ---
 
@@ -116,12 +119,18 @@ async function addService(inputUrl, SERVICES, redisClient, keypair, CAPABILITY_M
         }
 
         const serviceName = verifyRes.data.serviceName || `service_${Date.now()}`;
+        if (typeof serviceName !== 'string' || !serviceName.trim() || PROTO_KEYS.has(serviceName)) {
+            throw new Error('Invalid serviceName returned by target service');
+        }
         const serviceVersion = verifyRes.data.version || 'v0.0.0';
+        const safeMethods = Array.isArray(methods)
+            ? methods.filter((m) => m && typeof m.name === 'string' && m.name && !PROTO_KEYS.has(m.name))
+            : [];
 
         // Finalize Registry Entry
         SERVICES[serviceName] = {
             url: `${baseUrl}/jsonrpc`,
-            methods: methods,
+            methods: safeMethods,
             entities: entities,
             description: description,
             available: true,
@@ -130,21 +139,8 @@ async function addService(inputUrl, SERVICES, redisClient, keypair, CAPABILITY_M
         };
 
         // Populate Capability Map for immediate use
-        if (CAPABILITY_MAP && methods.length > 0) {
-            methods.forEach(m => {
-                CAPABILITY_MAP[m.name] = {
-                    service: serviceName,
-                    url: `${baseUrl}/jsonrpc`,
-                    desc: m.description,
-                    params: m.params,
-                    returns: m.returns,
-                    ai: m.ai || false,
-                    public: m.public || false,
-                    limit: m.limit || null,
-                    serviceDesc: description
-                };
-            });
-            enrichCapabilityMap();
+        if (CAPABILITY_MAP) {
+            syncServiceCapabilities(serviceName, `${baseUrl}/jsonrpc`, safeMethods, description, CAPABILITY_MAP);
         }
 
         // Persist to Redis
@@ -173,9 +169,9 @@ function createServiceHandlers(SERVICES, CAPABILITY_MAP, redisClient) {
          * system.service.status
          * Verify connectivity to a downstream service and update its metadata.
          */
-        async checkServiceStatus(params, id, res) {
-            const { serviceId } = params;
-            const svc = SERVICES[serviceId];
+        async checkServiceStatus(params = {}, id, res) {
+            const { serviceId } = params || {};
+            const svc = hasOwn(SERVICES, serviceId) ? SERVICES[serviceId] : null;
             if (!svc) return res.json({ jsonrpc: '2.0', error: { code: -32004, message: 'Service not found in registry' }, id });
 
             try {
@@ -217,26 +213,20 @@ function createServiceHandlers(SERVICES, CAPABILITY_MAP, redisClient) {
                     }, { timeout: 2000 });
 
                     if (methodsRes.data && methodsRes.data.result) {
-                        const newMethods = Array.isArray(methodsRes.data.result)
+                        const rawMethods = Array.isArray(methodsRes.data.result)
                             ? methodsRes.data.result
                             : (methodsRes.data.result.methods || []);
+                        const refreshedDesc = (!Array.isArray(methodsRes.data.result) && methodsRes.data.result.description)
+                            ? methodsRes.data.result.description
+                            : (svc.description || {});
+                        const newMethods = rawMethods.filter((m) => m && typeof m.name === 'string' && m.name && !PROTO_KEYS.has(m.name));
 
                         svc.methods = newMethods;
+                        svc.description = refreshedDesc;
 
-                        // Patch CAPABILITY_MAP for this service
+                        // Patch CAPABILITY_MAP for this service (purges stale methods & keeps returns_schema/taskTimeoutMs)
                         if (CAPABILITY_MAP) {
-                            newMethods.forEach(m => {
-                                CAPABILITY_MAP[m.name] = {
-                                    service: serviceId,
-                                    url: svc.url,
-                                    desc: m.description,
-                                    params: m.params,
-                                    returns: m.returns,
-                                    ai: m.ai || false,
-                                    public: m.public || false,
-                                    limit: m.limit || null
-                                };
-                            });
+                            syncServiceCapabilities(serviceId, svc.url, newMethods, refreshedDesc, CAPABILITY_MAP);
                         }
                     }
 
@@ -346,9 +336,10 @@ function createServiceHandlers(SERVICES, CAPABILITY_MAP, redisClient) {
          * system.remove_service
          * Deregister a service and clean up all associated capabilities immediately.
          */
-        async removeService(params, id, res) {
-            const serviceId = params.serviceId || params.name;
-            if (SERVICES[serviceId]) {
+        async removeService(params = {}, id, res) {
+            const safeParams = params || {};
+            const serviceId = safeParams.serviceId || safeParams.name;
+            if (hasOwn(SERVICES, serviceId)) {
                 delete SERVICES[serviceId];
 
                 // Cascade Deletion: Remove methods from capability map

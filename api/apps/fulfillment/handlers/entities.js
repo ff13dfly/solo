@@ -11,7 +11,7 @@ module.exports = {
         description: 'A fulfillment lifecycle record tracking an order from creation to close',
         softDelete: false,
         fields: {
-            'id':             { type: 'string',   description: 'Instance ID (e.g. FL-20260312-001)', required: true },
+            'id':             { type: 'string',   description: 'Instance ID (e.g. FL-20260312-0001 or FL-INV-20261206-0001)', required: true },
             'sourceId':       { type: 'string',   description: 'Source order ID', required: true },
             'profileId':      { type: 'string',   description: 'Applied fulfillment profile ID', required: true },
             'state': {
@@ -41,6 +41,7 @@ module.exports = {
         fields: {
             'id':           { type: 'string',   description: 'Profile unique key (e.g. standard_trade)', required: true },
             'name':         { type: 'string',   description: 'Human-readable profile name', required: true },
+            'idPrefix':     { type: 'string',   description: 'Optional business ID prefix for instances created under this profile (e.g. FL-INV)' },
             'transitions':  { type: 'array',    description: 'Transition rules (JsonLogic conditions + prepare + evidence gates + actions)' },
             'stateTtls':    { type: 'object',   description: 'Per-state驻留超时配置 { STATE: { ttlMs, event, reason? } }' },
             'stateGuards':  { type: 'object',   description: 'Executable v1.8 state guards { STATE: { terminal?, nonRepeatable? } } (included in approvedDigest)' },

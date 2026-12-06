@@ -200,6 +200,7 @@ category: createCategoryLogic(redis, { serviceName: config.serviceName }),
   |------|--------|
   | `req.user` | UID **字符串**（如 `'uid-abc'`），public 方法时为 null |
   | `req.permit` | `'admin'` \| `'user'`（**字符串**）。判管理员：`const isAdmin = req.permit === 'admin'` |
+  | `req.context` | `'task'` \| `null`。Router `_tasks` 异步回调派发时固定为 `'task'`（包括匿名 `flcb_` 回调触发的 `_tasks`），常规转发为 `null` |
   | `req.constraints` | 数据级约束对象 |
 - **两层授权**：方法级 permit **Router 的 `checkAccess` 转发前已校验**——请求到你服务时这关已过，无需重复做方法级校验。但**数据级 `constraints` 必须你自己每步现场校验**；需要时加自己的管理员闸：
   ```js

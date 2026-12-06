@@ -16,6 +16,8 @@ module.exports = {
     reapIntervalMs: intFromEnv('FULFILLMENT_REAP_INTERVAL_MS', 0),
     // Background delayed-action due-zset tick interval (ms). 0 = disabled (manual/scheduled flush).
     delayTickMs: intFromEnv('FULFILLMENT_DELAY_TICK_MS', 2000),
+    // Optional system-wide default prefix for newly created fulfillment instance IDs (e.g. 'ERP' -> 'FL-ERP-YYYYMMDD-NNNN').
+    defaultIdPrefix: process.env.FULFILLMENT_ID_PREFIX || 'FL',
 
     idLengths: {
         profile: 8

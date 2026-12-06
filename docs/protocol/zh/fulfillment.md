@@ -226,6 +226,7 @@
 | `service` | 目标服务名（须在 Router `setting.task` 白名单中授权 `allowFrom: ['fulfillment']`） |
 | `method` | RPC 方法名（可写短名 `inbox.send` 或全名 `notification.inbox.send`） |
 | `params` | 调用参数，支持 JsonLogic 变量注入（`var`、`cat`、`+`） |
+| `timeoutMs` | 可选（`1000..120000` 毫秒整数，默认 `5000`，亦可由目标方法自省表 `taskTimeoutMs` 或 Router `TASK_TIMEOUT_MS` 配置）。Router 派发 `_tasks` 时签入 `req.context === 'task'`，并检查响应体 `resp.data?.error`：确定性协议/鉴权/参数拒单不重试，直接写入 `ERROR:QUEUE:router`（`code: 'TASK_RPC_REJECTED'`）；瞬态故障退避重试后写入 `TASK_ERROR` |
 | `delayMs` / `notBefore` | 可选（同时适用于 `type: "task"` 与 `kind: "peer_rpc_with_callback"`）。`delayMs` 支持 `0..7d` 毫秒常量或 JsonLogic 表达式（如 `{ "var": "instance.meta.cooldownMs" }`），`notBefore` 支持绝对时间戳或 JsonLogic 表达式（如推迟至次日 `08:05 CST` 开窗执行）。当有效延迟 `> 0` 时，动作进入持久化 `FULFILLMENT:DELAYED` 有序集并绑定当前 `transition_id`：冷却期间若实例被 `cancel`、`suspend` 或推进至下一跳，到期时自动静默丢弃（零孤儿回调）；`stateTtls` 超时扫描（`reap`）自动豁免合法延迟等待期并以实际发射时刻起算 `ttlMs` |
 
 **`kind: "peer_rpc_with_callback"` 专属字段：**
@@ -515,9 +516,9 @@ TTL:   无（持久化）
 
 围绕长周期业务与外部 RPA 执行手（如 `steward` 千手插件/桌面手）的闭环协同，协议提供五项原生原语：
 
-1. **来源幂等创建（`fulfillment.instance.create { sourceId, profileId, meta?, idempotent: true }`）**：
-   - 按 `($owner, profileId, sourceId)` 生成无碰撞 SHA-256 索引键并以 Redis `SET NX` 抢占。
-   - 定时巡检或上游重试重复建单时，直接返回已绑定的存量实例并标记 `deduplicated: true`。
+1. **来源幂等创建与业务级单号前缀（`fulfillment.instance.create { sourceId, profileId, idPrefix?, meta?, idempotent: true }`）**：
+   - 按 `($owner, profileId, sourceId)` 生成无碰撞 SHA-256 索引键并以 Redis `SET NX` 抢占；定时巡检或上游重试重复建单时，直接返回已绑定的存量实例并标记 `deduplicated: true`。
+   - **三级业务单号前缀（`FL-<BIZ>-YYYYMMDD-NNNN`，100% 向后兼容）**：按 **建单入参 `idPrefix` > `profile.idPrefix` > 环境变量 `FULFILLMENT_ID_PREFIX` > 默认 `'FL'`** 解析；传入短码（如 `'INV'`、`'FIN'`、`'ERP'`）自动归一化为 `'FL-INV'`，严格校验 `/^FL(-[A-Z0-9]{2,6})?$/`（非法值报 `-32602`）。默认 `'FL'` 保持历史 `FULFILLMENT:SEQ:${date}` 与 `FL-YYYYMMDD-NNNN` 不变；带业务短码时按 `FULFILLMENT:SEQ:${prefix}:${date}` 独立分桶计数，存量历史单无需迁移即可无缝混读与推进。
 2. **最小权限一次性回调凭证（`fulfillment.instance.token.issue` + `fulfillment.instance.callback`）**：
    - 派单方调用 `token.issue({ id, allowedEvents, ttlMs?, bindCurrentTransition? })` 签发高熵一次性令牌 `flcb_...`（Redis 仅存 SHA-256，上限 16 个待决令牌，终态实例禁止签发）。
    - 外部 RPA 执行手无需持有全局推进权限，直接向公开端点 `fulfillment.instance.callback` 提交 `Authorization: Bearer flcb_...`（或 `X-Callback-Token` 头）与 `{ event, metaUpdate }`。

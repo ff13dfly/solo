@@ -43,43 +43,206 @@ async function getWhitelist(redisClient) {
 const validator = require('./validator');
 const { FULFILLMENT_ID_RE, FULFILLMENT_PROFILE_RE } = require('./trace');
 
+const MIN_TASK_TIMEOUT_MS = 1000;
+const DEFAULT_TASK_TIMEOUT_MS = 5000;
+const DEFAULT_MAX_TASK_TIMEOUT_MS = 120000;
+const MAX_TASK_ATTEMPTS_CAP = 10;
+const MAX_TASK_BACKOFF_MS = 30000;
+const MAX_TASK_ERROR_LEN = 2048;
+const MAX_ERROR_QUEUE_LEN = 2000;
+const MAX_CONCURRENT_TASKS = 16;
+
+const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const hasOwn = (obj, k) => Boolean(
+    obj && typeof obj === 'object' && typeof k === 'string' && !PROTO_KEYS.has(k) && Object.prototype.hasOwnProperty.call(obj, k)
+);
+const FLCB_RE = /flcb_[A-Za-z0-9_-]{8,}/g;
+const BEARER_RE = /\b(Bearer|ApiKey)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const URL_CRED_RE = /(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi;
+
+// Deterministic JSON-RPC protocol / auth / validation / domain-conflict errors.
+// SOLO microservices return HTTP 200 for JSON-RPC errors by default (library/jsonrpc.js):
+// without inspecting resp.data.error, a rejected _task vanishes with zero retries and zero
+// ERROR:QUEUE:router trace. Deterministic rejections fail fast on attempt 1 (TASK_RPC_REJECTED);
+// transient errors (-32006, -32007, -32029, -32099, -32603, network/timeout) retry up to maxAttempts.
+const DETERMINISTIC_RPC_ERROR_CODES = new Set([
+    -32700, // Parse error
+    -32600, // INVALID_REQUEST
+    -32601, // METHOD_NOT_FOUND
+    -32602, // INVALID_PARAMS / MISSING_PARAM
+    -32604, // ACCESS_DENIED
+    -32000, // TRUST_ANCHOR_MISSING / MALFORMED_TOKEN
+    -32001, // AUTH_REQUIRED / INVALID_SIGNATURE
+    -32002, // NOT_FOUND
+    -32003, // UNAUTHORIZED
+    -32004, // ALREADY_EXISTS
+    -32005, // FORBIDDEN
+    -32009, // CONFLICT
+    -32010, // CATEGORY_INVALID
+    -32011, // CATEGORY_NOT_FOUND
+    -32012, // CATEGORY_PERMISSION_DENIED
+]);
+
 function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-/**
- * POSTs one internal task RPC with bounded retry + exponential backoff. Only after
- * exhausting attempts does it persist to ERROR:QUEUE:router — already a real,
- * admin-queryable/clearable queue (administrator's error.list/listAll/clear), not a
- * new mechanism. Replaces the prior single-shot non-awaited axios.post, which could
- * silently drop a task (no retry, no trace at all if the process exited before the
- * in-flight request settled).
- */
-async function postWithRetry(url, rpcBody, headers, redisClient, targetService, method) {
-    const { maxAttempts, retryBaseMs } = config.tasks;
-    let lastErr;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+function sanitizeTaskErrorMessage(raw) {
+    let text = '';
+    if (typeof raw === 'string') {
+        text = raw;
+    } else if (raw !== undefined && raw !== null) {
         try {
-            await axios.post(url, rpcBody, { headers, timeout: 5000 });
-            return;
+            text = JSON.stringify(raw);
+        } catch (_) {
+            text = String(raw);
+        }
+    }
+    if (!text) text = 'Task execution failed';
+    const scrubbed = text
+        .replace(FLCB_RE, '[REDACTED_FLCB]')
+        .replace(BEARER_RE, '$1 [REDACTED]')
+        .replace(URL_CRED_RE, '$1$2:[REDACTED]@');
+    return scrubbed.length > MAX_TASK_ERROR_LEN
+        ? `${scrubbed.slice(0, MAX_TASK_ERROR_LEN)}...[truncated]`
+        : scrubbed;
+}
+
+function extractRpcError(data) {
+    if (!data || typeof data !== 'object' || data.error === undefined || data.error === null) {
+        return null;
+    }
+    const err = data.error;
+    const rpcCode = (typeof err === 'object' && typeof err.code === 'number' && Number.isFinite(err.code))
+        ? err.code
+        : null;
+    const rawMessage = (typeof err === 'object' && typeof err.message === 'string' && err.message)
+        ? err.message
+        : err;
+    return { rpcCode, message: sanitizeTaskErrorMessage(rawMessage) };
+}
+
+function resolveTaskTimeoutMs(task, method, targetService, SERVICES, CAPABILITY_MAP) {
+    const cfgTasks = config.tasks || {};
+    const defaultMs = Number(cfgTasks.timeoutMs) > 0 ? Number(cfgTasks.timeoutMs) : DEFAULT_TASK_TIMEOUT_MS;
+    const maxMs = Math.max(
+        MIN_TASK_TIMEOUT_MS,
+        Number(cfgTasks.maxTimeoutMs) > 0 ? Number(cfgTasks.maxTimeoutMs) : DEFAULT_MAX_TASK_TIMEOUT_MS
+    );
+
+    const taskOverride = task && typeof task.timeoutMs === 'number' && Number.isFinite(task.timeoutMs) && task.timeoutMs > 0
+        ? task.timeoutMs
+        : null;
+    const capEntry = hasOwn(CAPABILITY_MAP, method) ? CAPABILITY_MAP[method] : null;
+    const capOverride = (capEntry && typeof capEntry.taskTimeoutMs === 'number' && Number.isFinite(capEntry.taskTimeoutMs) && capEntry.taskTimeoutMs > 0)
+        ? capEntry.taskTimeoutMs
+        : null;
+    const svcEntry = hasOwn(SERVICES, targetService) ? SERVICES[targetService] : null;
+    const svcMethods = svcEntry && Array.isArray(svcEntry.methods) ? svcEntry.methods : null;
+    const svcMethodDecl = (!capOverride && svcMethods)
+        ? svcMethods.find((m) => m && m.name === method)
+        : null;
+    const svcOverride = (svcMethodDecl && typeof svcMethodDecl.taskTimeoutMs === 'number' && Number.isFinite(svcMethodDecl.taskTimeoutMs) && svcMethodDecl.taskTimeoutMs > 0)
+        ? svcMethodDecl.taskTimeoutMs
+        : null;
+
+    const chosen = taskOverride ?? capOverride ?? svcOverride ?? defaultMs;
+    return Math.min(maxMs, Math.max(MIN_TASK_TIMEOUT_MS, Math.trunc(chosen)));
+}
+
+async function persistTaskQueueEntry(redisClient, entry) {
+    if (!redisClient || !redisClient.isOpen) return;
+    const queueKey = `${config.redis.errorQueuePrefix}router`;
+    try {
+        await redisClient.rPush(queueKey, JSON.stringify(entry));
+        if (typeof redisClient.lTrim === 'function') {
+            await redisClient.lTrim(queueKey, -MAX_ERROR_QUEUE_LEN, -1);
+        }
+    } catch (e) {
+        console.warn('[Tasks] Could not persist task error to ERROR:QUEUE:router:', e.message);
+    }
+}
+
+/**
+ * POSTs one internal task RPC with bounded retry + exponential backoff.
+ * Re-signs a fresh X-Router-Token (`iat: Date.now()`) per attempt so long-timeout retries
+ * never trip `parseRouterToken`'s 300s replay-protection window, and inspects JSON-RPC
+ * response bodies so HTTP 200 `{ error }` replies are never silently swallowed.
+ */
+async function postWithRetry(url, rpcBody, buildHeaders, redisClient, targetService, method, { sourceService = null, timeoutMs = DEFAULT_TASK_TIMEOUT_MS } = {}) {
+    const cfgTasks = config.tasks || {};
+    const maxAttempts = Math.min(MAX_TASK_ATTEMPTS_CAP, Math.max(1, Math.trunc(Number(cfgTasks.maxAttempts) || 3)));
+    const retryBaseMs = Math.min(MAX_TASK_BACKOFF_MS, Math.max(1, Math.trunc(Number(cfgTasks.retryBaseMs) || 200)));
+    let lastErrMsg = 'Task execution failed';
+    let lastRpcCode = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const headers = typeof buildHeaders === 'function' ? buildHeaders() : buildHeaders;
+        try {
+            const resp = await axios.post(url, rpcBody, { headers, timeout: timeoutMs });
+            const rpcErr = extractRpcError(resp && resp.data);
+            if (!rpcErr) {
+                return;
+            }
+            if (rpcErr.rpcCode !== null && DETERMINISTIC_RPC_ERROR_CODES.has(rpcErr.rpcCode)) {
+                console.error(`[Tasks] Rejected by ${targetService}.${method} (rpcCode=${rpcErr.rpcCode}, no retry):`, rpcErr.message);
+                await persistTaskQueueEntry(redisClient, {
+                    code: 'TASK_RPC_REJECTED',
+                    rpcCode: rpcErr.rpcCode,
+                    service: targetService,
+                    ...(sourceService ? { sourceService } : {}),
+                    targetService,
+                    method,
+                    error: rpcErr.message,
+                    attempts: attempt,
+                    stamp: new Date().toISOString()
+                });
+                return;
+            }
+            lastErrMsg = rpcErr.message;
+            lastRpcCode = rpcErr.rpcCode;
+            console.error(`[Tasks] Transient RPC error from ${targetService}.${method} (attempt ${attempt}/${maxAttempts}, rpcCode=${rpcErr.rpcCode}):`, rpcErr.message);
+            if (attempt < maxAttempts) await sleep(Math.min(MAX_TASK_BACKOFF_MS, retryBaseMs * (2 ** (attempt - 1))));
         } catch (e) {
-            lastErr = e;
-            console.error(`[Tasks] Execution failed for ${targetService}.${method} (attempt ${attempt}/${maxAttempts}):`, e.message);
-            if (attempt < maxAttempts) await sleep(retryBaseMs * (2 ** (attempt - 1)));
+            let respErr = null;
+            try {
+                respErr = extractRpcError(e && e.response && e.response.data);
+            } catch (_) {
+                respErr = null;
+            }
+            if (respErr && respErr.rpcCode !== null && DETERMINISTIC_RPC_ERROR_CODES.has(respErr.rpcCode)) {
+                console.error(`[Tasks] Rejected by ${targetService}.${method} (rpcCode=${respErr.rpcCode}, no retry):`, respErr.message);
+                await persistTaskQueueEntry(redisClient, {
+                    code: 'TASK_RPC_REJECTED',
+                    rpcCode: respErr.rpcCode,
+                    service: targetService,
+                    ...(sourceService ? { sourceService } : {}),
+                    targetService,
+                    method,
+                    error: respErr.message,
+                    attempts: attempt,
+                    stamp: new Date().toISOString()
+                });
+                return;
+            }
+            lastErrMsg = respErr ? respErr.message : sanitizeTaskErrorMessage(e && e.message);
+            lastRpcCode = respErr ? respErr.rpcCode : null;
+            console.error(`[Tasks] Execution failed for ${targetService}.${method} (attempt ${attempt}/${maxAttempts}):`, lastErrMsg);
+            if (attempt < maxAttempts) await sleep(Math.min(MAX_TASK_BACKOFF_MS, retryBaseMs * (2 ** (attempt - 1))));
         }
     }
 
-    if (redisClient && redisClient.isOpen) {
-        const errorLog = {
-            code: 'TASK_ERROR',
-            service: targetService,
-            method,
-            error: lastErr.message,
-            attempts: maxAttempts,
-            stamp: new Date().toISOString()
-        };
-        await redisClient.rPush(`${config.redis.errorQueuePrefix}router`, JSON.stringify(errorLog));
-    }
+    await persistTaskQueueEntry(redisClient, {
+        code: 'TASK_ERROR',
+        ...(lastRpcCode !== null ? { rpcCode: lastRpcCode } : {}),
+        service: targetService,
+        ...(sourceService ? { sourceService } : {}),
+        targetService,
+        method,
+        error: lastErrMsg,
+        attempts: maxAttempts,
+        stamp: new Date().toISOString()
+    });
 }
 
 /**
@@ -109,7 +272,7 @@ async function postWithRetry(url, rpcBody, headers, redisClient, targetService, 
  *      not change the overall at-most-once delivery semantics (still no durable queue).
  */
 async function processTasks(tasks, username, isAdmin, SERVICES, keypair, redisClient, sourceService, CAPABILITY_MAP, traceCtx = null, constraints = null) {
-    if (!tasks || tasks.length === 0) return;
+    if (!Array.isArray(tasks) || tasks.length === 0) return;
 
     console.log(`[Tasks] Dispatching ${tasks.length} background operations from ${sourceService}...`);
 
@@ -134,31 +297,26 @@ async function processTasks(tasks, username, isAdmin, SERVICES, keypair, redisCl
      * straight to the right half of setting.task.update.
      */
     async function recordBlocked({ gate, targetService, method, error }) {
-        if (!redisClient || !redisClient.isOpen) return;
-        try {
-            await redisClient.rPush(`${config.redis.errorQueuePrefix}router`, JSON.stringify({
-                code: 'TASK_BLOCKED',
-                gate,
-                service: targetService,   // keep `service` — TASK_VALIDATION_ERROR consumers read it
-                sourceService,
-                targetService,
-                method,
-                error,
-                stamp: new Date().toISOString()
-            }));
-        } catch (e) {
-            // Never let bookkeeping break dispatch; the console.warn above already fired.
-            console.warn('[Tasks] Could not persist TASK_BLOCKED to the error queue:', e.message);
-        }
+        await persistTaskQueueEntry(redisClient, {
+            code: 'TASK_BLOCKED',
+            gate,
+            service: targetService,   // keep `service` — TASK_VALIDATION_ERROR consumers read it
+            sourceService,
+            targetService,
+            method,
+            error: sanitizeTaskErrorMessage(error),
+            stamp: new Date().toISOString()
+        });
     }
 
     async function dispatchOne(task) {
         try {
+            if (!task || typeof task !== 'object') return;
             const { service: targetService, method, params } = task;
 
             // --- SECURITY: WHITELIST CHECK ---
             const whitelist = await getWhitelist(redisClient);
-            const rule = whitelist[targetService];
+            const rule = hasOwn(whitelist, targetService) ? whitelist[targetService] : null;
 
             if (!rule) {
                 console.warn(`[Security] BLOCKED task: Target '${targetService}' is not in the task whitelist.`);
@@ -192,7 +350,7 @@ async function processTasks(tasks, username, isAdmin, SERVICES, keypair, redisCl
             }
 
             // --- RESOLUTION ---
-            const targetSvcConfig = SERVICES[targetService];
+            const targetSvcConfig = hasOwn(SERVICES, targetService) ? SERVICES[targetService] : null;
             if (!targetSvcConfig) {
                 console.warn(`[Tasks] Target service not found: ${targetService}`);
                 // Same silence, different cause: the target passed the whitelist but is not
@@ -207,21 +365,24 @@ async function processTasks(tasks, username, isAdmin, SERVICES, keypair, redisCl
 
             // --- VALIDATION: Internal Schema Gate ---
             // Even internal tasks must follow the contract to prevent propagation of malformed data.
-            if (CAPABILITY_MAP && CAPABILITY_MAP[method]) {
-                const methodSchema = CAPABILITY_MAP[method].params;
+            const capDecl = (CAPABILITY_MAP && hasOwn(CAPABILITY_MAP, method)) ? CAPABILITY_MAP[method] : null;
+            const svcDecl = (!capDecl && Array.isArray(targetSvcConfig.methods))
+                ? targetSvcConfig.methods.find((m) => m && m.name === method)
+                : null;
+            const methodSchema = (capDecl && capDecl.params) || (svcDecl && svcDecl.params) || null;
+            if (methodSchema) {
                 const validationError = validator.validateParams(params, methodSchema);
                 if (validationError) {
                     console.error(`[Security] BLOCKED task: Parameters for '${method}' failed schema validation:`, validationError.message);
-
-                    if (redisClient && redisClient.isOpen) {
-                        await redisClient.rPush(`${config.redis.errorQueuePrefix}router`, JSON.stringify({
-                            code: 'TASK_VALIDATION_ERROR',
-                            service: targetService,
-                            method,
-                            error: validationError.message,
-                            stamp: new Date().toISOString()
-                        }));
-                    }
+                    await persistTaskQueueEntry(redisClient, {
+                        code: 'TASK_VALIDATION_ERROR',
+                        service: targetService,
+                        sourceService,
+                        targetService,
+                        method,
+                        error: sanitizeTaskErrorMessage(validationError.message),
+                        stamp: new Date().toISOString()
+                    });
                     return;
                 }
             }
@@ -252,9 +413,8 @@ async function processTasks(tasks, username, isAdmin, SERVICES, keypair, redisCl
                 ? ((constraints && constraints.$owner) ? constraints : { ...(constraints || {}), $owner: task._owner })
                 : constraints;
 
-            const authPayload = {
+            const baseAuthPayload = {
                 iss: 'router',
-                iat: Date.now(),
                 user: username,
                 permit: effectiveIsAdmin ? 'admin' : 'user',
                 context: 'task',
@@ -264,14 +424,18 @@ async function processTasks(tasks, username, isAdmin, SERVICES, keypair, redisCl
                 ...(Object.keys(taskMeta).length ? { meta: taskMeta } : {})
             };
 
-            const payloadStr = JSON.stringify(authPayload);
-            const payloadBytes = new TextEncoder().encode(payloadStr);
-            const signature = tweetnacl.sign.detached(payloadBytes, keypair.secretKey);
-
-            const headers = {
-                'Content-Type': 'application/json',
-                'X-Router-Token': bs58.encode(Buffer.from(payloadStr)),
-                'X-Router-Signature': bs58.encode(signature)
+            const buildHeaders = () => {
+                const payloadStr = JSON.stringify({
+                    ...baseAuthPayload,
+                    iat: Date.now(),
+                });
+                const payloadBytes = new TextEncoder().encode(payloadStr);
+                const signature = tweetnacl.sign.detached(payloadBytes, keypair.secretKey);
+                return {
+                    'Content-Type': 'application/json',
+                    'X-Router-Token': bs58.encode(Buffer.from(payloadStr)),
+                    'X-Router-Signature': bs58.encode(signature),
+                };
             };
 
             const rpcBody = {
@@ -281,14 +445,29 @@ async function processTasks(tasks, username, isAdmin, SERVICES, keypair, redisCl
                 id: `task-${Date.now()}`
             };
 
-            await postWithRetry(targetSvcConfig.url, rpcBody, headers, redisClient, targetService, method);
+            const timeoutMs = resolveTaskTimeoutMs(task, method, targetService, SERVICES, CAPABILITY_MAP);
+            await postWithRetry(targetSvcConfig.url, rpcBody, buildHeaders, redisClient, targetService, method, {
+                sourceService,
+                timeoutMs
+            });
 
         } catch (e) {
             console.error(`[Tasks] Internal dispatcher error:`, e.message);
         }
     }
 
-    await Promise.all(tasks.map(dispatchOne));
+    if (tasks.length <= MAX_CONCURRENT_TASKS) {
+        await Promise.all(tasks.map(dispatchOne));
+    } else {
+        let cursor = 0;
+        const workers = Array.from({ length: MAX_CONCURRENT_TASKS }, async () => {
+            while (cursor < tasks.length) {
+                const idx = cursor++;
+                await dispatchOne(tasks[idx]);
+            }
+        });
+        await Promise.all(workers);
+    }
 }
 
 /**

@@ -6,6 +6,8 @@ const CapabilityBuilder = require('../logic/capability');
 
 // Path to hardcoded API returns data used for AI response extraction hints.
 const API_RETURNS_FILE = path.join(__dirname, '../data/api-returns.json');
+const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const hasOwn = (obj, k) => Boolean(obj && typeof obj === 'object' && typeof k === 'string' && !PROTO_KEYS.has(k) && Object.prototype.hasOwnProperty.call(obj, k));
 
 // --- DYNAMIC STATE ---
 
@@ -28,17 +30,60 @@ let API_RETURNS_CACHE = null;
  * @why Enables the AI to know the expected JSON structure of an API result 
  *      without the downstream service explicitly defining it in every request.
  */
-function enrichCapabilityMap() {
-    if (!API_RETURNS_CACHE) return 0;
+function enrichCapabilityMap(targetMap = CAPABILITY_MAP) {
+    if (!API_RETURNS_CACHE || !targetMap) return 0;
 
     let merged = 0;
     for (const [method, returns] of Object.entries(API_RETURNS_CACHE)) {
-        if (CAPABILITY_MAP[method]) {
-            CAPABILITY_MAP[method].returns = returns;
+        if (hasOwn(targetMap, method) && targetMap[method]) {
+            targetMap[method].returns = returns;
             merged++;
         }
     }
     return merged;
+}
+
+/**
+ * Synchronize one service's introspected methods into a capability map:
+ * purges removed methods for that service, guards prototype keys, preserves
+ * returns_schema + taskTimeoutMs + serviceDesc, and applies static return hints.
+ */
+function syncServiceCapabilities(serviceName, svcUrl, methods = [], description = {}, targetMap = CAPABILITY_MAP) {
+    if (!targetMap || typeof serviceName !== 'string' || !serviceName || PROTO_KEYS.has(serviceName)) {
+        return false;
+    }
+    const safeMethods = Array.isArray(methods)
+        ? methods.filter((m) => m && typeof m.name === 'string' && m.name && !PROTO_KEYS.has(m.name))
+        : [];
+    const newMethodNames = new Set(safeMethods.map((m) => m.name));
+    let changed = false;
+
+    for (const k of Object.keys(targetMap)) {
+        if (!PROTO_KEYS.has(k) && targetMap[k] && targetMap[k].service === serviceName && !newMethodNames.has(k)) {
+            delete targetMap[k];
+            changed = true;
+        }
+    }
+
+    for (const m of safeMethods) {
+        targetMap[m.name] = {
+            service: serviceName,
+            url: svcUrl,
+            desc: m.description,
+            params: m.params,
+            returns: m.returns,
+            ...(m.returns_schema !== undefined ? { returns_schema: m.returns_schema } : {}),
+            ai: m.ai || false,
+            public: m.public || false,
+            limit: m.limit || null,
+            taskTimeoutMs: m.taskTimeoutMs || null,
+            serviceDesc: description || {},
+        };
+        changed = true;
+    }
+
+    enrichCapabilityMap(targetMap);
+    return changed;
 }
 
 // --- CORE SYNCHRONIZATION ---
@@ -60,7 +105,7 @@ async function updateCapabilityMap(SERVICES, redisClient) {
     let hasChanges = false;
 
     for (const [name, svc] of Object.entries(SERVICES)) {
-        if (!svc.url) continue;
+        if (PROTO_KEYS.has(name) || !svc || !svc.url) continue;
 
         try {
             // Introspect Service via the standard 'methods' RPC call
@@ -81,36 +126,9 @@ async function updateCapabilityMap(SERVICES, redisClient) {
             }
 
             if (methods.length > 0) {
-                svc.methods = methods;
+                svc.methods = methods.filter((m) => m && typeof m.name === 'string' && m.name && !PROTO_KEYS.has(m.name));
                 svc.description = description;
-
-                // 1. Cleanup stale methods that no longer exist in the service
-                const currentServiceMethods = Object.keys(CAPABILITY_MAP).filter(k =>
-                    CAPABILITY_MAP[k] && CAPABILITY_MAP[k].service === name
-                );
-                const newMethodNames = new Set(methods.map(m => m.name));
-
-                currentServiceMethods.forEach(k => {
-                    if (!newMethodNames.has(k)) {
-                        delete CAPABILITY_MAP[k];
-                        hasChanges = true;
-                    }
-                });
-
-                // 2. Add or Update discovered methods
-                methods.forEach(m => {
-                    CAPABILITY_MAP[m.name] = {
-                        service: name,
-                        url: svc.url,
-                        desc: m.description,
-                        params: m.params,
-                        returns: m.returns,
-                        ai: m.ai || false,
-                        public: m.public || false,
-                        limit: m.limit || null,
-                        serviceDesc: description
-                    };
-                });
+                syncServiceCapabilities(name, svc.url, svc.methods, description, CAPABILITY_MAP);
 
                 // 3. Refresh Entities (Best Effort)
                 try {
@@ -208,6 +226,7 @@ function getRedisKey() {
 module.exports = {
     CAPABILITY_MAP,
     updateCapabilityMap,
+    syncServiceCapabilities,
     loadApiReturns,
     enrichCapabilityMap,
     getCapabilityMap,

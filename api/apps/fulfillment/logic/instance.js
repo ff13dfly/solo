@@ -5,7 +5,7 @@ const { createLogger } = require('../../../library/logger');
 const { walContext } = require('../../../library/entity');
 const { optimisticUpdate } = require('../../../library/optimistic');
 const { createPeerRelay } = require('../../../library/peer-relay');
-const { isSafeMetaSourceMethod, collectConditionMetaKeys } = require('./lint');
+const { isSafeMetaSourceMethod, collectConditionMetaKeys, normalizeIdPrefix } = require('./lint');
 const { createLaneManager, isV18TerminalState } = require('./lanes');
 const { execDigest } = require('./profile');
 const clock = require('../../../library/clock');
@@ -31,6 +31,38 @@ function isSafeMetaKey(k) {
         && !k.startsWith('_')
         && !sensitiveFields.includes(k)
         && !SENSITIVE_META_KEY_RE.test(k);
+}
+
+function resolveInstanceIdPrefix(paramPrefix, profile, cfg) {
+    if (paramPrefix !== undefined && paramPrefix !== null) {
+        const p1 = normalizeIdPrefix(paramPrefix);
+        if (!p1) {
+            throw jsonrpc.INVALID_PARAM(
+                `Invalid idPrefix "${String(paramPrefix)}": must be 'FL', a 2-6 char uppercase alphanumeric code (e.g. 'INV'), or 'FL-<CODE>'`
+            );
+        }
+        return p1;
+    }
+    if (profile && profile.idPrefix !== undefined && profile.idPrefix !== null) {
+        const p2 = normalizeIdPrefix(profile.idPrefix);
+        if (!p2) {
+            throw jsonrpc.INVALID_PARAM(
+                `Profile "${profile.id || ''}" has invalid idPrefix "${String(profile.idPrefix)}"`
+            );
+        }
+        return p2;
+    }
+    const rawEnv = process.env.FULFILLMENT_ID_PREFIX !== undefined
+        ? String(process.env.FULFILLMENT_ID_PREFIX).trim()
+        : (cfg && typeof cfg.defaultIdPrefix === 'string' ? cfg.defaultIdPrefix.trim() : '');
+    if (!rawEnv) return 'FL';
+    const p3 = normalizeIdPrefix(rawEnv);
+    if (!p3) {
+        throw jsonrpc.INVALID_PARAM(
+            `Invalid FULFILLMENT_ID_PREFIX "${rawEnv}": must be 'FL', a 2-6 char uppercase alphanumeric code (e.g. 'INV'), or 'FL-<CODE>'`
+        );
+    }
+    return p3;
 }
 
 function resolveFullMethodName(spec) {
@@ -1105,6 +1137,9 @@ module.exports = (redis, config, relay = null) => {
                                     transition_id: transitionId,
                                     fulfillmentId: id,
                                     profileId:     current.profileId,
+                                    ...(typeof act.timeoutMs === 'number' && Number.isFinite(act.timeoutMs) && act.timeoutMs > 0
+                                        ? { timeoutMs: Math.trunc(act.timeoutMs) }
+                                        : {}),
                                     ...(instOwner ? { _owner: instOwner } : {}),
                                     params: { ...resolvedParams, idempotency_key: actionId },
                                 },
@@ -1136,6 +1171,9 @@ module.exports = (redis, config, relay = null) => {
                                 transition_id: transitionId,
                                 fulfillmentId: id,
                                 profileId:     current.profileId,
+                                ...(typeof act.timeoutMs === 'number' && Number.isFinite(act.timeoutMs) && act.timeoutMs > 0
+                                    ? { timeoutMs: Math.trunc(act.timeoutMs) }
+                                    : {}),
                                 ...(instOwner ? { _owner: instOwner } : {}),
                                 params: { ...resolvedParams, idempotency_key: actionId },
                             });
@@ -2140,12 +2178,13 @@ module.exports = (redis, config, relay = null) => {
          * Optional `idempotent: true` deduplicates by (profileId, sourceId) within $owner scope.
          */
         async create(params = {}, req) {
-            const { sourceId, profileId, meta = {}, idempotent = false } = params;
+            const { sourceId, profileId, idPrefix, meta = {}, idempotent = false } = params;
             if (!sourceId)  throw jsonrpc.MISSING_PARAM('sourceId');
             if (!profileId) throw jsonrpc.MISSING_PARAM('profileId');
 
             const profile = await loadProfile(profileId);
             assertActivatedProfile(profile, profileId, 'be created');
+            const resolvedPrefix = resolveInstanceIdPrefix(idPrefix, profile, config);
 
             const owner = resolveOwner(req);
             let ownerVal = owner && owner.field ? owner.value : undefined;
@@ -2203,7 +2242,9 @@ module.exports = (redis, config, relay = null) => {
 
                 const now = clock.now();
                 const date = new Date(now).toISOString().slice(0, 10).replace(/-/g, '');
-                const seqKey = `FULFILLMENT:SEQ:${date}`;
+                const seqKey = resolvedPrefix === 'FL'
+                    ? `FULFILLMENT:SEQ:${date}`
+                    : `FULFILLMENT:SEQ:${resolvedPrefix}:${date}`;
                 let baseSuffix;
                 if (typeof redis.incr === 'function') {
                     const seq = await redis.incr(seqKey);
@@ -2214,7 +2255,7 @@ module.exports = (redis, config, relay = null) => {
                 } else {
                     baseSuffix = String(Math.floor(Math.random() * 9000 + 1000));
                 }
-                let instanceId = `FL-${date}-${baseSuffix}`;
+                let instanceId = `${resolvedPrefix}-${date}-${baseSuffix}`;
                 const safeMeta = stripSensitiveMeta(meta);
                 if (owner && owner.field && ownerVal !== undefined && Object.prototype.hasOwnProperty.call(safeMeta, owner.field)) {
                     safeMeta[owner.field] = ownerVal;
@@ -2267,7 +2308,7 @@ module.exports = (redis, config, relay = null) => {
                         break;
                     }
                     const randTail = crypto.randomBytes(2).toString('hex').toUpperCase();
-                    instanceId = `FL-${date}-${baseSuffix}${randTail}`;
+                    instanceId = `${resolvedPrefix}-${date}-${baseSuffix}${randTail}`;
                     instance = buildInstance(instanceId);
                 }
                 if (!created) {

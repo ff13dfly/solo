@@ -15,8 +15,8 @@
 1. `fulfillment.profile.create { id, name, transitions }` — 直建的 profile **无 reviewState → 立即可用**。
    `transitions` 每条 = `{ event, from, to, condition?, actions? }`；实例初始态固定是 `DRAFT`，
    至少要有一条 `from: 'DRAFT'` 的转移，否则实例起来就卡死。
-2. `fulfillment.instance.create { sourceId, profileId, meta?, idempotent? }` — 新实例落在 `state: 'DRAFT'`。
-   `sourceId` 是外部订单号，`profileId` 指向上一步的模板；传 `idempotent: true` 时按 `($owner, profileId, sourceId)`
+2. `fulfillment.instance.create { sourceId, profileId, idPrefix?, meta?, idempotent? }` — 新实例落在 `state: 'DRAFT'`。
+   `sourceId` 是外部订单号，`profileId` 指向上一步的模板；可选业务级单号前缀按 **建单入参 `idPrefix` > `profile.idPrefix` > 环境变量 `FULFILLMENT_ID_PREFIX` > `'FL'`** 三级解析并归一化为 `/^FL(-[A-Z0-9]{2,6})?$/`（如传 `'INV'` 生成 `FL-INV-YYYYMMDD-NNNN` 并按前缀独立维护日序号桶）；传 `idempotent: true` 时按 `($owner, profileId, sourceId)`
    幂等去重，已存在则直接返回原实例并附 `deduplicated: true`（防定时巡检/重试建重单）。
 3. （条件读 `instance.meta.<X>` 时）先把这些值备好：`fulfillment.instance.update { id, meta }` 把值
    **合并**进 meta（不是替换），或在下一步用 `metaUpdate` 一次带上。

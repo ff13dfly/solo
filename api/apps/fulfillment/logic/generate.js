@@ -11,7 +11,7 @@
  * (→ system.capability.list). Returns { profile, lintReport, attempts, ok } — it does
  * NOT create anything; a human reviews the candidate and creates it.
  */
-const { lintProfile } = require('./lint');
+const { lintProfile, normalizeIdPrefix } = require('./lint');
 
 // Marker the prompt carries so a deterministic/offline provider can recognise a
 // profile-generation request (the live mock returns a canned profile on seeing it).
@@ -131,7 +131,12 @@ async function generateProfile({ requirement, profileId = null, callLLM, methodI
         report = lintWith(profile, methodIndex);
         attempts++;
     }
-    return { profile: profile || null, lintReport: report, attempts, ok: report.errors.length === 0 && !!profile };
+    const ok = report.errors.length === 0 && !!profile;
+    if (ok && profile && profile.idPrefix !== undefined && profile.idPrefix !== null) {
+        const normPfx = normalizeIdPrefix(profile.idPrefix);
+        if (normPfx) profile.idPrefix = normPfx;
+    }
+    return { profile: profile || null, lintReport: report, attempts, ok };
 }
 
 module.exports = { generateProfile, buildPrompt, buildRepairPrompt, buildContext, extractJson, PROFILE_MARKER, MAX_REPAIRS_CAP };

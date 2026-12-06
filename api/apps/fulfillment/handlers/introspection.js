@@ -74,6 +74,7 @@ const PROFILE_RETURN = [
     { name: 'id',           type: 'string', required: true },
     { name: 'status',       type: 'string', required: true },   // ENTITY lifecycle: ACTIVE | DELETED (no `state` key)
     { name: 'name',         type: 'string' },
+    { name: 'idPrefix',     type: 'string' },                   // optional business instance ID prefix (e.g. 'FL-INV')
     { name: 'transitions',  type: 'array'  },                   // optional create param
     { name: 'stateTtls',    type: 'object' },                   // optional per-state timeout map { STATE: { ttlMs, event, reason? } }
     { name: 'stateGuards',  type: 'object' },                   // optional v1.8 executable state guards { STATE: { terminal?, nonRepeatable? } }
@@ -95,6 +96,7 @@ const methods = [
         params: [
             { name: 'sourceId',   type: 'string',  required: true,  maxLength: 64, pattern: 'id', description: 'Source order ID' },
             { name: 'profileId',  type: 'string',  required: true,  maxLength: 64, pattern: 'id', description: 'Fulfillment profile to apply' },
+            { name: 'idPrefix',   type: 'string',  required: false, maxLength: 16, description: 'Optional business ID prefix (e.g. "INV" or "FL-INV" -> FL-INV-YYYYMMDD-NNNN); overrides profile.idPrefix and FULFILLMENT_ID_PREFIX' },
             { name: 'meta',       type: 'object',  required: false, description: 'Initial metadata' },
             { name: 'idempotent', type: 'boolean', required: false, description: 'When true, deduplicates by (profileId, sourceId) within caller $owner scope and returns the existing instance with deduplicated:true' }
         ],
@@ -299,6 +301,7 @@ const methods = [
         params: [
             { name: 'id',           type: 'string', required: true,  maxLength: 64, pattern: 'id', description: 'Profile unique key (e.g. standard_trade)' },
             { name: 'name',         type: 'string', required: true,  maxLength: 128, description: 'Human-readable profile name' },
+            { name: 'idPrefix',     type: 'string', required: false, maxLength: 16,  description: 'Optional business ID prefix for instances created under this profile (e.g. "INV" or "FL-INV")' },
             { name: 'transitions',  type: 'array',  required: false, description: 'Transition rules array (optional evidence gate and prepare per rule)' },
             { name: 'meta_fields',  type: 'array',  required: false, description: 'Sourced/metaUpdate fields' },
             { name: 'stateTtls',    type: 'object', required: false, description: 'Optional per-state TTL map { STATE: { ttlMs, event, reason? } } swept by instance.reap' },
@@ -332,6 +335,7 @@ const methods = [
         params: [
             { name: 'id',           type: 'string', required: true,  maxLength: 64, pattern: 'id', description: 'Profile ID' },
             { name: 'name',         type: 'string', required: false, maxLength: 128, description: 'Human-readable profile name' },
+            { name: 'idPrefix',     type: 'string', required: false, maxLength: 16,  description: 'Optional business ID prefix for instances created under this profile (e.g. "INV" or "FL-INV"; pass null to clear)' },
             { name: 'transitions',  type: 'array',  required: false, description: 'Transition rules array' },
             { name: 'meta_fields',  type: 'array',  required: false, description: 'Sourced/metaUpdate fields' },
             { name: 'stateTtls',    type: 'object', required: false, description: 'Optional per-state TTL map { STATE: { ttlMs, event, reason? } }' },
@@ -399,6 +403,7 @@ const methods = [
         params: [
             { name: 'name',           type: 'string', required: false, maxLength: 128, description: 'Profile name (id derived from it if id absent)' },
             { name: 'id',             type: 'string', required: false, maxLength: 64,  description: 'Optional explicit profile id' },
+            { name: 'idPrefix',       type: 'string', required: false, maxLength: 16,  description: 'Optional business ID prefix for instances created under this profile (e.g. "INV" or "FL-INV")' },
             { name: 'transitions',    type: 'array',   required: false, description: 'Transition rules' },
             { name: 'meta_fields',    type: 'array',   required: false, description: 'Sourced/metaUpdate fields' },
             { name: 'stateTtls',      type: 'object',  required: false, description: 'Optional per-state TTL map { STATE: { ttlMs, event, reason? } }' },

@@ -204,6 +204,50 @@ describe('Service Handlers', () => {
              expect(res.sentData.result.status).toBe('offline');
              expect(SERVICES['svc1'].available).toBe(false);
         });
+
+        test('run-2 [A-2/A-4]: blocks __proto__/constructor pollution and syncs returns_schema + taskTimeoutMs + purges stale methods', async () => {
+            const resProto = new MockResponse();
+            await handlers.checkServiceStatus({ serviceId: '__proto__' }, 1, resProto);
+            expect(resProto.sentData.error).toMatchObject({ code: -32004 });
+            expect(({}).available).toBeUndefined();
+
+            const resRemoveProto = new MockResponse();
+            await handlers.removeService({ serviceId: 'constructor' }, 2, resRemoveProto);
+            expect(resRemoveProto.sentData.error).toMatchObject({ code: -32004 });
+
+            // Stale method cleanup + returns_schema & taskTimeoutMs preservation on checkServiceStatus
+            CAPABILITY_MAP['svc1.old.method'] = { service: 'svc1', public: true };
+            axios.post.mockImplementation((_url, body) => {
+                if (body.method === 'ping') return Promise.resolve({ data: { result: { version: '1.2.0' } } });
+                if (body.method === 'entities') return Promise.resolve({ data: { result: {} } });
+                if (body.method === 'methods') {
+                    return Promise.resolve({
+                        data: {
+                            result: [
+                                {
+                                    name: 'svc1.new.step',
+                                    params: [],
+                                    returns_schema: [{ name: 'ok', type: 'boolean', required: true }],
+                                    taskTimeoutMs: 45000,
+                                },
+                                { name: '__proto__', public: true },
+                            ],
+                        },
+                    });
+                }
+                return Promise.resolve({ data: { result: null } });
+            });
+
+            const resRefresh = new MockResponse();
+            await handlers.checkServiceStatus({ serviceId: 'svc1' }, 3, resRefresh);
+            expect(CAPABILITY_MAP['svc1.old.method']).toBeUndefined();
+            expect(CAPABILITY_MAP['svc1.new.step']).toMatchObject({
+                service: 'svc1',
+                taskTimeoutMs: 45000,
+                returns_schema: [{ name: 'ok', type: 'boolean', required: true }],
+            });
+            expect(({}).public).toBeUndefined();
+        });
     });
 
 });

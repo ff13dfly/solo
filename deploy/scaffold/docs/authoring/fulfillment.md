@@ -46,6 +46,7 @@
 | 字段 | 必填 | 作用 |
 |---|:---:|---|
 | `id` / `name` | ✅ | 模板唯一标识（如 `tax_blue_v1`）与名称 |
+| `idPrefix` | ❌ | 业务级单号前缀（如 `'INV'` 或 `'FL-INV'`，归一化校验 `/^FL(-[A-Z0-9]{2,6})?$/`，生成 `FL-INV-YYYYMMDD-NNNN`；优先级低于建单入参 `idPrefix`，高于环境变量 `FULFILLMENT_ID_PREFIX`） |
 | `transitions` | ✅ | 状态转移数组；实例初始态固定为 `DRAFT`（内置终态 `COMPLETED` / `CANCELLED`） |
 | `meta_fields` | ❌ | 元数据声明；可配只读自动拉取 `source: { service, method, params?, pick }`（仅允许 `get/list/query/search/count/resolve/info` 后缀，禁调 `user/admin/setting/system`） |
 | `stateTtls` | ❌ | 状态停留超时收割：`{ STATE: { ttlMs, event, reason? } }`（`lane` 排队期挂起，获租约刻起算） |
@@ -63,7 +64,7 @@
 - **`evidence`（反假成功门禁）**：
   `{ requiredFields?: ["fileUrl"], rejectMasked?: true, rejectLoopbackUrls?: true, minRows?: { "rows": 1 }, minBytes?: 128 }` —— 自动拦截空表、`****`/`••••` 脱敏乱码与 `localhost`/`127.0.0.1` 死链。
 - **三类可执行 `actions[]`**：
-  1. **本栈异步任务**：`{ type: "task", service?, method, params, delayMs?, notBefore?, once?, onceKey? }`（经 Router `_tasks` 派发，自动附带 `idempotency_key`）。
+  1. **本栈异步任务**：`{ type: "task", service?, method, params, timeoutMs?, delayMs?, notBefore?, once?, onceKey? }`（经 Router `_tasks` 派发，携带 `req.context === 'task'` 与自动注入的 `idempotency_key`；可选 `timeoutMs` 范围 `1000..120000`，默认 `5000`；确定性 JSON-RPC 拒单不盲目重试并直接写入 `ERROR:QUEUE:router` 的 `TASK_RPC_REJECTED`）。
   2. **跨栈带回调委托（推荐外部 RPA / 跨箱写操作）**：
      `{ kind: "peer_rpc_with_callback", peer: "steward", method: "steward.bridge.dispatch", paramsFromMeta?, params?, once?: true, onceKey?: "submit_blue", resultMetaKey?: "bridgeInfo", callback: { allowedEvents: ["ok_ev"], ttlMs? }, onError?: { event: "suspend", metaKey: "dispatchErr" } }`
      —— 状态提交同事务自动签发绑定单实例与 `expectedTransitionId` 的一次性 `flcb_...` 令牌，对端完成后调公开方法 `fulfillment.instance.callback` 推进。

@@ -104,7 +104,9 @@ describe('get / update / delete / destroy — ownership enforcement', () => {
         const row = await asOwner('alice', () => entity.create({ name: 'r1' }));
         await expect(asOwner('bob', () => entity.update({ id: row.id, name: 'hacked' })))
             .rejects.toMatchObject({ code: -32002 });
-        const updated = await asOwner('alice', () => entity.update({ id: row.id, name: 'renamed', ownerId: 'bob' }));
+        await expect(asOwner('alice', () => entity.update({ id: row.id, name: 'renamed', ownerId: 'bob' })))
+            .rejects.toMatchObject({ code: -32005 });   // v1.3.4 run-2 hardening: explicit FORBIDDEN on owner reassignment
+        const updated = await asOwner('alice', () => entity.update({ id: row.id, name: 'renamed' }));
         expect(updated.name).toBe('renamed');
         expect(updated.ownerId).toBe('alice');   // 行不能被转让/脱离隔离
     });

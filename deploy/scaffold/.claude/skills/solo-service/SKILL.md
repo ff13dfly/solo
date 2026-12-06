@@ -185,9 +185,10 @@ Router capability catalog in Redis — you don't guess it. These docs supply the
   (autocheck `clock-check`, ERROR when the declaration says numeric and the code writes ISO)
 - **No `console.log`** — use the built-in logger from `api/library/logger.js`. (autocheck `logging`)
 - **Trust the X-Router-Token, parsed correctly.** The Router signs a *compressed* identity payload;
-  take exactly three fields (use `api/library/router-auth.js`'s `parseRouterToken`, don't hand-roll):
+  read the fields mounted by `api/library/auth.js` / `parseRouterToken` (don't hand-roll):
   - `req.user` = caller UID **string** (e.g. `'uid-abc123'`) — never the whole payload object.
   - `req.permit` = `'admin'` | `'user'` **string**. `isAdmin` = `req.permit === 'admin'`.
+  - `req.context` = `'task'` when dispatched asynchronously by Router `_tasks`, else `null`.
   - `req.constraints` = data-permission object.
   - Self-approval guards compare `submittedBy === callerUid` as **strings**, not object refs.
 

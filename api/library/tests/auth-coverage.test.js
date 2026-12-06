@@ -124,12 +124,13 @@ describe('auth handleVerify — 非法签名/公钥格式', () => {
 describe('auth middleware — public 方法 best-effort 身份解析', () => {
     const { middleware } = createAuthHandlers({ serviceName: 't', routerPublicKey: ROUTER_PK });
 
-    test('ping 携带合法 token → 注入 user/permit/constraints/meta 并 next', () => {
-        const headers = makeToken(freshPayload(), ROUTER_KP);
+    test('ping 携带合法 token → 注入 user/permit/context/constraints/meta 并 next', () => {
+        const headers = makeToken(freshPayload({ context: 'task' }), ROUTER_KP);
         const { nexted, req } = runMw(middleware, { path: '/jsonrpc', headers, body: { method: 'ping' }, ip: '203.0.113.7' });
         expect(nexted).toBe(true);
         expect(req.user).toBe('uid-abc');
         expect(req.permit).toBe('admin');
+        expect(req.context).toBe('task');
         expect(req.constraints).toEqual({ dept: 'A' });
         expect(req.meta).toEqual({ route: 'r' });
     });
@@ -148,14 +149,21 @@ describe('auth middleware — public 方法 best-effort 身份解析', () => {
 describe('auth middleware — 受保护方法 verify 成功 / 握手路径旁路', () => {
     const { middleware } = createAuthHandlers({ serviceName: 't', routerPublicKey: ROUTER_PK });
 
-    test('受保护方法 + 合法 token → 注入身份并 next', () => {
+    test('受保护方法 + 合法 token → 注入身份与 req.context（默认 null，Router _tasks 为 "task"）并 next', () => {
         const headers = makeToken(freshPayload({ permit: 'user', user: 'uid-x' }), ROUTER_KP);
         const { nexted, req } = runMw(middleware, { path: '/jsonrpc', headers, body: { method: 'x.y.z', id: 9 }, ip: '203.0.113.7' });
         expect(nexted).toBe(true);
         expect(req.user).toBe('uid-x');
         expect(req.permit).toBe('user');
+        expect(req.context).toBeNull();
         expect(req.constraints).toEqual({ dept: 'A' });
         expect(req.meta).toEqual({ route: 'r' });
+
+        const taskHeaders = makeToken(freshPayload({ permit: 'user', user: 'guest', context: 'task' }), ROUTER_KP);
+        const taskCall = runMw(middleware, { path: '/jsonrpc', headers: taskHeaders, body: { method: 'x.y.step', id: 10 }, ip: '203.0.113.7' });
+        expect(taskCall.nexted).toBe(true);
+        expect(taskCall.req.user).toBe('guest');
+        expect(taskCall.req.context).toBe('task');
     });
 
     test('/auth/* 路径无条件放行，不解析 token', () => {
