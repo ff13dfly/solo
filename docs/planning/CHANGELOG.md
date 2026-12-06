@@ -13,6 +13,24 @@ SOLO 各发布版本的变更记录。**消费者升级前读这个。**
 
 ---
 
+## [v1.4.1] — 2026-12-06
+
+### 🟢 Router `_tasks` 上下文契约（`req.context`）与回执判据增强、履约业务级单号前缀（`idPrefix`）、履约 `v1.8` 脚手架编写套件与条件诊断、Web 客户端推荐架构及两轮 `run-2` 对抗性安全深审收口（`../feedback/done/2026-12-02-solo-router-task-context-and-ack.md`、`../feedback/done/2026-12-06-fulfillment-business-id-prefix.md`）
+
+- **Router `_tasks` 上下文公开契约（`req.context`）、JSON-RPC 回执判据与可选 `timeoutMs`（`api/library/{router-auth,auth}.js`、`api/router/{config,handlers/tasks,handlers/capability,handlers/service}.js`）**：
+  - `parseRouterToken()` 与 `library/auth.js` 补齐 `context` 透传契约：Router `_tasks` 派发时 `req.context === 'task'`（含公开端点 `fulfillment.instance.callback` 触发的下游任务），常规转发与匿名/本地旁路统一为 `null`，下游内部推进算子无需再二次手解 `X-Router-Token`。
+  - `postWithRetry` 检查 HTTP `200` 及异常响应体中的 `data?.error`：命中确定性协议/鉴权/参数错误码（`-32700` / `-32600`..`-32602` / `-32604` / `-32000`..`-32005` / `-32009`..`-32012`）**立即终止重试**并记入 `ERROR:QUEUE:router`（`code: 'TASK_RPC_REJECTED'`，含 `rpcCode`、`sourceService`、`targetService`、`method`、`attempts`）；命中瞬态故障退避重试后记入 `TASK_ERROR`，彻底消灭 HTTP `200` 业务报错静默吞单。
+  - 支持按 `task.timeoutMs` > `CAPABILITY_MAP[method]?.taskTimeoutMs` > `TASK_TIMEOUT_MS`（默认 `5000ms`）解析超时并钳位在 `[1000, TASK_MAX_TIMEOUT_MS(默认 120000)]`；每次重试重签新鲜 `iat` 的 `X-Router-Token`（防长超时重试触发 `300s` 防重放拒绝），错误消息自动执行 `flcb_` / `Bearer` / URL 凭据脱敏与队列容量封顶（2000 条），统一收敛 `service.js` 与 `capability.js` 自省同步并阻断 `__proto__` / `constructor` 原型污染。
+- **`apps/fulfillment` 业务级单号前缀（`FL-<BIZ>-YYYYMMDD-NNNN`）、AI 编写加速套件与零泄露条件诊断（`api/apps/fulfillment/`、`deploy/scaffold/docs/authoring/fulfillment.md`、`docs/protocol/zh/fulfillment.md`）**：
+  - `fulfillment.instance.create` 支持三级单号前缀解析：**入参 `idPrefix` > `profile.idPrefix` > 环境变量 `FULFILLMENT_ID_PREFIX` > `'FL'`**；纯短码（如 `'INV'`）自动归一化为 `'FL-INV'` 并严格校验 `/^FL(-[A-Z0-9]{2,6})?$/`，按 `FULFILLMENT:SEQ:${prefix}:${date}` 独立分桶计数（默认 `'FL'` 与存量 `FL-YYYYMMDD-NNNN` 单据 100% 零迁移兼容），`profile.{create,update,submit,generate}` 全路径校验并归一化 `idPrefix`；`transition.actions[]`（`type: "task"`）及 `barrier.onSettled` 全路径支持透传可选 `timeoutMs`。
+  - 脚手架随附与引擎逐字段对齐的 `docs/authoring/fulfillment.md` 及两份可直接复用的 `v1.8` 样板（只读共享车道采集流 `01-readonly-lane-harvest.json`、不可逆外部写操作流 `02-irreversible-prepare-once.json`）；`profile.js` 在派生项目 bundle 布局下结合本地与 Router Redis 自省表完整解析跨服务方法，`profile.create` 启用零启动序耦合的结构化 Lint；`Condition not met` 报错附带零敏感值泄露的 `fromState`、`candidateTargets` 与 `missingMetaKeys` 诊断信息。
+- **Web 客户端非强制推荐架构（`client/README.md`、`deploy/scaffold/README.client.md`）**：
+  - 保持框架对前端 UI 技术栈零硬约束，补充经多项目实战验证的非强制推荐方案（React 19 + TypeScript + Vite 7 + Tailwind v4、`client/shared` 薄共享包与 5 条防踩坑约定）。
+
+下游 action：无。全部改动向后兼容，存量 `FL-YYYYMMDD-NNNN` 履约单无需迁移；消费项目执行 `bash ../solo/deploy/scaffold/upgrade.sh .` 即可一键升至 `v1.4.1` 获取新版 `solo.v1.4.1.js`、`api/library/` 与履约编写文档包。
+
+---
+
 ## [v1.3.8] — 2026-12-01
 
 ### 🟢 履约协议 `v1.8.0` 五大声明式收敛原语、AI 生图/修图生产契约与 `storage` 直连桥接、全栈 E2E 及两轮 `run-2` 对抗性安全深审收口（`../protocol/zh/fulfillment.md`、`../feedback/done/2026-12-01-agent-image-generation-contract-and-hybrid-routing.md`、`../feedback/done/security-audit-v138-fulfillment-v18-run2.md`）
