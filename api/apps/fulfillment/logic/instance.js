@@ -1333,8 +1333,32 @@ module.exports = (redis, config, relay = null) => {
         const revokedTokenIds = new Set();
         let firstOnErrorTrigger = null;
 
-        const recordPeerFailure = (actionIndex, action, tokenRecord, errObj) => {
-            revokedTokenIds.add(tokenRecord.tokenId);
+        const DETERMINISTIC_REJECT_RPC_CODES = new Set([-32600, -32601, -32602, -32001, -32002, -32003, -32004, -32005]);
+        const isAmbiguousPeerDispatchError = (err) => {
+            if (!err) return false;
+            const rpcCode = Number(err.rpcCode ?? err.code);
+            if (Number.isFinite(rpcCode)) {
+                if (DETERMINISTIC_REJECT_RPC_CODES.has(rpcCode)) return false;
+                if (rpcCode === -32099) return true;
+            }
+            const httpStatus = Number(err.httpStatus ?? err.status);
+            if (Number.isFinite(httpStatus)) {
+                if (httpStatus >= 400 && httpStatus < 500 && httpStatus !== 408) return false;
+                if ([408, 502, 503, 504].includes(httpStatus)) return true;
+            }
+            const codeStr = String(err.code || '').toLowerCase();
+            const msgStr = String(err.message || '').toLowerCase();
+            return [
+                'timeout', 'etimedout', 'econnreset', 'socket hang up', 'fetch failed',
+                'aborted', 'abort_err', 'network', 'epipe', 'ehostunreach',
+                'upstream service error', '502', '503', '504',
+            ].some((pat) => codeStr.includes(pat) || msgStr.includes(pat));
+        };
+
+        const recordPeerFailure = (actionIndex, action, tokenRecord, errObj, { revokeToken = true } = {}) => {
+            if (revokeToken) {
+                revokedTokenIds.add(tokenRecord.tokenId);
+            }
             _peerDispatch.push({ actionIndex, method: action.method, ok: false, error: errObj });
             if (isSafeMetaKey(action.resultMetaKey)) {
                 postMetaWrites[action.resultMetaKey] = { ok: false, error: errObj };
@@ -1452,18 +1476,35 @@ module.exports = (redis, config, relay = null) => {
                     postMetaWrites[action.resultMetaKey] = safeRes;
                 }
             } catch (err) {
-                await redis.del(`${CBTOKEN_PREF}${tokenHash}`);
-                await redis.del(`${CBTOKEN_PREF}ID:${tokenRecord.tokenId}`);
+                const hasOnErrorTransition = Boolean(
+                    action.onError
+                    && typeof action.onError === 'object'
+                    && typeof action.onError.event === 'string'
+                    && action.onError.event.trim()
+                );
+                // On ambiguous transport/gateway timeouts (e.g. remote Router 10s -32099 while peer worker
+                // still executes the queued dispatch), retain the bound one-time flcb_ token (still scoped
+                // to instanceId + transitionId + allowedEvents + ttlMs) so a late callback does not die
+                // with -32003 Unauthorized. Deterministic rejections or explicit onError transitions still revoke.
+                const retainToken = isAmbiguousPeerDispatchError(err) && !hasOnErrorTransition;
+                if (!retainToken) {
+                    await redis.del(`${CBTOKEN_PREF}${tokenHash}`);
+                    await redis.del(`${CBTOKEN_PREF}ID:${tokenRecord.tokenId}`);
+                }
                 const errCode = err.code ?? err.rpcCode ?? (err.httpStatus ? `HTTP_${err.httpStatus}` : 'PEER_DISPATCH_FAILED');
                 const errObj = {
                     method: action.method,
                     endpoint,
                     code: errCode,
                     message: err.message || 'Peer RPC dispatch failed',
+                    ...(retainToken ? { tokenRetained: true } : {}),
                     at: clock.now(),
                 };
-                logger.warn(`Instance ${id} peer_rpc_with_callback (${action.method} -> ${endpoint}) failed: ${errObj.message}`);
-                recordPeerFailure(actionIndex, action, tokenRecord, errObj);
+                logger.warn(
+                    `Instance ${id} peer_rpc_with_callback (${action.method} -> ${endpoint}) failed: ${errObj.message}`
+                    + (retainToken ? ' (flcb_ token retained for late callback)' : '')
+                );
+                recordPeerFailure(actionIndex, action, tokenRecord, errObj, { revokeToken: !retainToken });
             }
         }
 

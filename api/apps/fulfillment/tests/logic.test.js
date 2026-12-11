@@ -1179,6 +1179,88 @@ describe('peer_rpc_with_callback & fulfillment.barrier', () => {
         expect(resumed.state).toBe('EXECUTING');
     });
 
+    test('peer_rpc_with_callback retains flcb_ token on ambiguous upstream timeout (-32099) without onError so late callback succeeds, but still revokes on deterministic -32602', async () => {
+        let timeoutToken = null;
+        const timeoutLogic = createLogic(redis, {
+            ...config,
+            peers: { steward: { endpoint: 'https://rpa-api.w3os.net/rpc' } },
+            peerRelayFactory() {
+                return {
+                    async call(_method, params) {
+                        timeoutToken = params.upstream.callbackToken;
+                        const err = new Error('[steward.bridge.dispatch] RPC -32099: Upstream Service Error (steward): timeout of 10000ms exceeded');
+                        err.rpcCode = -32099;
+                        throw err;
+                    },
+                };
+            },
+        });
+
+        await timeoutLogic.profile.create({
+            id: 'rpa-timeout-retain-prof',
+            name: 'RPA Timeout Retain Profile',
+            transitions: [
+                {
+                    event: 'dispatch_requested',
+                    from: 'DRAFT',
+                    to: 'EXECUTING',
+                    actions: [{
+                        kind: 'peer_rpc_with_callback',
+                        peer: 'steward',
+                        method: 'steward.bridge.dispatch',
+                        callback: { allowedEvents: ['rpa_done', 'assist_required'] },
+                        resultMetaKey: 'lastBridgeDispatch',
+                    }],
+                },
+                { event: 'rpa_done', from: 'EXECUTING', to: 'COMPLETED' },
+                { event: 'assist_required', from: 'EXECUTING', to: 'ASSIST_REQUIRED' },
+            ],
+        });
+
+        const inst = await timeoutLogic.instance.create({ sourceId: 'INV-TIMEOUT-01', profileId: 'rpa-timeout-retain-prof' }, MOCK_REQ);
+        const out = await timeoutLogic.instance.transition({ id: inst.id, event: 'dispatch_requested' }, MOCK_REQ);
+
+        expect(out.state).toBe('EXECUTING');
+        expect(out.pending_callbacks).toHaveLength(1);
+        expect(out._peerDispatch[0]).toMatchObject({
+            ok: false,
+            error: { code: -32099, tokenRetained: true },
+        });
+        expect(timeoutToken).toMatch(/^flcb_/);
+
+        // Late callback from peer after upstream recovered MUST succeed instead of returning -32003 Unauthorized
+        const cbOut = await timeoutLogic.instance.callback(
+            { event: 'rpa_done', metaUpdate: { faceQrDataUrl: 'data:image/png;base64,OK' } },
+            { callbackToken: timeoutToken }
+        );
+        expect(cbOut.state).toBe('COMPLETED');
+        expect(cbOut.meta.faceQrDataUrl).toBe('data:image/png;base64,OK');
+
+        // Deterministic -32602 rejection MUST still revoke the flcb_ token immediately
+        let badParamToken = null;
+        const badParamLogic = createLogic(redis, {
+            ...config,
+            peers: { steward: { endpoint: 'https://rpa-api.w3os.net/rpc' } },
+            peerRelayFactory() {
+                return {
+                    async call(_method, params) {
+                        badParamToken = params.upstream.callbackToken;
+                        const err = new Error('Invalid params: missing scriptSlug');
+                        err.rpcCode = -32602;
+                        throw err;
+                    },
+                };
+            },
+        });
+        const inst2 = await badParamLogic.instance.create({ sourceId: 'INV-BADPARAM-01', profileId: 'rpa-timeout-retain-prof' }, MOCK_REQ);
+        const out2 = await badParamLogic.instance.transition({ id: inst2.id, event: 'dispatch_requested' }, MOCK_REQ);
+        expect(out2.pending_callbacks).toEqual([]);
+        expect(out2._peerDispatch[0].error.tokenRetained).toBeUndefined();
+        await expect(
+            badParamLogic.instance.callback({ event: 'rpa_done' }, { callbackToken: badParamToken })
+        ).rejects.toMatchObject({ code: -32003 });
+    });
+
     test('fulfillment.barrier — idempotent fan-in settles exactly once at expectedCount and advances target instance', async () => {
         await redis.set(`${config.redis.profilePrefix}${SM_ID}`, JSON.stringify(SM_PROFILE));
         const inst = await logic.instance.create({ sourceId: 'PULSE-2026-11-12', profileId: SM_ID }, MOCK_REQ);
