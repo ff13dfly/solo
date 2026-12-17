@@ -36,6 +36,23 @@ const server = createLocalOssServer({
     secret,
     bucket,
     publicRead,
+    publicCacheControl: process.env.LOCAL_OSS_PUBLIC_CACHE_CONTROL !== undefined
+        ? (['false', '0', 'no'].includes(String(process.env.LOCAL_OSS_PUBLIC_CACHE_CONTROL).trim().toLowerCase())
+            ? false
+            : (process.env.LOCAL_OSS_PUBLIC_CACHE_CONTROL.trim() || undefined))
+        : undefined,
+    thumbCache: process.env.LOCAL_OSS_THUMB_CACHE
+        ? !['false', '0', 'no'].includes(String(process.env.LOCAL_OSS_THUMB_CACHE).trim().toLowerCase())
+        : true,
+    thumbCacheMaxBytes: Number.isFinite(Number(process.env.LOCAL_OSS_THUMB_CACHE_MAX_MB)) && Number(process.env.LOCAL_OSS_THUMB_CACHE_MAX_MB) > 0
+        ? Math.floor(Number(process.env.LOCAL_OSS_THUMB_CACHE_MAX_MB) * 1024 * 1024)
+        : undefined,
+    thumbCacheMaxEntries: Number.isFinite(Number(process.env.LOCAL_OSS_THUMB_CACHE_MAX_ENTRIES)) && Number(process.env.LOCAL_OSS_THUMB_CACHE_MAX_ENTRIES) > 0
+        ? Math.floor(Number(process.env.LOCAL_OSS_THUMB_CACHE_MAX_ENTRIES))
+        : undefined,
+    maxImageDim: Number.isFinite(Number(process.env.LOCAL_OSS_MAX_IMAGE_DIM)) && Number(process.env.LOCAL_OSS_MAX_IMAGE_DIM) > 0
+        ? Math.floor(Number(process.env.LOCAL_OSS_MAX_IMAGE_DIM))
+        : undefined,
     logger: { info: (m) => console.log(m), warn: (m) => console.warn(m), error: (m) => console.error(m) },
 });
 

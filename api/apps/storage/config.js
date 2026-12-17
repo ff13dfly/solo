@@ -198,8 +198,25 @@ module.exports = {
       // Unsigned GET must be allowed exactly when this service hands out
       // unsigned urls (access=public), or every public asset url 403s.
       publicRead: process.env.LOCAL_OSS_PUBLIC_READ
-        ? process.env.LOCAL_OSS_PUBLIC_READ !== 'false'
+        ? !['false', '0', 'no'].includes(String(process.env.LOCAL_OSS_PUBLIC_READ).trim().toLowerCase())
         : STORAGE_ACCESS === 'public',
+      publicCacheControl: process.env.LOCAL_OSS_PUBLIC_CACHE_CONTROL !== undefined
+        ? (['false', '0', 'no'].includes(String(process.env.LOCAL_OSS_PUBLIC_CACHE_CONTROL).trim().toLowerCase())
+          ? false
+          : (process.env.LOCAL_OSS_PUBLIC_CACHE_CONTROL.trim() || undefined))
+        : undefined,
+      thumbCache: process.env.LOCAL_OSS_THUMB_CACHE
+        ? !['false', '0', 'no'].includes(String(process.env.LOCAL_OSS_THUMB_CACHE).trim().toLowerCase())
+        : true,
+      thumbCacheMaxBytes: Number.isFinite(Number(process.env.LOCAL_OSS_THUMB_CACHE_MAX_MB)) && Number(process.env.LOCAL_OSS_THUMB_CACHE_MAX_MB) > 0
+        ? Math.floor(Number(process.env.LOCAL_OSS_THUMB_CACHE_MAX_MB) * 1024 * 1024)
+        : undefined,
+      thumbCacheMaxEntries: Number.isFinite(Number(process.env.LOCAL_OSS_THUMB_CACHE_MAX_ENTRIES)) && Number(process.env.LOCAL_OSS_THUMB_CACHE_MAX_ENTRIES) > 0
+        ? Math.floor(Number(process.env.LOCAL_OSS_THUMB_CACHE_MAX_ENTRIES))
+        : undefined,
+      maxImageDim: Number.isFinite(Number(process.env.LOCAL_OSS_MAX_IMAGE_DIM)) && Number(process.env.LOCAL_OSS_MAX_IMAGE_DIM) > 0
+        ? Math.floor(Number(process.env.LOCAL_OSS_MAX_IMAGE_DIM))
+        : undefined,
       isDevSecret: LOCAL_OSS_SECRET === DEV_OSS_SECRET
     },
     oss: {

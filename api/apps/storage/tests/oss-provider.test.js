@@ -20,9 +20,8 @@ const crypto = require('crypto');
 let sharp;
 try { sharp = require('sharp'); } catch (_) { sharp = null; }
 
-const { createStorageProvider, createLocalOssServer, keying } = require('../oss');
-
 // ─── ali-oss virtual mock (module is an optional dep, not installed in CI) ───
+// Must be declared before requiring ../oss (which pulls in driver-aliyun.js).
 const mockOssState = { puts: [], deletes: [], lists: [], sigs: [] };
 jest.mock('ali-oss', () => {
     return class MockOSS {
@@ -41,6 +40,7 @@ jest.mock('ali-oss', () => {
     };
 }, { virtual: true });
 
+const { createStorageProvider, createLocalOssServer, keying } = require('../oss');
 const { createAliyunDriver, hasOSS } = require('../oss/driver-aliyun');
 
 const sha = (d) => crypto.createHash('sha256').update(d).digest('hex');

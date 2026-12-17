@@ -102,6 +102,11 @@ async function bootstrap() {
             secret: config.storage.local.secret,
             bucket: config.storage.local.bucket,
             publicRead: config.storage.local.publicRead,
+            publicCacheControl: config.storage.local.publicCacheControl,
+            thumbCache: config.storage.local.thumbCache,
+            thumbCacheMaxBytes: config.storage.local.thumbCacheMaxBytes,
+            thumbCacheMaxEntries: config.storage.local.thumbCacheMaxEntries,
+            maxImageDim: config.storage.local.maxImageDim,
             bodyLimit: config.bodyLimit,
             logger,
         });
