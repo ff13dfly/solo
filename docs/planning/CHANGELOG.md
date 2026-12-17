@@ -13,6 +13,22 @@ SOLO 各发布版本的变更记录。**消费者升级前读这个。**
 
 ---
 
+## [v1.4.2] — 2026-12-17
+
+### 🟢 `local-oss` HTTP 缓存头/`304` 协商、有界磁盘缩略图缓存与透明 PNG/链式格式支持、履约跨箱派发不确定超时保留回调令牌及 `run-2` 安全深审收口（`../feedback/done/2026-12-17-local-oss-image-process-cache-and-alpha.md`）
+
+- **`apps/storage` `local-oss` 缓存头、`304`、有界磁盘缩略图缓存与透明 PNG 优化（`api/apps/storage/oss/local-oss-server.js`、`api/apps/storage/{config,index}.js`、`deploy/local-oss.js`）**：
+  - **HTTP 缓存与 `304`**：`GET` / `HEAD` 统一输出 `ETag`（带 `x-oss-process` 时自动拼接规范化规格短哈希 `"<md5>-<procHash>"`，无 `.meta` 历史对象降级弱 ETag）、`Last-Modified`、`Content-Length` 与 `Cache-Control`；无签名公开对象默认 `public, max-age=31536000, immutable`（可通过 `LOCAL_OSS_PUBLIC_CACHE_CONTROL` 自定义或关闭），签名/非公开对象始终返回 `private, max-age=<min(3600, 剩余签名TTL)>`；在鉴权与 `visibility` 校验后处理 `If-None-Match` 返回 `304`，`sharp` 处理失败降级回原图时强制 `Cache-Control: no-store` 防缓存污染。
+  - **服务端缩略图磁盘缓存 + Single-Flight + 有界 LRU**：派生缩略图以纯 hex 路径落盘至 `<root>/.cache/thumb/<keyHash>/<variantHash>.bin`（自校验头 + 原子写），同 key/规格并发走 `inflightThumbs` single-flight 去重并受并发信号量（默认 4）与 `limitInputPixels`（64MP）限流保护；默认 `256MB` / `4000` 条 LRU 淘汰（支持 `LOCAL_OSS_THUMB_CACHE`、`LOCAL_OSS_THUMB_CACHE_MAX_MB`、`LOCAL_OSS_THUMB_CACHE_MAX_ENTRIES`、`LOCAL_OSS_MAX_IMAGE_DIM`），`PUT` 覆盖、`DELETE` 单删与 `POST ?delete` 批量删均同步失效并递增 `mutationSeq` 防回写复活。
+  - **透明通道友好与阿里云 OSS 链式参数**：`parseProcessSpec` 支持 `/resize,w_<N>,h_<N>,m_<mode>,q_<Q>,limit_<0|1>`、`/quality,q_<Q>`、`/format,<webp|png|jpg|jpeg>`、`/auto-orient,<0|1>`；未显式指定 `format` 且 `metadata.hasAlpha === true` 时默认输出 `webp({ quality })`（`Content-Type: image/webp`，保留透明通道不黑底）；不透明 PNG 维持默认 `image/jpeg`；显式 `/format,jpg` 含透明通道自动白底 `.flatten()`；显式 `/format,png` 保留无损透明 PNG。
+  - **`run-2` 对抗性安全深审收敛**：`safeResolve` 与 `listObjects` 对 `.meta`/`.cache` 实施大小写不敏感 + 尾随点/空格归一化拦截（堵死 macOS APFS / Windows NTFS 侧车目录越权读）；`applyProcess` 拒收 XML/SVG 魔数并仅放行光栅格式白名单；非 Bearer 预签名 `PUT` 忽略未签名 `X-Oss-Meta-Visibility` 并默认 `private` 且 `.meta` 先于对象原子落盘；统一 `LOCAL_OSS_PUBLIC_READ` 布尔解析，阻断 `FIT_MAP`/`FORMAT_MIME` 原型属性查找与双斜杠 URL 异常。
+- **`apps/fulfillment` `peer_rpc_with_callback` 不确定超时保留 `flcb_` 回调令牌（`api/apps/fulfillment/logic/instance.js`）**：
+  - 当跨箱对端投递返回不确定网络/超时错误（如 `-32099`、`ETIMEDOUT`/`ECONNRESET`/`502`/`503`/`504`）时保留在途 `flcb_` 回调令牌与 `pending_callbacks` 记录，避免对端实际已受理并稍后回调时误判 `403`；确定性拒绝错误码仍即时吊销令牌。
+
+下游 action：无。全部改动向后兼容；消费项目执行 `bash ../solo/deploy/scaffold/upgrade.sh .` 即可一键升至 `v1.4.2` 获取新版 `solo.v1.4.2.js` 与前端发布包。
+
+---
+
 ## [v1.4.1] — 2026-12-06
 
 ### 🟢 Router `_tasks` 上下文契约（`req.context`）与回执判据增强、履约业务级单号前缀（`idPrefix`）、履约 `v1.8` 脚手架编写套件与条件诊断、Web 客户端推荐架构及两轮 `run-2` 对抗性安全深审收口（`../feedback/done/2026-12-02-solo-router-task-context-and-ack.md`、`../feedback/done/2026-12-06-fulfillment-business-id-prefix.md`）
