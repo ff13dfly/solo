@@ -10,6 +10,10 @@ const clock = require('./clock');
 
 const STATUS_ACTIVE = STATUS.ACTIVE;
 const STATUS_DELETED = STATUS.DELETED;
+const DEFAULT_READ_CHUNK_SIZE = 500;
+const SLOW_SCAN_WARN_THRESHOLD = 2000;
+const SLOW_SCAN_WARN_INTERVAL_MS = 60 * 1000;
+const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve));
 
 // WAL user context — microservices inject req.user.uid via walContext.run()
 const walContext = new AsyncLocalStorage();
@@ -88,6 +92,11 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
     const getCursorIndexKey = () => `${SERVICE_UPPER}:${ENTITY_UPPER}:INDEX:CURSOR`;
     const getCursorSeqKey = () => `${SERVICE_UPPER}:${ENTITY_UPPER}:INDEX:CURSOR:SEQ`;
 
+    const entityLog = typeof logger.createLogger === 'function'
+        ? logger.createLogger(`${serviceName}:${entityName}`)
+        : { warn: (...args) => console.warn(...args) };
+    let lastSlowScanWarnAt = null;
+
     // JSON-storage write helper. Only ever invoked on the useJson path (the non-atomic-WAL
     // fallback in update); string entities persist via optimisticUpdate, so this is JSON-only.
     const writeData = async (key, data) => redis.json.set(key, '$', data);
@@ -96,13 +105,26 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
         const raw = await redis.get(key);
         return raw ? JSON.parse(raw) : null;
     };
-    const readManyData = async (keys) => {
+    const readChunkData = async (chunkKeys) => {
         if (useJson) {
-            const results = await redis.json.mGet(keys, '$');
-            return results.map(r => (r ? r[0] : null));
+            const results = await redis.json.mGet(chunkKeys, '$');
+            return results.map(r => (Array.isArray(r) && r.length > 0 ? r[0] : null));
         }
-        const results = await redis.mGet(keys);
+        const results = await redis.mGet(chunkKeys);
         return results.map(r => (r ? JSON.parse(r) : null));
+    };
+    const readManyData = async (keys, chunkSize = DEFAULT_READ_CHUNK_SIZE) => {
+        if (!Array.isArray(keys) || keys.length === 0) return [];
+        const step = Math.max(1, Math.floor(Number(chunkSize)) || DEFAULT_READ_CHUNK_SIZE);
+        if (keys.length <= step) return readChunkData(keys);
+        const out = [];
+        for (let i = 0; i < keys.length; i += step) {
+            const chunk = keys.slice(i, i + step);
+            const parsed = await readChunkData(chunk);
+            for (let j = 0; j < parsed.length; j += 1) out.push(parsed[j]);
+            if (i + step < keys.length) await yieldEventLoop();
+        }
+        return out;
     };
 
     // --- WAL Helpers ---
@@ -784,20 +806,39 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
 
             if (!ids || ids.length === 0) return { items: [], total: 0, truncated: false };
 
-            // Batched path: fetch → filter per chunk → accumulate only matches
-            if (batchSize) {
+            if (ids.length >= SLOW_SCAN_WARN_THRESHOLD) {
+                const nowMs = clock.now();
+                if (lastSlowScanWarnAt === null || (nowMs - lastSlowScanWarnAt) >= SLOW_SCAN_WARN_INTERVAL_MS) {
+                    lastSlowScanWarnAt = nowMs;
+                    try {
+                        entityLog.warn(
+                            `[entity:slow-scan] ${SERVICE_UPPER}:${ENTITY_UPPER} legacy list() scanned ${ids.length} ids ` +
+                            `(>= ${SLOW_SCAN_WARN_THRESHOLD}) without cursor pagination — migrate to list({ cursor, limit }) ` +
+                            `to avoid blocking the event loop.`
+                        );
+                    } catch (_) { /* diagnostic log must never abort list() */ }
+                }
+            }
+
+            // Batched path: only when caller explicitly supplies a valid positive integer batchSize
+            const parsedBatch = (typeof batchSize === 'number' || (typeof batchSize === 'string' && batchSize.trim() !== ''))
+                ? Math.floor(Number(batchSize))
+                : NaN;
+            if (Number.isFinite(parsedBatch) && parsedBatch >= 1) {
+                const step = Math.min(parsedBatch, DEFAULT_READ_CHUNK_SIZE);
                 const matched = [];
-                for (let i = 0; i < ids.length; i += batchSize) {
-                    const chunk = ids.slice(i, i + batchSize);
+                for (let i = 0; i < ids.length; i += step) {
+                    const chunk = ids.slice(i, i + step);
                     const keys = chunk.map(id => getDataKey(id));
-                    const results = await readManyData(keys);
+                    const results = await readChunkData(keys);
                     for (const item of results) {
                         if (!item) continue;
-                        if (!includeDeleted && item.status !== status) continue;
+                        if (!includeDeleted && status && item.status !== status) continue;
                         if (finalFilter && !finalFilter(item)) continue;
                         matched.push(item);
                     }
-                    // chunk + results go out of scope here → GC
+                    // chunk + results go out of scope here → GC; yield to prevent event-loop starvation
+                    if (i + step < ids.length) await yieldEventLoop();
                 }
                 // Same newest-first default as the multiGet path (see below).
                 matched.sort((a, b) => toSortableMs(b.createdAt) - toSortableMs(a.createdAt));
@@ -854,16 +895,22 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
             // filter 已含 owner 谓词，重复合入是纯谓词、幂等无害。
             filter = ownerFilter(filter);
 
-            const keys = ids.map(id => getDataKey(id));
-            const results = await readManyData(keys);
-            const allItems = results.filter(r => r !== null);
-
-            // Status and Custom Filtering Logic
-            const filtered = allItems.filter(item => {
-                if (!includeDeleted && status && item.status !== status) return false;
-                if (filter && !filter(item)) return false;
-                return true;
-            });
+            // Validate all IDs upfront before reading any chunks from Redis
+            const allKeys = ids.map(id => getDataKey(id));
+            const filtered = [];
+            for (let i = 0; i < allKeys.length; i += DEFAULT_READ_CHUNK_SIZE) {
+                const keys = allKeys.slice(i, i + DEFAULT_READ_CHUNK_SIZE);
+                const results = await readChunkData(keys);
+                for (const item of results) {
+                    if (!item) continue;
+                    if (!includeDeleted && status && item.status !== status) continue;
+                    if (filter && !filter(item)) continue;
+                    filtered.push(item);
+                }
+                // Unmatched rows in this chunk go out of scope for GC; yield between chunks
+                // so large unindexed scans never freeze the Node event loop.
+                if (i + DEFAULT_READ_CHUNK_SIZE < allKeys.length) await yieldEventLoop();
+            }
 
             // Default order: newest-first. The index is a Redis SET (sMembers is
             // unordered), so without this lists come back in arbitrary order. Sort by

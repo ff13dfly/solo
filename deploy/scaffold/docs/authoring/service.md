@@ -263,8 +263,8 @@ const CURSOR = { name: 'cursor', type: 'string', maxLength: 64 };   // 首页传
 
 | 模式 | 怎么调 | 返回 | 成本 |
 |------|--------|------|------|
-| offset | `{ limit, offset }`，**不带 `cursor` 键** | `{ items, total }` | O(集合全量)：把整个索引拉进内存、全排序、再切一页 |
-| cursor（推荐） | 首页 `{ limit, cursor: null }`，之后回传 `nextCursor` | `{ items, nextCursor }` | O(limit)：只读一个 ZRANGE 窗口 |
+| offset | `{ limit, offset }`，**不带 `cursor` 键** | `{ items, total }` | O(集合全量)：虽然底层已按 500 条分片让出事件循环，但仍需扫描全量索引；超过 2000 条会打 `[entity:slow-scan]` 限频告警 |
+| cursor（推荐） | 首页 `{ limit, cursor: null }`，之后回传 `nextCursor` | `{ items, nextCursor }` | O(limit)：只读一个 ZRANGE 窗口，**大载荷（≥100KB）或配了 `retention` 的实体必须声明 `cursor`**（autocheck 会告警提示） |
 
 cursor 模式三个前提，写进你的 `GUIDE.md`：① 没有 `total`（keyset 分页不知道共几页）；
 ② 单页可能少于 `limit`（`status`/`filter` 在取回窗口**之后**才过滤），**只有 `nextCursor === null`

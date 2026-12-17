@@ -65,3 +65,31 @@
 - `solo@d711f48`：`fix(fulfillment): retain flcb_ callback token on ambiguous peer dispatch timeouts (-32099/network)`
 - `finance@da35a40`：`fix(company/fulfillment): self-heal stale activeBridge on poll when Steward callback is lost or unauthorized`
 - `steward@e3f078a`：`perf(steward/run): coalesce concurrent run.list calls and use bounded RUNNING/cursor fast paths`
+
+
+---
+
+## 处理结论（2026-12-17，方案一落地 + `run-2` 安全深审收口）
+
+经逐项源码核实并与用户确认采用**方案一（不动 Router 转发层，精准从根因与服务侧收口）**，四项反馈均已处理完毕并通过双域并行 `run-2` 对抗性安全深审（先红后绿闭环）：
+
+1. **`apps/fulfillment` `peer_rpc_with_callback` 不确定超时保令牌加固（`api/apps/fulfillment/logic/instance.js`）**：
+   - 继承 `d711f48` 的 `-32099`/网络超时保留 `flcb_` 令牌能力，并进一步收敛：
+     - 补齐确定性拒单码白名单（`-32700`、`-32604`、`-32000`、`-32006`、`-32007`、`-32009`..`-32012`、`-32029`），且当 `err.isRpcError === true` 时仅对 `-32099` 视为不确定（关闭黑名单兜底绕过）；
+     - 提前拦截确定性建连前/TLS/本地配置错误（含 `TypeError('fetch failed')` 的 `err.cause.code` 如 `ECONNREFUSED`/`ENOTFOUND`/`CERT_*` 及登录鉴权阶段错误），收紧 `502`/`503`/`504` 为 HTTP 状态上下文词边界正则，杜绝 `ORD-502` 等业务报错误留死令牌；
+     - 统一脱敏 `errObj.message`、`errObj.endpoint`（含 `PEER_ENDPOINT_MISSING` 分支）与 `errObj.code`（清除 `flcb_`、`Bearer`/`ApiKey`/`Basic`、URL userinfo 与查询串敏感参数），拦截 `onError.event === 'suspend'` 注入 `RESERVED_SUSPEND_REASON_CODES`，并在 `optimisticUpdate` 仅当 `curTid === transitionId` 时合并 `postMetaWrites` 防并发覆盖；
+     - 保留令牌时在 `pending_callbacks[]` 条目上打标 `dispatchAmbiguous: true`（即使 Profile 未配 `resultMetaKey` 也具备可观测性）。
+2. **`library/entity.js` 分片防卡死 + 限频慢扫描告警 + `autocheck` 静态预警（`api/library/entity.js`、`api/autocheck/static/soft-delete-check.js`）**：
+   - `readManyData` 与 `multiGet` 默认按 `500` 条分片执行 `mGet` → 解析 → 过滤（未命中行逐批释放 GC）并在批次间 `setImmediate` 让出事件循环；严格校验 `list({ batchSize })` 正整数入参，杜绝负数/布尔值退化为 `step=1` 放大及绕过分页；
+   - 旧无索引 `list()` 扫描量 `≥ 2000` 条时按实体每 `60s` 限频输出 `[entity:slow-scan]` 告警（`cursor` 模式零告警）；
+   - `autocheck` `soft-delete-check.js` 新增规则 6：对真实使用 `EntityFactory` 且含大载荷字段（`≥ 100KB`）或配置了 `retention` 的实体，若其 `*.list` 未声明 `cursor` 分页参数则输出非阻断 `⚠️ [分页]` 告警（剥离注释、支持单文件多实体与 4 段法名，且零误报 `storage.asset` 等非工厂实体）。
+3. **服务侧消灭 Router 超时后的「幽灵执行」+ 跨箱 `timeoutMs` 编写规范（`api/library/auth.js`、`deploy/scaffold/docs/authoring/{fulfillment,service}.md`）**：
+   - `library/auth.js` 在中间件入口检测已断开客户端（`req.socket?.destroyed` / `res.destroyed` / `res.closed && !res.writableEnded`，避开 Node 18+ `body-parser` 后 `req.destroyed` 误判），直接短路不进入业务 handler，并挂载 `req.signal`（`AbortController`，在正常 `finish` 与提前 `close` 均对称卸载监听，防内存泄漏）及 10s 限频防未鉴权断连日志洪泛；
+   - Router 转发层按 `CLAUDE.md` §5 保持零改动（保留 `ROUTER_FORWARD_TIMEOUT_MS` 兜底，慢任务坚持走异步 `_tasks` / `peer_rpc_with_callback`）；
+   - `docs/authoring/fulfillment.md` 与 `service.md` 补充跨箱 `_tasks`/`step` 显式声明 `timeoutMs`（`15000`–`30000`）及大载荷实体 `cursor` 分页规范。
+4. **声明式 `reconcile` 轮询 DSL（第 4 项）**：
+   - 维持 `fulfillment.md` §3.4.3 架构边界，**不**在履约 Profile JSON 内引入命令式对端状态反查 DSL；以 `pending_callbacks[].dispatchAmbiguous: true` + `stateTtls` / `nexus` 哨兵承担超时兜底。
+
+### 回归验证
+- 新增/扩展纯内存与 Redis 回归套件：`api/apps/fulfillment/tests/logic.test.js`、`api/library/tests/entity-chunked-slowscan.test.js`、`api/library/tests/auth-coverage.test.js`、`api/autocheck/tests/large-entity-cursor-rule.test.js`（全部登记进 `api/jest.ci.config.js`）；
+- `bash deploy/precheck.sh`、`node deploy/check-doc-drift.js`、`node deploy/check-error-codes.js` 及受影响全量 CI 测试套件全绿。

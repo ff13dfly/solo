@@ -879,10 +879,12 @@ module.exports = (redis, config, relay = null) => {
                     if (onError && typeof onError.event === 'string' && onError.event.trim() && _autoDepth < 1) {
                         const errEv = onError.event.trim();
                         if (errEv === 'suspend') {
+                            const rawRc = typeof onError.reasonCode === 'string' ? onError.reasonCode.trim() : '';
+                            const safeRc = (!rawRc || RESERVED_SUSPEND_REASON_CODES.has(rawRc)) ? 'PREPARE_FAILED' : rawRc.slice(0, 64);
                             const suspendedInst = await suspendUnlocked({
                                 id,
                                 reason: prepErrorObj.message,
-                                reasonCode: onError.reasonCode || 'PREPARE_FAILED',
+                                reasonCode: safeRc,
                                 metaUpdate: { ...safeMetaUpdate, ...errMetaPatch },
                                 expectedTransitionId: initialTid,
                             }, req);
@@ -1331,33 +1333,128 @@ module.exports = (redis, config, relay = null) => {
         const _peerDispatch = [];
         const postMetaWrites = {};
         const revokedTokenIds = new Set();
+        const ambiguousTokenIds = new Set();
         let firstOnErrorTrigger = null;
 
-        const DETERMINISTIC_REJECT_RPC_CODES = new Set([-32600, -32601, -32602, -32001, -32002, -32003, -32004, -32005]);
+        const DETERMINISTIC_REJECT_RPC_CODES = new Set([
+            -32700, -32600, -32601, -32602, -32604,
+            -32000, -32001, -32002, -32003, -32004, -32005, -32006, -32007,
+            -32009, -32010, -32011, -32012, -32029,
+        ]);
+        const DETERMINISTIC_LOCAL_CODES = new Set([
+            'ECONNREFUSED', 'ENOTFOUND', 'EAI_NONAME', 'ERR_INVALID_URL',
+            'PEER_ENDPOINT_MISSING', 'PEER_AUTH_MISSING', 'PEER_AUTH_EXPIRED', 'PEER_MAX_HOPS_EXCEEDED',
+            'ERR_TLS_CERT_ALTNAME_INVALID', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'CERT_HAS_EXPIRED',
+            'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
+        ]);
+        const HTTP_50X_STATUS_RE = /\b(?:http(?:\s+status)?|status(?:\s+code)?)\s*[:=]?\s*50[234]\b|\b50[234]\s+(?:bad gateway|service unavailable|gateway time-?out)\b/i;
+        const AUTH_HEADER_INLINE_RE = /\b(Bearer|ApiKey|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+        const URL_USERINFO_INLINE_RE = /([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/gi;
+        const URL_QUERY_SECRET_RE = /([?&](?:api[_-]?key|key|token|access[_-]?token|secret|password|auth|sig)=)([^&\s#]+)/gi;
+        const KV_SECRET_INLINE_RE = /\b(x-api-key|api[_-]?key)\s*([:=])\s*[^\s"',;}{]+/gi;
+        const AUTH_PHASE_ERR_RE = /^\[user\.(?:login\.request|login\.verify|token\.refresh)\]/;
+
+        const toFiniteNum = (v) => {
+            if (typeof v === 'number') return Number.isFinite(v) ? v : NaN;
+            if (typeof v === 'string' && v.trim() !== '') {
+                const n = Number(v);
+                return Number.isFinite(n) ? n : NaN;
+            }
+            return NaN;
+        };
+
+        const scrubPeerEndpoint = (raw) => {
+            if (typeof raw !== 'string' || !raw) return raw || null;
+            try {
+                const u = new URL(raw);
+                return scrubMetaValue(`${u.origin}${u.pathname}`, 0);
+            } catch (_) {
+                return scrubMetaValue(
+                    raw.replace(URL_USERINFO_INLINE_RE, '$1[REDACTED]@')
+                        .replace(/[?#][^\s]*/g, ''),
+                    0
+                );
+            }
+        };
+        const scrubPeerErrorMessage = (raw) => {
+            const s = typeof raw === 'string' && raw ? raw : 'Peer RPC dispatch failed';
+            const cleaned = scrubMetaValue(s, 0)
+                .replace(AUTH_HEADER_INLINE_RE, '$1 [REDACTED]')
+                .replace(URL_USERINFO_INLINE_RE, '$1[REDACTED]@')
+                .replace(URL_QUERY_SECRET_RE, '$1[REDACTED]')
+                .replace(KV_SECRET_INLINE_RE, '$1$2[REDACTED]');
+            return cleaned.length > 2048 ? `${cleaned.slice(0, 2048)}...[truncated]` : cleaned;
+        };
+        const normalizePeerErrorCode = (rawCode, httpStatus) => {
+            const num = toFiniteNum(rawCode);
+            if (Number.isFinite(num) && Number.isInteger(num)) return num;
+            if (typeof rawCode === 'string' && rawCode.trim()) {
+                const cleaned = scrubPeerErrorMessage(rawCode.trim()).slice(0, 64);
+                return cleaned || 'PEER_DISPATCH_FAILED';
+            }
+            if (Number.isFinite(httpStatus) && httpStatus > 0) return `HTTP_${Math.floor(httpStatus)}`;
+            return 'PEER_DISPATCH_FAILED';
+        };
+        const sanitizeSuspendReason = (raw, fallback = 'PEER_DISPATCH_FAILED') => {
+            const s = typeof raw === 'string' ? raw.trim() : String(raw || '').trim();
+            if (!s || RESERVED_SUSPEND_REASON_CODES.has(s)) return fallback;
+            return s.slice(0, 64);
+        };
+
         const isAmbiguousPeerDispatchError = (err) => {
             if (!err) return false;
-            const rpcCode = Number(err.rpcCode ?? err.code);
+            const rawMsg = typeof err.message === 'string' ? err.message : '';
+            if (AUTH_PHASE_ERR_RE.test(rawMsg)) return false;
+
+            const rpcCode = Number.isFinite(toFiniteNum(err.rpcCode))
+                ? toFiniteNum(err.rpcCode)
+                : toFiniteNum(err.code);
+            if (err.isRpcError === true) {
+                return rpcCode === -32099;
+            }
             if (Number.isFinite(rpcCode)) {
                 if (DETERMINISTIC_REJECT_RPC_CODES.has(rpcCode)) return false;
                 if (rpcCode === -32099) return true;
             }
-            const httpStatus = Number(err.httpStatus ?? err.status);
+
+            // Pre-connect / DNS / TLS / local config errors on err or err.cause are deterministic
+            // (the peer never accepted the HTTP request — never retain a live flcb_ token).
+            const topCode = typeof err.code === 'string' ? err.code.trim().toUpperCase() : '';
+            const causeCode = (err.cause && typeof err.cause.code === 'string')
+                ? err.cause.code.trim().toUpperCase()
+                : '';
+            for (const c of [topCode, causeCode]) {
+                if (!c) continue;
+                if (DETERMINISTIC_LOCAL_CODES.has(c) || c.startsWith('CERT_') || c.startsWith('ERR_TLS_')) {
+                    return false;
+                }
+            }
+            if (err.cause && typeof err.cause.message === 'string' && /redirect/i.test(err.cause.message)) {
+                return false;
+            }
+
+            const httpStatus = Number.isFinite(toFiniteNum(err.httpStatus))
+                ? toFiniteNum(err.httpStatus)
+                : toFiniteNum(err.status);
             if (Number.isFinite(httpStatus)) {
                 if (httpStatus >= 400 && httpStatus < 500 && httpStatus !== 408) return false;
                 if ([408, 502, 503, 504].includes(httpStatus)) return true;
             }
-            const codeStr = String(err.code || '').toLowerCase();
-            const msgStr = String(err.message || '').toLowerCase();
+            const codeStr = topCode.toLowerCase();
+            const msgStr = rawMsg.toLowerCase();
+            if (HTTP_50X_STATUS_RE.test(msgStr)) return true;
             return [
                 'timeout', 'etimedout', 'econnreset', 'socket hang up', 'fetch failed',
                 'aborted', 'abort_err', 'network', 'epipe', 'ehostunreach',
-                'upstream service error', '502', '503', '504',
+                'upstream service error',
             ].some((pat) => codeStr.includes(pat) || msgStr.includes(pat));
         };
 
         const recordPeerFailure = (actionIndex, action, tokenRecord, errObj, { revokeToken = true } = {}) => {
             if (revokeToken) {
                 revokedTokenIds.add(tokenRecord.tokenId);
+            } else {
+                ambiguousTokenIds.add(tokenRecord.tokenId);
             }
             _peerDispatch.push({ actionIndex, method: action.method, ok: false, error: errObj });
             if (isSafeMetaKey(action.resultMetaKey)) {
@@ -1370,7 +1467,7 @@ module.exports = (redis, config, relay = null) => {
                 if (!firstOnErrorTrigger && typeof action.onError.event === 'string' && action.onError.event.trim()) {
                     firstOnErrorTrigger = {
                         event: action.onError.event.trim(),
-                        reasonCode: action.onError.reasonCode || String(errObj.code || 'PEER_DISPATCH_FAILED'),
+                        reasonCode: sanitizeSuspendReason(action.onError.reasonCode || errObj.code, 'PEER_DISPATCH_FAILED'),
                         errorObj: errObj,
                     };
                 }
@@ -1443,7 +1540,7 @@ module.exports = (redis, config, relay = null) => {
                 await redis.del(`${CBTOKEN_PREF}ID:${tokenRecord.tokenId}`);
                 const errObj = {
                     method: action.method || null,
-                    endpoint: endpoint || null,
+                    endpoint: scrubPeerEndpoint(endpoint),
                     code: 'PEER_ENDPOINT_MISSING',
                     message: `Peer endpoint is not configured for "${action.peer || action.method || 'unknown'}"`,
                     at: clock.now(),
@@ -1491,17 +1588,21 @@ module.exports = (redis, config, relay = null) => {
                     await redis.del(`${CBTOKEN_PREF}${tokenHash}`);
                     await redis.del(`${CBTOKEN_PREF}ID:${tokenRecord.tokenId}`);
                 }
-                const errCode = err.code ?? err.rpcCode ?? (err.httpStatus ? `HTTP_${err.httpStatus}` : 'PEER_DISPATCH_FAILED');
+                const httpStatus = Number.isFinite(toFiniteNum(err.httpStatus))
+                    ? toFiniteNum(err.httpStatus)
+                    : toFiniteNum(err.status);
+                const errCode = normalizePeerErrorCode(err.code ?? err.rpcCode, httpStatus);
+                const safeEndpoint = scrubPeerEndpoint(endpoint);
                 const errObj = {
                     method: action.method,
-                    endpoint,
+                    endpoint: safeEndpoint,
                     code: errCode,
-                    message: err.message || 'Peer RPC dispatch failed',
+                    message: scrubPeerErrorMessage(err.message),
                     ...(retainToken ? { tokenRetained: true } : {}),
                     at: clock.now(),
                 };
                 logger.warn(
-                    `Instance ${id} peer_rpc_with_callback (${action.method} -> ${endpoint}) failed: ${errObj.message}`
+                    `Instance ${id} peer_rpc_with_callback (${action.method} -> ${safeEndpoint}) failed: ${errObj.message}`
                     + (retainToken ? ' (flcb_ token retained for late callback)' : '')
                 );
                 recordPeerFailure(actionIndex, action, tokenRecord, errObj, { revokeToken: !retainToken });
@@ -1514,13 +1615,21 @@ module.exports = (redis, config, relay = null) => {
         if (issuedPeerTokens.length > 0) {
             let errTransitionParams = null;
             await withInstanceLock(key, async () => {
-                if (revokedTokenIds.size > 0 || Object.keys(postMetaWrites).length > 0) {
-                    finalInstance = await optimisticUpdate(redis, key, (cur) => ({
-                        ...cur,
-                        meta: enforceOwnerMetaField({ ...(cur.meta || {}), ...postMetaWrites }, resolveOwner(req), cur),
-                        pending_callbacks: (Array.isArray(cur.pending_callbacks) ? cur.pending_callbacks : [])
-                            .filter((cb) => cb && !revokedTokenIds.has(cb.tokenId)),
-                    }));
+                if (revokedTokenIds.size > 0 || ambiguousTokenIds.size > 0 || Object.keys(postMetaWrites).length > 0) {
+                    const updated = await optimisticUpdate(redis, key, (cur) => {
+                        const curTid = Array.isArray(cur.history) ? cur.history.at(-1)?.transition_id : null;
+                        const nextMeta = curTid === transitionId
+                            ? enforceOwnerMetaField({ ...(cur.meta || {}), ...postMetaWrites }, resolveOwner(req), cur)
+                            : cur.meta;
+                        return {
+                            ...cur,
+                            meta: nextMeta,
+                            pending_callbacks: (Array.isArray(cur.pending_callbacks) ? cur.pending_callbacks : [])
+                                .filter((cb) => cb && !revokedTokenIds.has(cb.tokenId))
+                                .map((cb) => (ambiguousTokenIds.has(cb.tokenId) ? { ...cb, dispatchAmbiguous: true } : cb)),
+                        };
+                    });
+                    if (updated) finalInstance = updated;
                 } else {
                     const latestRaw = await redis.get(key);
                     if (latestRaw) finalInstance = JSON.parse(latestRaw);

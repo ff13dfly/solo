@@ -267,3 +267,109 @@ describe('auth factory — config/options 分支', () => {
         expect(nexted).toBe(true);
     });
 });
+
+// ── ⑩ 客户端提前断开短路 + req.signal (AbortController) ───────────────────────
+describe('auth middleware — closed-socket short-circuit & req.signal', () => {
+    const { EventEmitter } = require('events');
+    const { middleware } = createAuthHandlers({ serviceName: 't', routerPublicKey: ROUTER_PK });
+
+    test('socket 已销毁 / res.destroyed / res.closed && !writableEnded 时直接短路，不进入 next()', () => {
+        const headers = makeToken(freshPayload(), ROUTER_KP);
+
+        // Case 1: req.socket.destroyed === true
+        let next1 = false;
+        middleware(
+            { path: '/jsonrpc', headers, body: { method: 'steward.bridge.dispatch' }, ip: '127.0.0.1', socket: { destroyed: true } },
+            mockRes(),
+            () => { next1 = true; }
+        );
+        expect(next1).toBe(false);
+
+        // Case 2: res.destroyed === true
+        let next2 = false;
+        const res2 = Object.assign(mockRes(), { destroyed: true });
+        middleware(
+            { path: '/jsonrpc', headers, body: { method: 'steward.bridge.dispatch' }, ip: '127.0.0.1', socket: { destroyed: false } },
+            res2,
+            () => { next2 = true; }
+        );
+        expect(next2).toBe(false);
+
+        // Case 3: res.closed === true && res.writableEnded === false (client hung up before response sent)
+        let next3 = false;
+        const res3 = Object.assign(mockRes(), { closed: true, writableEnded: false });
+        middleware(
+            { path: '/jsonrpc', headers, body: { method: 'steward.bridge.dispatch' }, ip: '127.0.0.1', socket: { destroyed: false } },
+            res3,
+            () => { next3 = true; }
+        );
+        expect(next3).toBe(false);
+
+        // Case 4: Node 18+/20+ normal POST after body-parser sets req.destroyed = true while socket is open -> MUST still call next()
+        let next4 = false;
+        const req4 = { path: '/jsonrpc', headers, body: { method: 'steward.bridge.dispatch' }, ip: '127.0.0.1', destroyed: true, socket: { destroyed: false } };
+        middleware(req4, mockRes(), () => { next4 = true; });
+        expect(next4).toBe(true);
+        expect(req4.signal).toBeDefined();
+        expect(req4.signal.aborted).toBe(false);
+    });
+
+    test('req.signal 在客户端中途断连时 abort，在正常 finish 后不 abort 且清理监听器', () => {
+        const headers = makeToken(freshPayload(), ROUTER_KP);
+
+        // Premature close before writableEnded -> aborts req.signal
+        const resAbort = Object.assign(new EventEmitter(), mockRes(), { writableEnded: false });
+        const reqAbort = { path: '/jsonrpc', headers, body: { method: 'steward.bridge.dispatch' }, ip: '127.0.0.1', socket: { destroyed: false } };
+        let nexted1 = false;
+        middleware(reqAbort, resAbort, () => { nexted1 = true; });
+        expect(nexted1).toBe(true);
+        expect(reqAbort.signal.aborted).toBe(false);
+        resAbort.emit('close');
+        expect(reqAbort.signal.aborted).toBe(true);
+        expect(resAbort.listenerCount('close')).toBe(0);
+        expect(resAbort.listenerCount('finish')).toBe(0);
+
+        // Normal finish -> does NOT abort req.signal and removes listeners
+        const resOk = Object.assign(new EventEmitter(), mockRes(), { writableEnded: false });
+        const reqOk = { path: '/jsonrpc', headers, body: { method: 'steward.bridge.dispatch' }, ip: '127.0.0.1', socket: { destroyed: false } };
+        let nexted2 = false;
+        middleware(reqOk, resOk, () => { nexted2 = true; });
+        expect(nexted2).toBe(true);
+        resOk.writableEnded = true;
+        resOk.emit('finish');
+        resOk.emit('close');
+        expect(reqOk.signal.aborted).toBe(false);
+        expect(resOk.listenerCount('close')).toBe(0);
+        expect(resOk.listenerCount('finish')).toBe(0);
+    });
+
+    test('run-2 B-P1-1: disconnected request with crafted non-primitive req.body.method does not throw and rate-limits warnings', () => {
+        const { middleware: mw } = createAuthHandlers({ serviceName: 't-rl', routerPublicKey: ROUTER_PK });
+        const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const evilMethod = Object.assign(Object.create(null), { toString: null, valueOf: null });
+            let nexted = false;
+            expect(() => {
+                mw(
+                    { path: '/jsonrpc', headers: {}, body: { method: evilMethod }, socket: { destroyed: true } },
+                    mockRes(),
+                    () => { nexted = true; }
+                );
+            }).not.toThrow();
+            expect(nexted).toBe(false);
+
+            // Burst of 5 pre-auth disconnects in same window should rate-limit to 1 warning
+            for (let i = 0; i < 5; i++) {
+                mw(
+                    { path: '/jsonrpc', headers: {}, body: { method: `evil\r\n${'A'.repeat(500)}` }, socket: { destroyed: true } },
+                    mockRes(),
+                    () => {}
+                );
+            }
+            const abortWarns = warnSpy.mock.calls.filter((a) => a.some((x) => String(x).includes('[Auth] Aborting')));
+            expect(abortWarns).toHaveLength(1);
+        } finally {
+            warnSpy.mockRestore();
+        }
+    });
+});

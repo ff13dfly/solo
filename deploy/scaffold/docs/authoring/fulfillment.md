@@ -64,10 +64,10 @@
 - **`evidence`（反假成功门禁）**：
   `{ requiredFields?: ["fileUrl"], rejectMasked?: true, rejectLoopbackUrls?: true, minRows?: { "rows": 1 }, minBytes?: 128 }` —— 自动拦截空表、`****`/`••••` 脱敏乱码与 `localhost`/`127.0.0.1` 死链。
 - **三类可执行 `actions[]`**：
-  1. **本栈异步任务**：`{ type: "task", service?, method, params, timeoutMs?, delayMs?, notBefore?, once?, onceKey? }`（经 Router `_tasks` 派发，携带 `req.context === 'task'` 与自动注入的 `idempotency_key`；可选 `timeoutMs` 范围 `1000..120000`，默认 `5000`；确定性 JSON-RPC 拒单不盲目重试并直接写入 `ERROR:QUEUE:router` 的 `TASK_RPC_REJECTED`）。
+  1. **本栈异步任务**：`{ type: "task", service?, method, params, timeoutMs?, delayMs?, notBefore?, once?, onceKey? }`（经 Router `_tasks` 派发，携带 `req.context === 'task'` 与自动注入的 `idempotency_key`；可选 `timeoutMs` 范围 `1000..120000`，默认 `5000`；确定性 JSON-RPC 拒单不盲目重试并直接写入 `ERROR:QUEUE:router` 的 `TASK_RPC_REJECTED`）。**跨箱慢算子约定**：若 `step` / 业务算子内部会跨箱调用对端服务（如 `preflight`、`resolvePlaybook` 等），必须显式声明 `timeoutMs`（建议 `15000`–`30000`，或在目标方法自省中声明 `taskTimeoutMs`），切勿沿用 `5000ms` 默认值以免触发无谓重试。
   2. **跨栈带回调委托（推荐外部 RPA / 跨箱写操作）**：
      `{ kind: "peer_rpc_with_callback", peer: "steward", method: "steward.bridge.dispatch", paramsFromMeta?, params?, once?: true, onceKey?: "submit_blue", resultMetaKey?: "bridgeInfo", callback: { allowedEvents: ["ok_ev"], ttlMs? }, onError?: { event: "suspend", metaKey: "dispatchErr" } }`
-     —— 状态提交同事务自动签发绑定单实例与 `expectedTransitionId` 的一次性 `flcb_...` 令牌，对端完成后调公开方法 `fulfillment.instance.callback` 推进。
+     —— 状态提交同事务自动签发绑定单实例与 `expectedTransitionId` 的一次性 `flcb_...` 令牌，对端完成后调公开方法 `fulfillment.instance.callback` 推进。当对端派发遇到不确定超时/网络故障（如 `-32099` / HTTP `502`/`503`/`504` / `ETIMEDOUT`）且未配置 `onError.event` 跳变时，引擎会保留在途 `flcb_` 令牌并在 `pending_callbacks[]` 标记 `dispatchAmbiguous: true`，确保延迟回调不被误杀（确定性拒单码仍立即吊销）。
      **`once: true`** 将 `onceKey` 写入引擎托管的 `instance.firedOnce`，重入（含自环和普通 `override`）一律报 `-32602 ONCE_ACTION_ALREADY_FIRED`，仅管理员传 `override { id, event, reason, replayOnce: true }` 才放行并留痕。
   3. **进程内扇入屏障打卡**：
      `{ kind: "barrier_checkin", barrierKey: { "var": "instance.meta.batchKey" }, itemId?, outcome?: "DONE"|"FAILED"|"SKIPPED", result?, skipIfEmpty?: true }`

@@ -1261,6 +1261,246 @@ describe('peer_rpc_with_callback & fulfillment.barrier', () => {
         ).rejects.toMatchObject({ code: -32003 });
     });
 
+    test('peer_rpc_with_callback hardening: tightens 502/503/504 & deterministic codes (-32009/-32604), scrubs error messages, and stamps dispatchAmbiguous on pending_callbacks', async () => {
+        // 1. -32009 with "ORD-502" in message MUST NOT falsely match bare '502' substring — MUST revoke token
+        let token1 = null;
+        const logicConflict = createLogic(redis, {
+            ...config,
+            peers: { steward: { endpoint: 'https://user:pass@rpa-api.w3os.net/rpc' } },
+            peerRelayFactory() {
+                return {
+                    async call(_method, params) {
+                        token1 = params.upstream.callbackToken;
+                        const err = new Error('Conflict on ORD-502 with Bearer supersecret123 and ' + token1);
+                        err.rpcCode = -32009;
+                        throw err;
+                    },
+                };
+            },
+        });
+        await logicConflict.profile.create({
+            id: 'rpa-harden-prof',
+            name: 'RPA Harden Profile',
+            transitions: [
+                {
+                    event: 'dispatch_requested',
+                    from: 'DRAFT',
+                    to: 'EXECUTING',
+                    actions: [{
+                        kind: 'peer_rpc_with_callback',
+                        peer: 'steward',
+                        method: 'steward.bridge.dispatch',
+                        callback: { allowedEvents: ['rpa_done'] },
+                        resultMetaKey: 'lastBridgeDispatch',
+                    }],
+                },
+                { event: 'rpa_done', from: 'EXECUTING', to: 'COMPLETED' },
+            ],
+        });
+        const inst1 = await logicConflict.instance.create({ sourceId: 'INV-HARDEN-1', profileId: 'rpa-harden-prof' }, MOCK_REQ);
+        const out1 = await logicConflict.instance.transition({ id: inst1.id, event: 'dispatch_requested' }, MOCK_REQ);
+        expect(out1.pending_callbacks).toEqual([]);
+        expect(out1._peerDispatch[0].error.tokenRetained).toBeUndefined();
+        // Scrubbed error message & endpoint in persisted meta
+        expect(out1.meta.lastBridgeDispatch.error.message).not.toContain(token1);
+        expect(out1.meta.lastBridgeDispatch.error.message).not.toContain('supersecret123');
+        expect(out1.meta.lastBridgeDispatch.error.endpoint).not.toContain('user:pass');
+        await expect(
+            logicConflict.instance.callback({ event: 'rpa_done' }, { callbackToken: token1 })
+        ).rejects.toMatchObject({ code: -32003 });
+
+        // 2. Unknown-code error containing "ORD-502" (not HTTP 502) MUST also revoke token
+        let token2 = null;
+        const logicBare502 = createLogic(redis, {
+            ...config,
+            peers: { steward: { endpoint: 'https://rpa-api.w3os.net/rpc' } },
+            peerRelayFactory() {
+                return {
+                    async call(_method, params) {
+                        token2 = params.upstream.callbackToken;
+                        throw new Error('Order ORD-502 already processed');
+                    },
+                };
+            },
+        });
+        const inst2 = await logicBare502.instance.create({ sourceId: 'INV-HARDEN-2', profileId: 'rpa-harden-prof' }, MOCK_REQ);
+        const out2 = await logicBare502.instance.transition({ id: inst2.id, event: 'dispatch_requested' }, MOCK_REQ);
+        expect(out2.pending_callbacks).toEqual([]);
+        await expect(
+            logicBare502.instance.callback({ event: 'rpa_done' }, { callbackToken: token2 })
+        ).rejects.toMatchObject({ code: -32003 });
+
+        // 3. Ambiguous HTTP 502 error WITHOUT resultMetaKey retains token AND stamps dispatchAmbiguous: true on pending_callbacks[]
+        let token3 = null;
+        const logicAmbig = createLogic(redis, {
+            ...config,
+            peers: { steward: { endpoint: 'https://rpa-api.w3os.net/rpc' } },
+            peerRelayFactory() {
+                return {
+                    async call(_method, params) {
+                        token3 = params.upstream.callbackToken;
+                        throw new Error('HTTP 502 Bad Gateway while forwarding ' + token3);
+                    },
+                };
+            },
+        });
+        await logicAmbig.profile.create({
+            id: 'rpa-harden-no-meta-prof',
+            name: 'RPA Harden No MetaKey Profile',
+            transitions: [
+                {
+                    event: 'dispatch_requested',
+                    from: 'DRAFT',
+                    to: 'EXECUTING',
+                    actions: [{
+                        kind: 'peer_rpc_with_callback',
+                        peer: 'steward',
+                        method: 'steward.bridge.dispatch',
+                        callback: { allowedEvents: ['rpa_done'] },
+                    }],
+                },
+                { event: 'rpa_done', from: 'EXECUTING', to: 'COMPLETED' },
+            ],
+        });
+        const inst3 = await logicAmbig.instance.create({ sourceId: 'INV-HARDEN-3', profileId: 'rpa-harden-no-meta-prof' }, MOCK_REQ);
+        const out3 = await logicAmbig.instance.transition({ id: inst3.id, event: 'dispatch_requested' }, MOCK_REQ);
+        expect(out3.pending_callbacks).toHaveLength(1);
+        expect(out3.pending_callbacks[0].dispatchAmbiguous).toBe(true);
+        expect(out3._peerDispatch[0].error.message).not.toContain(token3);
+        const cb3 = await logicAmbig.instance.callback({ event: 'rpa_done' }, { callbackToken: token3 });
+        expect(cb3.state).toBe('COMPLETED');
+    });
+
+    test('run-2 audit fixes: pre-connect fetch ECONNREFUSED, -32006/isRpcError blacklist bypass, ApiKey/query scrubbing, reserved suspend code & err.status', async () => {
+        // 1. TypeError('fetch failed') with cause.code = 'ECONNREFUSED' MUST revoke token (request never accepted)
+        let tokRefused = null;
+        const logicRefused = createLogic(redis, {
+            ...config,
+            peers: { steward: { endpoint: 'https://rpa-api.w3os.net/rpc?apiKey=sk_secret_query&foo=1' } },
+            peerRelayFactory() {
+                return {
+                    async call(_method, params) {
+                        tokRefused = params.upstream.callbackToken;
+                        const err = new TypeError('fetch failed: ApiKey sk_hdr_999999 https://tokonly@rpa.example/rpc?token=t_secret');
+                        err.cause = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+                        throw err;
+                    },
+                };
+            },
+        });
+        await logicRefused.profile.create({
+            id: 'rpa-harden-prof',
+            name: 'RPA Harden Profile',
+            transitions: [
+                {
+                    event: 'dispatch_requested',
+                    from: 'DRAFT',
+                    to: 'EXECUTING',
+                    actions: [{
+                        kind: 'peer_rpc_with_callback',
+                        peer: 'steward',
+                        method: 'steward.bridge.dispatch',
+                        callback: { allowedEvents: ['rpa_done'] },
+                        resultMetaKey: 'lastBridgeDispatch',
+                    }],
+                },
+                { event: 'rpa_done', from: 'EXECUTING', to: 'COMPLETED' },
+            ],
+        });
+        const instRef = await logicRefused.instance.create({ sourceId: 'INV-R2-1', profileId: 'rpa-harden-prof' }, MOCK_REQ);
+        const outRef = await logicRefused.instance.transition({ id: instRef.id, event: 'dispatch_requested' }, MOCK_REQ);
+        expect(outRef.pending_callbacks).toEqual([]);
+        expect(outRef.meta.lastBridgeDispatch.error.endpoint).toBe('https://rpa-api.w3os.net/rpc');
+        expect(outRef.meta.lastBridgeDispatch.error.message).not.toContain('sk_hdr_999999');
+        expect(outRef.meta.lastBridgeDispatch.error.message).not.toContain('tokonly');
+        expect(outRef.meta.lastBridgeDispatch.error.message).not.toContain('t_secret');
+        await expect(
+            logicRefused.instance.callback({ event: 'rpa_done' }, { callbackToken: tokRefused })
+        ).rejects.toMatchObject({ code: -32003 });
+
+        // 2. isRpcError === true with -32006 (HTTP 503 SERVICE_NOT_READY) or custom code mentioning "timeout" MUST revoke token
+        let tokRpc = null;
+        const logicRpc503 = createLogic(redis, {
+            ...config,
+            peers: { steward: { endpoint: 'https://rpa-api.w3os.net/rpc' } },
+            peerRelayFactory() {
+                return {
+                    async call(_method, params) {
+                        tokRpc = params.upstream.callbackToken;
+                        const err = new Error('Service not ready (timeout retry)');
+                        err.code = -32006;
+                        err.status = 503;
+                        err.isRpcError = true;
+                        throw err;
+                    },
+                };
+            },
+        });
+        const instRpc = await logicRpc503.instance.create({ sourceId: 'INV-R2-2', profileId: 'rpa-harden-prof' }, MOCK_REQ);
+        const outRpc = await logicRpc503.instance.transition({ id: instRpc.id, event: 'dispatch_requested' }, MOCK_REQ);
+        expect(outRpc.pending_callbacks).toEqual([]);
+        await expect(
+            logicRpc503.instance.callback({ event: 'rpa_done' }, { callbackToken: tokRpc })
+        ).rejects.toMatchObject({ code: -32003 });
+
+        // 3. Remote peer returning reserved reasonCode ('LANE_HOLD_TIMEOUT') on onError.event='suspend' MUST be sanitized to PEER_DISPATCH_FAILED
+        const logicReserved = createLogic(redis, {
+            ...config,
+            peers: { steward: { endpoint: 'https://rpa-api.w3os.net/rpc' } },
+            peerRelayFactory() {
+                return {
+                    async call() {
+                        const err = new Error('peer rejected');
+                        err.code = 'LANE_HOLD_TIMEOUT';
+                        throw err;
+                    },
+                };
+            },
+        });
+        await logicReserved.profile.create({
+            id: 'rpa-harden-suspend-prof',
+            name: 'RPA Harden Suspend Profile',
+            transitions: [
+                {
+                    event: 'dispatch_requested',
+                    from: 'DRAFT',
+                    to: 'EXECUTING',
+                    actions: [{
+                        kind: 'peer_rpc_with_callback',
+                        peer: 'steward',
+                        method: 'steward.bridge.dispatch',
+                        callback: { allowedEvents: ['rpa_done'] },
+                        onError: { event: 'suspend', metaKey: 'dispatchErr' },
+                    }],
+                },
+                { event: 'rpa_done', from: 'EXECUTING', to: 'COMPLETED' },
+            ],
+        });
+        const instSusp = await logicReserved.instance.create({ sourceId: 'INV-R2-3', profileId: 'rpa-harden-suspend-prof' }, MOCK_REQ);
+        const outSusp = await logicReserved.instance.transition({ id: instSusp.id, event: 'dispatch_requested' }, MOCK_REQ);
+        expect(outSusp.state).toBe('ASSIST_REQUIRED');
+        expect(outSusp.suspension.reasonCode).toBe('PEER_DISPATCH_FAILED');
+
+        // 4. peer-relay HTTP 502 error sets err.status (not err.httpStatus) -> errObj.code MUST be 'HTTP_502'
+        const logicHttp502 = createLogic(redis, {
+            ...config,
+            peers: { steward: { endpoint: 'https://rpa-api.w3os.net/rpc' } },
+            peerRelayFactory() {
+                return {
+                    async call() {
+                        const err = new Error('Bad Gateway');
+                        err.status = 502;
+                        throw err;
+                    },
+                };
+            },
+        });
+        const inst502 = await logicHttp502.instance.create({ sourceId: 'INV-R2-4', profileId: 'rpa-harden-prof' }, MOCK_REQ);
+        const out502 = await logicHttp502.instance.transition({ id: inst502.id, event: 'dispatch_requested' }, MOCK_REQ);
+        expect(out502._peerDispatch[0].error.code).toBe('HTTP_502');
+        expect(out502.pending_callbacks[0].dispatchAmbiguous).toBe(true);
+    });
+
     test('fulfillment.barrier — idempotent fan-in settles exactly once at expectedCount and advances target instance', async () => {
         await redis.set(`${config.redis.profilePrefix}${SM_ID}`, JSON.stringify(SM_PROFILE));
         const inst = await logic.instance.create({ sourceId: 'PULSE-2026-11-12', profileId: SM_ID }, MOCK_REQ);

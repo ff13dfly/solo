@@ -99,10 +99,71 @@ function createAuthHandlers(config, options = {}) {
         }
     }
 
+    let lastDisconnectWarnAt = null;
+    let suppressedDisconnects = 0;
+    const DISCONNECT_WARN_INTERVAL_MS = 10_000;
+
+    function safeRequestLabel(req) {
+        const raw = typeof req?.body?.method === 'string'
+            ? req.body.method
+            : (typeof req?.path === 'string' ? req.path : 'request');
+        return raw.slice(0, 128).replace(/[\r\n\x00-\x1f\x7f]/g, ' ');
+    }
+
     // ── Level 3 Auth Middleware ───────────────────────────────────────────────
     function middleware(req, res, next) {
+        // Short-circuit requests whose upstream client (e.g. Router 10s forward timeout)
+        // already disconnected while queued in the event-loop backlog — prevents "ghost
+        // execution" of write handlers after the caller already received -32099.
+        // Note: NEVER check req.destroyed (Node 18+ sets it true as soon as body-parser
+        // finishes consuming the body stream on a healthy keep-alive socket).
+        const disconnected = Boolean(
+            (req && req.socket && req.socket.destroyed)
+            || (res && res.destroyed)
+            || (res && res.closed === true && !res.writableEnded)
+        );
+        if (disconnected) {
+            const nowMs = Date.now();
+            if (lastDisconnectWarnAt === null || (nowMs - lastDisconnectWarnAt) >= DISCONNECT_WARN_INTERVAL_MS) {
+                const suffix = suppressedDisconnects > 0 ? ` (+${suppressedDisconnects} suppressed)` : '';
+                lastDisconnectWarnAt = nowMs;
+                suppressedDisconnects = 0;
+                try {
+                    logger.warn(`[Auth] Aborting ${safeRequestLabel(req)}: client disconnected before handler execution${suffix}`);
+                } catch (_) { /* diagnostic log must never throw */ }
+            } else {
+                suppressedDisconnects += 1;
+            }
+            return;
+        }
+
+        // Attach AbortSignal so downstream handlers can observe mid-flight client aborts.
+        if (req && !req.signal && typeof AbortController === 'function') {
+            const ac = new AbortController();
+            req.signal = ac.signal;
+            if (res && typeof res.on === 'function' && !res.writableEnded) {
+                const cleanup = () => {
+                    if (typeof res.off === 'function') {
+                        res.off('close', onClose);
+                        res.off('finish', cleanup);
+                    } else if (typeof res.removeListener === 'function') {
+                        res.removeListener('close', onClose);
+                        res.removeListener('finish', cleanup);
+                    }
+                };
+                const onClose = () => {
+                    cleanup();
+                    if (!res.writableEnded) {
+                        try { ac.abort(new Error('Client disconnected')); } catch (_) {}
+                    }
+                };
+                res.on('close', onClose);
+                res.on('finish', cleanup);
+            }
+        }
+
         // Bypass: handshake endpoints
-        if (req.path.startsWith('/auth/')) return next();
+        if (typeof req?.path === 'string' && req.path.startsWith('/auth/')) return next();
         req.context = null;
 
         // Bypass: public JSON-RPC methods (Router discovery). Public = auth not

@@ -8,6 +8,8 @@
  * 3. 如果 logic 开启了软删除但 entities 未声明 -> ERROR (Missing Metadata)
  * 4. 如果 entities 声明了软删除但 logic 未开启 -> CRITICAL ERROR (False Promise)
  * 5. 软删实体 + 大载荷字段（introspection 参数 maxLength >= 100KB）-> WARNING (载荷泄漏)
+ * 6. EntityFactory 托管的大载荷实体（maxLength >= 100KB）或配了 retention 的增长型实体，
+ *    其 *.list 方法未声明 cursor 分页参数 -> WARNING（防万级全表 offset 扫描阻塞事件循环）
  *
  * 规则 5 的来历：docs/feedback/done/soft-delete-keeps-large-payloads.md（steward，2026-09-20）。
  * softDelete 只改 status，载荷一字不动——实测：85 条已软删记录占 10.39MB（81%），
@@ -24,43 +26,70 @@ const LARGE_PAYLOAD_BYTES = 100000;
 const fs = require('fs');
 const path = require('path');
 
+function stripJsComments(src) {
+    return src
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
+}
+
+function extractFactoryBlocks(code) {
+    const blocks = [];
+    const callRe = /\b(?:createEntityFactor(?:y)?|createEntity|EntityFactory)\s*\(/g;
+    let m;
+    while ((m = callRe.exec(code)) !== null) {
+        let depth = 1;
+        let idx = m.index + m[0].length;
+        while (idx < code.length && depth > 0) {
+            const ch = code[idx];
+            if (ch === '(') depth += 1;
+            else if (ch === ')') depth -= 1;
+            idx += 1;
+        }
+        blocks.push(code.slice(m.index, idx));
+    }
+    return blocks;
+}
+
 function check(servicePath, results) {
     const logicDir = path.join(servicePath, 'logic');
     const entitiesPath = path.join(servicePath, 'handlers/entities.js');
 
-    if (!fs.existsSync(logicDir) || !fs.existsSync(entitiesPath)) {
+    if (!fs.existsSync(logicDir)) {
         return;
     }
 
-    // 1. 加载实体定义
-    let entities;
-    try {
-        delete require.cache[require.resolve(entitiesPath)];
-        entities = require(entitiesPath);
-    } catch (err) {
-        // entities-definition.js 会处理语法错误，这里跳过
-        return;
+    // 1. 加载实体定义（缺失时仍允许规则 6 扫描 EntityFactory + introspection）
+    let entities = {};
+    if (fs.existsSync(entitiesPath)) {
+        try {
+            delete require.cache[require.resolve(entitiesPath)];
+            entities = require(entitiesPath) || {};
+        } catch (err) {
+            // entities-definition.js 会处理语法错误，这里跳过
+            entities = {};
+        }
     }
 
-    // 2. 扫描 logic 文件
+    // 2. 扫描 logic 文件（按每次 EntityFactory 调用独立提取，支持单文件多实体与注释剥离）
     const files = fs.readdirSync(logicDir).filter(f => f.endsWith('.js'));
-    const logicConfig = {}; // { entityName: { softDelete: boolean, file: string } }
+    const logicConfig = {}; // { entityName: { softDelete: boolean, hasRetention: boolean, file: string } }
 
     files.forEach(file => {
-        const content = fs.readFileSync(path.join(logicDir, file), 'utf-8');
+        const raw = fs.readFileSync(path.join(logicDir, file), 'utf-8');
+        const stripped = stripJsComments(raw);
+        const blocks = extractFactoryBlocks(stripped);
 
-        // 匹配 createEntityFactor(redis, { ... })
-        // 这是一个简易的启发式匹配
-        if (content.includes('createEntityFactor') || content.includes('createEntity')) {
-            const entityMatch = content.match(/entityName:\s*['"](.*?)['"]/);
-            const softDeleteMatch = content.match(/softDelete:\s*(true|false)/);
-
-            if (entityMatch) {
-                const name = entityMatch[1];
-                const isSoftDelete = softDeleteMatch ? softDeleteMatch[1] === 'true' : false;
-                logicConfig[name] = { softDelete: isSoftDelete, file };
-            }
-        }
+        blocks.forEach(block => {
+            const entityMatch = block.match(/entityName\s*:\s*['"]([^'"]+)['"]/);
+            if (!entityMatch) return;
+            const name = entityMatch[1];
+            const softDeleteMatch = block.match(/softDelete\s*:\s*(true|false)/);
+            const isSoftDelete = softDeleteMatch ? softDeleteMatch[1] === 'true' : false;
+            const retMatch = block.match(/\bretention\s*:\s*([^,}\n]+)/);
+            const retVal = retMatch ? retMatch[1].trim() : '';
+            const hasRetention = Boolean(retVal && !['null', 'false', 'undefined'].includes(retVal));
+            logicConfig[name] = { softDelete: isSoftDelete, hasRetention, file };
+        });
     });
 
     // 3. 执行交叉比对
@@ -87,52 +116,104 @@ function check(servicePath, results) {
     //    实际的上限声明在方法参数里（steward 那个 400000 就是）。
     //    方法名按 {service}.{entity}.{action} 拆出实体段（CLAUDE.md §5 命名约定）。
     const softDeleted = new Set();
-    Object.keys(logicConfig).forEach((n) => { if (logicConfig[n].softDelete) softDeleted.add(n); });
+    const retentionEntities = new Set();
+    Object.keys(logicConfig).forEach((n) => {
+        if (logicConfig[n].softDelete) softDeleted.add(n);
+        if (logicConfig[n].hasRetention) retentionEntities.add(n);
+    });
     Object.keys(entities).forEach((n) => { if (entities[n] && entities[n].softDelete === true) softDeleted.add(n); });
 
-    if (softDeleted.size > 0) {
-        const introPath = path.join(servicePath, 'handlers/introspection.js');
-        if (fs.existsSync(introPath)) {
-            let methods = null;
-            try {
-                delete require.cache[require.resolve(introPath)];
-                methods = require(introPath);
-            } catch (err) {
-                methods = null;   // 语法错由 introspection.js 规则报，这里跳过
+    const introPath = path.join(servicePath, 'handlers/introspection.js');
+    let methods = null;
+    if (fs.existsSync(introPath)) {
+        try {
+            delete require.cache[require.resolve(introPath)];
+            methods = require(introPath);
+        } catch (err) {
+            methods = null;   // 语法错由 introspection.js 规则报，这里跳过
+        }
+    }
+
+    if (softDeleted.size > 0 && Array.isArray(methods)) {
+        const hits = [];   // 按 实体+字段 去重：同一字段常在 create/update 重复出现
+        const seen = new Set();
+        methods.forEach((m) => {
+            if (!m || !m.name || !Array.isArray(m.params)) return;
+            const seg = m.name.split('.');
+            if (seg.length < 3) return;                 // ping/methods/entities 等系统方法
+            const entity = seg[1];
+            if (!softDeleted.has(entity)) return;
+            m.params.forEach((p) => {
+                if (!p || typeof p.maxLength !== 'number') return;
+                if (p.maxLength < LARGE_PAYLOAD_BYTES) return;
+                const k = entity + '.' + p.name;
+                if (seen.has(k)) return;
+                seen.add(k);
+                hits.push({ entity, field: p.name, max: p.maxLength });
+            });
+        });
+
+        hits.forEach((h) => {
+            results.warnings.push(
+                `⚠️ [载荷] 实体 "${h.entity}" 开了软删，但字段 "${h.field}" 上限 ${h.max} 字节` +
+                `（≥${LARGE_PAYLOAD_BYTES}）——softDelete 只改 status，这份载荷删后照样占内存、照样进备份包。` +
+                `请确认清理路径：真要可恢复就保持现状并注明，否则该走 entity.destroy() 硬删` +
+                `（见 docs/authoring/service.md 软删一节第 (c) 条）`
+            );
+        });
+
+        if (hits.length === 0) {
+            results.passed.push(`✅ [载荷] 软删实体未发现 ≥${LARGE_PAYLOAD_BYTES} 字节的载荷字段`);
+        }
+    }
+
+    // 5. 规则 6：EntityFactory 托管的大载荷实体（任一参数 maxLength >= 100KB）或配置了 retention 的增长型实体，
+    //    其 *.list 方法未声明 cursor 分页参数 -> 非阻断 WARNING（防万级全表 offset 扫描阻塞事件循环）。
+    //    仅覆盖 logicConfig 中真实使用 library/entity 的实体，避免误报自定义 ZSET/OSS 实体（如 storage.asset）。
+    const factoryEntities = new Set(Object.keys(logicConfig));
+    if (Array.isArray(methods) && factoryEntities.size > 0) {
+        const matchEntity = (seg) => {
+            if (seg.length === 3 && factoryEntities.has(seg[1])) return seg[1];
+            if (seg.length === 4) {
+                const joinedUnder = `${seg[1]}_${seg[2]}`;
+                if (factoryEntities.has(joinedUnder)) return joinedUnder;
+                const joinedDot = `${seg[1]}.${seg[2]}`;
+                if (factoryEntities.has(joinedDot)) return joinedDot;
+                if (factoryEntities.has(seg[1])) return seg[1];
             }
+            return null;
+        };
 
-            if (Array.isArray(methods)) {
-                const hits = [];   // 按 实体+字段 去重：同一字段常在 create/update 重复出现
-                const seen = new Set();
-                methods.forEach((m) => {
-                    if (!m || !m.name || !Array.isArray(m.params)) return;
-                    const seg = m.name.split('.');
-                    if (seg.length < 3) return;                 // ping/methods/entities 等系统方法
-                    const entity = seg[1];
-                    if (!softDeleted.has(entity)) return;
-                    m.params.forEach((p) => {
-                        if (!p || typeof p.maxLength !== 'number') return;
-                        if (p.maxLength < LARGE_PAYLOAD_BYTES) return;
-                        const k = entity + '.' + p.name;
-                        if (seen.has(k)) return;
-                        seen.add(k);
-                        hits.push({ entity, field: p.name, max: p.maxLength });
-                    });
-                });
+        const heavyEntities = new Set(retentionEntities);
+        methods.forEach((m) => {
+            if (!m || !m.name || !Array.isArray(m.params)) return;
+            const seg = m.name.split('.');
+            if (seg.length < 3 || seg.length > 4) return;
+            const entity = matchEntity(seg);
+            if (!entity) return;
+            if (m.params.some((p) => p && typeof p.maxLength === 'number' && p.maxLength >= LARGE_PAYLOAD_BYTES)) {
+                heavyEntities.add(entity);
+            }
+        });
 
-                hits.forEach((h) => {
+        if (heavyEntities.size > 0) {
+            methods.forEach((m) => {
+                if (!m || !m.name) return;
+                const seg = m.name.split('.');
+                if (seg.length < 3 || seg.length > 4 || seg[seg.length - 1] !== 'list') return;
+                const entity = matchEntity(seg);
+                if (!entity || !heavyEntities.has(entity)) return;
+                if (typeof m.description === 'string' && m.description.includes('有意不分页')) return;
+                const params = Array.isArray(m.params) ? m.params : [];
+                const hasCursor = params.some((p) => p && p.name === 'cursor');
+                if (!hasCursor) {
                     results.warnings.push(
-                        `⚠️ [载荷] 实体 "${h.entity}" 开了软删，但字段 "${h.field}" 上限 ${h.max} 字节` +
-                        `（≥${LARGE_PAYLOAD_BYTES}）——softDelete 只改 status，这份载荷删后照样占内存、照样进备份包。` +
-                        `请确认清理路径：真要可恢复就保持现状并注明，否则该走 entity.destroy() 硬删` +
-                        `（见 docs/authoring/service.md 软删一节第 (c) 条）`
+                        `⚠️ [分页] 实体 "${entity}" 含大载荷字段（≥${LARGE_PAYLOAD_BYTES}B）或配置了 retention，` +
+                        `但 "${m.name}" 未声明 cursor 分页参数——全表 offset 扫描在万级数据下易阻塞事件循环，` +
+                        `建议声明 cursor 参数并迁移至 entity.list({ cursor, limit })（见 docs/authoring/service.md §6.5）`
                     );
-                });
-
-                if (hits.length === 0) {
-                    results.passed.push(`✅ [载荷] 软删实体未发现 ≥${LARGE_PAYLOAD_BYTES} 字节的载荷字段`);
                 }
-            }
+            });
         }
     }
 }
