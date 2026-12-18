@@ -22,8 +22,24 @@ async function optimisticUpdate(redis, key, mutate, { maxRetries = 50, onMulti =
     if (typeof redis.duplicate !== 'function' || typeof redis.watch !== 'function') {
         const raw = await redis.get(key);
         if (raw === null || raw === undefined) return null;
-        const next = mutate(JSON.parse(raw));
+        const before = JSON.parse(raw);
+        const next = mutate(before);
+        if (onMulti && typeof redis.multi === 'function') {
+            const multi = redis.multi().set(key, JSON.stringify(next));
+            onMulti(multi, { before, next });
+            await multi.exec();
+            return next;
+        }
         await redis.set(key, JSON.stringify(next));
+        if (onMulti) {
+            const pending = [];
+            const shim = {
+                set: (k, v) => { pending.push(redis.set(k, v)); return shim; },
+                xAdd: (...args) => { if (typeof redis.xAdd === 'function') pending.push(redis.xAdd(...args)); return shim; },
+            };
+            onMulti(shim, { before, next });
+            await Promise.all(pending);
+        }
         return next;
     }
 
@@ -73,11 +89,24 @@ async function optimisticJsonUpdate(redis, key, mutate, { maxRetries = 50, onMul
         const before = await redis.json.get(key);
         if (before === null || before === undefined) return null;
         const next = mutate(before);
+        if (onMulti && typeof redis.multi === 'function') {
+            const multi = redis.multi();
+            if (multi.json && typeof multi.json.set === 'function') {
+                multi.json.set(key, '$', next);
+                onMulti(multi, { before, next });
+                await multi.exec();
+                return next;
+            }
+        }
         await redis.json.set(key, '$', next);
         if (onMulti) {
-            // 降级路径没有事务 —— 给钩子一个"立即执行"的 multi 形状垫片,只支持 json.set。
+            // 降级路径没有事务 —— 给钩子一个"立即执行"的 multi 形状垫片,支持 json.set 与 xAdd。
             const pending = [];
-            const shim = { json: { set: (k, p, v) => { pending.push(redis.json.set(k, p, v)); return shim; } } };
+            const shim = {
+                json: { set: (k, p, v) => { pending.push(redis.json.set(k, p, v)); return shim; } },
+                set: (k, v) => { if (typeof redis.set === 'function') pending.push(redis.set(k, v)); return shim; },
+                xAdd: (...args) => { if (typeof redis.xAdd === 'function') pending.push(redis.xAdd(...args)); return shim; },
+            };
             onMulti(shim, { before, next });
             await Promise.all(pending);
         }

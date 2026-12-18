@@ -268,13 +268,17 @@ const CURSOR = { name: 'cursor', type: 'string', maxLength: 64 };   // 首页传
 
 cursor 模式三个前提，写进你的 `GUIDE.md`：① 没有 `total`（keyset 分页不知道共几页）；
 ② 单页可能少于 `limit`（`status`/`filter` 在取回窗口**之后**才过滤），**只有 `nextCursor === null`
-才是结束信号**；③ 服务已有历史数据时要先迁移一次，否则直接抛 `INVALID_PARAMS`（有意不静默
-退回慢路径）——全新服务不需要。迁移脚本脚手架已带，每个实体跑一次、幂等可重跑：
+才是结束信号**；③ 服务已有历史数据时要先迁移一次，否则默认抛 `INVALID_PARAMS`（有意不静默
+退回慢路径）——全新服务不需要；若确实需要在首次读取时按单飞锁自愈历史索引，可仅在 `createEntity` 工厂配置开启 `autoMigrateCursor: true`（仅对非 `$owner` 内部/管理调用生效，内置 60s 漂移冷却防风暴）。迁移脚本脚手架已带，每个实体跑一次、幂等可重跑：
 
 ```bash
 REDIS_URL=$REDIS_URL node deploy/migrate-cursor-index.js {{PROJECT_NAME}} widget
 # 实体声明了 storageType: 'json' 就在末尾再加一个 json 参数
 ```
+
+> **高频探活免写 WAL 与冷热分级 `compact()`（v1.4.3+）**：
+> - 对每 15~30s 刷新的心跳/探活实体，可在 `createEntity` 声明 `walIgnoreFields: ['lastSeenAt', 'os', 'hardware']`（支持点路径如 `'capabilities.siteHealth.lastTabAt'`）：仅这些字段变化时仍原子写 Redis 保持秒级判活，但跳过 WAL 审计行；系统字段（`id`/`status`/`createdAt`/`$owner`）受硬保护不可被跳过。
+> - 大集合跑 `entity.compact()` 时可传 `{ timeBudgetMs: 3500, maxScan: 5000, cursor }` 分轮推进避免撞 Router 10s 超时；并可在 `retention` 中配置二阶段热期瘦身 `{ ttlDays: 30, slimAfterDays: 7, slimFields: ['payload', 'bounds'], slimMaxBytes: 65536 }`，先冷归档落盘再 CAS 原地瘦身（保留原 `updatedAt` 不漂移 `ttlDays`）。
 
 **(b) 有界集合**（分类、角色、配置项——设计期就有限）→ `params: []` 是对的，但**必须在
 description 里明说**"有界集合，有意不分页"。在 wire 上，"不需要分页"和"作者忘了分页"长得一模一样，

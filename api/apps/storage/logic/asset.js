@@ -212,23 +212,72 @@ module.exports = (redisClient, config, store) => {
         return sharedIsInternalOrReservedHost(h);
     }
 
-    function effectiveUser(ctx) {
-        return (ctx && ctx.owner && ctx.owner.value !== undefined && ctx.owner.value !== null)
-            ? String(ctx.owner.value)
-            : (ctx && ctx.user) || null;
-    }
+    const SYSTEM_BOT_RE = /^system\.[A-Za-z0-9_.:-]+$/;
+    const ANON_USER_SET = new Set(['anonymous', 'guest', '']);
 
     function isScopedExternal(ctx) {
-        return Boolean(ctx && ctx.owner && ctx.owner.value !== undefined && ctx.owner.value !== null);
+        return Boolean(ctx && ctx.owner && typeof ctx.owner === 'object');
+    }
+
+    function permittedOwners(ctx) {
+        if (!isScopedExternal(ctx)) return [];
+        const o = ctx.owner;
+        const raw = Array.isArray(o.values) ? o.values : [o.value];
+        const out = [];
+        const seen = new Set();
+        for (const v of raw) {
+            if (v === undefined || v === null) continue;
+            const s = String(v).trim();
+            if (!s || seen.has(s)) continue;
+            seen.add(s);
+            out.push(s);
+        }
+        return out;
+    }
+
+    function effectiveUser(ctx) {
+        if (isScopedExternal(ctx)) {
+            const owners = permittedOwners(ctx);
+            return owners.length === 1 ? owners[0] : null;
+        }
+        const raw = ctx && typeof ctx.user === 'string' ? ctx.user.trim() : '';
+        if (!raw || ANON_USER_SET.has(raw.toLowerCase())) return null;
+        return raw;
+    }
+
+    function matchesCallerOwner(ownerId, ctx) {
+        if (!ownerId) return false;
+        if (isScopedExternal(ctx)) {
+            return permittedOwners(ctx).includes(String(ownerId));
+        }
+        const user = effectiveUser(ctx);
+        return Boolean(user && String(ownerId) === user);
     }
 
     function isSystemBot(ctx) {
-        return Boolean(ctx && typeof ctx.user === 'string' && ctx.user.startsWith('system.') && !isScopedExternal(ctx));
+        return Boolean(ctx && typeof ctx.user === 'string' && SYSTEM_BOT_RE.test(ctx.user) && !isScopedExternal(ctx));
     }
 
     const PRINCIPAL_ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 
     function resolveOwner(onBehalfOf, ctx) {
+        if (isScopedExternal(ctx)) {
+            const owners = permittedOwners(ctx);
+            if (owners.length === 0) {
+                throw jsonrpc.FORBIDDEN('Invalid $owner constraint: no permitted owner values');
+            }
+            if (onBehalfOf !== undefined && onBehalfOf !== null && onBehalfOf !== '') {
+                const target = typeof onBehalfOf === 'string' ? onBehalfOf.trim() : '';
+                if (!target || !owners.includes(target)) {
+                    throw jsonrpc.FORBIDDEN('onBehalfOf is outside caller\'s permitted $owner scope');
+                }
+                return target;
+            }
+            if (owners.length > 1) {
+                throw jsonrpc.INVALID_PARAMS(`Ambiguous multi-value $owner scope; specify onBehalfOf within permitted owners (${owners.join(', ')})`);
+            }
+            return owners[0];
+        }
         if (onBehalfOf !== undefined && onBehalfOf !== null && onBehalfOf !== '') {
             const allowed = ctx === undefined
                 || (ctx && ctx.permit === 'admin' && !isScopedExternal(ctx))
@@ -257,9 +306,11 @@ module.exports = (redisClient, config, store) => {
         if (isSystemBot(ctx)) return true;
         const vis = meta.visibility || 'internal';
         if (vis === 'public') return true;
+        if (isScopedExternal(ctx)) {
+            return matchesCallerOwner(meta.owner, ctx);
+        }
         const user = effectiveUser(ctx);
         if (vis === 'internal') {
-            if (isScopedExternal(ctx)) return !!(user && meta.owner && user === meta.owner);
             return !!user;
         }
         return !!(user && meta.owner && user === meta.owner);   // private
@@ -269,6 +320,11 @@ module.exports = (redisClient, config, store) => {
         if (ctx === undefined) return true;
         if (ctx && ctx.permit === 'admin' && !isScopedExternal(ctx)) return true;
         if (isSystemBot(ctx)) return true;
+        if (isScopedExternal(ctx)) {
+            const owners = permittedOwners(ctx);
+            if (meta.delegateDelete && owners.includes(String(meta.delegateDelete))) return true;
+            return matchesCallerOwner(meta.owner, ctx);
+        }
         const user = effectiveUser(ctx);
         if (user && meta.delegateDelete && user === meta.delegateDelete) return true;
         return !!(user && meta.owner && user === meta.owner);
@@ -326,13 +382,17 @@ module.exports = (redisClient, config, store) => {
         const ready = await redisClient.exists(config.redis.assetVisibilityIndexReadyKey);
         if (!ready) return legacyScanOwnedAndVisible(effOffset, effLimit, ctx);
 
-        const user = effectiveUser(ctx);
         const keys = [config.redis.assetPublicSortedSet];
-        if (user) {
-            if (!isScopedExternal(ctx)) {
-                keys.push(config.redis.assetInternalSortedSet);
+        if (isScopedExternal(ctx)) {
+            for (const own of permittedOwners(ctx)) {
+                keys.push(`${config.redis.assetByOwnerPrefix}${own}`);
             }
-            keys.push(`${config.redis.assetByOwnerPrefix}${user}`);
+        } else {
+            const user = effectiveUser(ctx);
+            if (user) {
+                keys.push(config.redis.assetInternalSortedSet);
+                keys.push(`${config.redis.assetByOwnerPrefix}${user}`);
+            }
         }
 
         const tmpKey = `STORAGE:ASSETS:TMP:${generator.generateId(12)}`;
@@ -659,7 +719,10 @@ module.exports = (redisClient, config, store) => {
             const caller = effectiveUser(ctx);
             const isAdmin = ctx === undefined || (ctx && ctx.permit === 'admin' && !isScopedExternal(ctx));
             const ticketIssuer = ticketData.issuer !== undefined ? ticketData.issuer : ticketData.owner;
-            if (!isAdmin && (ticketIssuer || null) !== (caller || null) && (ticketData.owner || null) !== (caller || null)) {
+            const callerMatchesTicket = isScopedExternal(ctx)
+                ? (matchesCallerOwner(ticketData.owner, ctx) || matchesCallerOwner(ticketIssuer, ctx))
+                : ((ticketIssuer || null) === (caller || null) || (ticketData.owner || null) === (caller || null));
+            if (!isAdmin && !callerMatchesTicket) {
                 throw jsonrpc.FORBIDDEN('Cannot commit another principal\'s upload ticket');
             }
 
@@ -725,11 +788,11 @@ module.exports = (redisClient, config, store) => {
                 return keywordSearch(kw, effOffset, effLimit, ctx);
             }
 
-            if (isAdmin) {
-                // Fast path: admin / internal callers, bounded by-rank read.
+            if (isAdmin || isSystemBot(ctx)) {
+                // Fast path: admin / unscoped system.* service bots / internal callers, bounded by-rank read.
                 const total = await redisClient.zCard(config.redis.assetIdSortedSet);
                 const pageIds = await redisClient.zRange(config.redis.assetIdSortedSet, effOffset, effOffset + effLimit - 1, { REV: true });
-                const items = (await mgetDecorate(pageIds)).filter(Boolean);
+                const items = (await mgetDecorate(pageIds)).filter((v) => v && !isExpired(v));
                 return { items, total };
             }
 
@@ -799,7 +862,7 @@ module.exports = (redisClient, config, store) => {
                 throw jsonrpc.INVALID_PARAM('external url cannot target loopback, private, or metadata hosts');
             }
 
-            const owner = effectiveUser(ctx);
+            const owner = resolveOwner(null, ctx);
             // Same normalization + validation as upload() (asset.js upload step 1).
             const vis = visibility || (config.storage && config.storage.defaultVisibility) || 'internal';
             if (!VISIBILITIES.includes(vis)) {

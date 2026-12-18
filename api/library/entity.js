@@ -5,7 +5,7 @@ const generator = require('./generator');
 const jsonrpc = require('./jsonrpc');
 const { STATUS, WAL } = require('./constants');
 const logger = require('./logger');
-const { optimisticUpdate } = require('./optimistic');
+const { optimisticUpdate, optimisticJsonUpdate } = require('./optimistic');
 const clock = require('./clock');
 
 const STATUS_ACTIVE = STATUS.ACTIVE;
@@ -13,7 +13,84 @@ const STATUS_DELETED = STATUS.DELETED;
 const DEFAULT_READ_CHUNK_SIZE = 500;
 const SLOW_SCAN_WARN_THRESHOLD = 2000;
 const SLOW_SCAN_WARN_INTERVAL_MS = 60 * 1000;
+const AUTO_MIGRATE_COOLDOWN_MS = 60 * 1000;
+const MAX_DEEP_COMPARE_DEPTH = 64;
+const DEFAULT_SLIM_MAX_BYTES = 65536;
+const MAX_COMPACT_BATCH_SIZE = 2000;
+const WAL_PROTECTED_FIELDS = new Set(['id', 'status', 'createdAt', 'updatedAt']);
+const FORBIDDEN_PATH_SEGS = new Set(['__proto__', 'prototype', 'constructor']);
 const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+
+class SlimSkipSignal extends Error {
+    constructor() {
+        super('SLIM_SKIP');
+        this.isSlimSkip = true;
+    }
+}
+
+function isPlainObject(v) {
+    if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+    const proto = Object.getPrototypeOf(v);
+    return proto === Object.prototype || proto === null;
+}
+
+function definedKeys(obj) {
+    return Object.keys(obj).filter((k) => obj[k] !== undefined);
+}
+
+function canonicalDeepEqual(a, b, depth = 0) {
+    if (Object.is(a, b)) return true;
+    if (depth > MAX_DEEP_COMPARE_DEPTH) return false;
+    if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i += 1) {
+            if (!canonicalDeepEqual(a[i], b[i], depth + 1)) return false;
+        }
+        return true;
+    }
+    if (!isPlainObject(a) || !isPlainObject(b)) return false;
+    const keysA = definedKeys(a);
+    const keysB = definedKeys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (const k of keysA) {
+        if (!Object.prototype.hasOwnProperty.call(b, k) || b[k] === undefined) return false;
+        if (!canonicalDeepEqual(a[k], b[k], depth + 1)) return false;
+    }
+    return true;
+}
+
+function compileWalIgnorePaths(rawPaths, extraProtected = []) {
+    const exact = new Set();
+    const prefixes = new Set();
+    const protectedRoots = new Set([...WAL_PROTECTED_FIELDS, ...extraProtected]);
+    if (!Array.isArray(rawPaths) || rawPaths.length === 0) return { exact, prefixes };
+    for (const item of rawPaths) {
+        if (typeof item !== 'string') continue;
+        const trimmed = item.trim();
+        if (!trimmed) continue;
+        const segs = trimmed.split('.');
+        if (segs.some((s) => !s || FORBIDDEN_PATH_SEGS.has(s))) continue;
+        // System fields (id, status, createdAt, updatedAt), sensitiveFields and ownerField can NEVER be suppressed from WAL.
+        if (protectedRoots.has(segs[0])) continue;
+        exact.add(trimmed);
+        for (let i = 1; i < segs.length; i += 1) {
+            prefixes.add(segs.slice(0, i).join('.'));
+        }
+    }
+    return { exact, prefixes };
+}
+
+function parseStrictNumber(raw, label, { allowZero = true, integer = false } = {}) {
+    if (typeof raw === 'boolean' || (typeof raw === 'string' && raw.trim() === '')) {
+        throw jsonrpc.INVALID_PARAM(`${label} must be a valid number`);
+    }
+    const n = Number(raw);
+    if (!Number.isFinite(n) || (integer && !Number.isInteger(n)) || (allowZero ? n < 0 : n <= 0)) {
+        throw jsonrpc.INVALID_PARAM(`${label} must be a ${allowZero ? 'non-negative' : 'positive'} ${integer ? 'integer' : 'number'}`);
+    }
+    return n;
+}
 
 // WAL user context — microservices inject req.user.uid via walContext.run()
 const walContext = new AsyncLocalStorage();
@@ -63,9 +140,12 @@ function toSortableMs(v) {
  * @param {string[]} [options.searchFields=[]] - Fields to search when keyword is provided in list().
  * @param {boolean} [options.ownable=true] - Whether row-level $owner isolation applies (set false for global public dictionary entities).
  * @param {object}  [options.retention=null] - Optional terminal-state lifecycle retention config:
- *                                             { ttlDays = 30, terminalStates = ['DONE','EXPIRED','CANCELLED','COMPLETED','FAILED','DELETED'], stateField = 'status', coldArchive = true }
+ *                                             { ttlDays = 30, terminalStates = ['DONE','EXPIRED','CANCELLED','COMPLETED','FAILED','DELETED'], stateField = 'status', coldArchive = true, slimAfterDays, slimFields, slimMaxBytes = 65536 }
+ * @param {string}  [options.ownerField=null] - Optional static $owner field name so unscoped admin updates & compact slimming protect it from WAL suppression / payload compaction.
+ * @param {string[]} [options.walIgnoreFields=[]] - Declarative ephemeral/heartbeat fields (top-level or dot-path) that may change on update() without emitting a WAL row when no other field changed. System fields (id, status, createdAt), sensitiveFields, and ownerField/$owner are always protected.
+ * @param {boolean} [options.autoMigrateCursor=false] - Opt-in factory-only single-flight auto-migration in list({ cursor }) for unscoped internal callers when zCard < setCard (with 60s drift cooldown). Default false keeps fail-loud contract.
  */
-module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16, softDelete = false, storageType = 'string', sensitiveFields = [], searchFields = [], clientId = false, ownable = true, retention = null }) => {
+module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16, softDelete = false, storageType = 'string', sensitiveFields = [], searchFields = [], clientId = false, ownable = true, ownerField = null, retention = null, walIgnoreFields = [], autoMigrateCursor = false }) => {
     if (!redis) throw new Error('[EntityFactory] Redis client is required');
     if (!serviceName || !entityName) throw new Error('[EntityFactory] serviceName and entityName are required');
 
@@ -96,6 +176,48 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
         ? logger.createLogger(`${serviceName}:${entityName}`)
         : { warn: (...args) => console.warn(...args) };
     let lastSlowScanWarnAt = null;
+    let migrateInFlight = null;
+    let lastAutoMigrateAt = null;
+
+    const staticProtectedFields = [
+        ...(Array.isArray(sensitiveFields) ? sensitiveFields.filter((f) => typeof f === 'string' && f.trim()) : []),
+        ...(typeof ownerField === 'string' && ownerField.trim() ? [ownerField.trim()] : []),
+    ];
+    const { exact: walIgnoreExact, prefixes: walIgnorePrefixes } = compileWalIgnorePaths(walIgnoreFields, staticProtectedFields);
+    const shouldSkipUpdateWal = (before, next, activeOwnerField = null) => {
+        if (walIgnoreExact.size === 0) return false;
+        if (!before || !next || !isPlainObject(before) || !isPlainObject(next)) return false;
+        if (before.status !== next.status || before.id !== next.id || before.createdAt !== next.createdAt) {
+            return false;
+        }
+        const effectiveOwnerField = activeOwnerField || (typeof ownerField === 'string' && ownerField.trim() ? ownerField.trim() : null);
+        if (effectiveOwnerField && !canonicalDeepEqual(before[effectiveOwnerField], next[effectiveOwnerField], 0)) {
+            return false;
+        }
+        const hasNonIgnoredDiff = (a, b, currentPath, depth) => {
+            if (depth > MAX_DEEP_COMPARE_DEPTH) return true;
+            if (currentPath) {
+                if (currentPath === 'updatedAt') return false;
+                const dotIdx = currentPath.indexOf('.');
+                const rootSeg = dotIdx === -1 ? currentPath : currentPath.slice(0, dotIdx);
+                const isProtected = WAL_PROTECTED_FIELDS.has(rootSeg)
+                    || staticProtectedFields.includes(rootSeg)
+                    || (effectiveOwnerField && rootSeg === effectiveOwnerField);
+                if (!isProtected && walIgnoreExact.has(currentPath)) return false;
+            }
+            if (canonicalDeepEqual(a, b, depth)) return false;
+            if ((currentPath === '' || walIgnorePrefixes.has(currentPath)) && isPlainObject(a) && isPlainObject(b)) {
+                const keys = new Set([...definedKeys(a), ...definedKeys(b)]);
+                for (const k of keys) {
+                    const childPath = currentPath ? `${currentPath}.${k}` : k;
+                    if (hasNonIgnoredDiff(a[k], b[k], childPath, depth + 1)) return true;
+                }
+                return false;
+            }
+            return true;
+        };
+        return !hasNonIgnoredDiff(before, next, '', 0);
+    };
 
     // JSON-storage write helper. Only ever invoked on the useJson path (the non-atomic-WAL
     // fallback in update); string entities persist via optimisticUpdate, so this is JSON-only.
@@ -562,14 +684,15 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                 // 目前无并发 patch 热点);但【写 + 账本】已绑进同一个 MULTI。
                 const existing = await this.get({ id });
                 const updated = { ...existing, ...updates, updatedAt: clock.now() };
+                const skipWal = shouldSkipUpdateWal(existing, updated, _owner ? _owner.field : null);
                 if (canAtomicWal) {
                     const multi = redis.multi();
                     multi.json.set(key, '$', updated);
-                    walMulti(multi, 'update', key, existing, updated);
+                    if (!skipWal) walMulti(multi, 'update', key, existing, updated);
                     await multi.exec();
                 } else {
                     await writeData(key, updated);
-                    walFile('update', key, existing, updated);
+                    if (!skipWal) walFile('update', key, existing, updated);
                 }
                 return updated;
             }
@@ -578,6 +701,7 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
             // 账本 xAdd 经 onMulti 进同一个事务:CAS 重试时每轮用该轮真实 before/after 重建,
             // 只随最终成功的 EXEC 落地 → 账本链(本条 before === 上条 after)严格成立。
             let before = null;
+            const ownerField = _owner ? _owner.field : null;
             const updated = await optimisticUpdate(redis, key, (existing) => {
                 assertOwned(existing);
                 before = existing;
@@ -588,11 +712,19 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                     updatedAt: clock.now()
                 };
             }, canAtomicWal
-                ? { onMulti: (multi, { before: b, next }) => walMulti(multi, 'update', key, b, next) }
+                ? {
+                    onMulti: (multi, { before: b, next }) => {
+                        if (!shouldSkipUpdateWal(b, next, ownerField)) {
+                            walMulti(multi, 'update', key, b, next);
+                        }
+                    }
+                }
                 : {});
             if (updated === null) throw jsonrpc.NOT_FOUND(entityName);
 
-            if (!canAtomicWal) walFile('update', key, before, updated);
+            if (!canAtomicWal && !shouldSkipUpdateWal(before, updated, ownerField)) {
+                walFile('update', key, before, updated);
+            }
 
             return updated;
         },
@@ -969,16 +1101,49 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
          *      "load more" UX, not "page X of Y".
          */
         async _listByCursor({ cursor, limit = 50, status = STATUS_ACTIVE, includeDeleted = false, filter }) {
+            const scopedOwner = ownerScope();
             filter = ownerFilter(filter);   // 行隔离（经 list 进来已含，幂等）
             const indexKey = getIndexKey();
             const cursorIndexKey = getCursorIndexKey();
 
-            const [setCard, zCard] = await Promise.all([redis.sCard(indexKey), redis.zCard(cursorIndexKey)]);
+            let [setCard, zCard] = await Promise.all([redis.sCard(indexKey), redis.zCard(cursorIndexKey)]);
             if (zCard < setCard) {
-                throw jsonrpc.INVALID_PARAMS(
-                    `Cursor pagination not available for ${entityName}: sorted index not migrated yet ` +
-                    `(has ${zCard} of ${setCard} ids indexed). Run migrateCursorIndex() once for this entity, then retry.`
-                );
+                // Only factory-configured autoMigrateCursor AND unscoped internal/admin callers may
+                // self-heal the global cursor index — never allow $owner-scoped external tenants to
+                // trigger cross-tenant full-table scans.
+                if (!autoMigrateCursor || scopedOwner) {
+                    throw jsonrpc.INVALID_PARAMS(
+                        `Cursor pagination not available for ${entityName}: sorted index not migrated yet ` +
+                        `(has ${zCard} of ${setCard} ids indexed). Run migrateCursorIndex() once for this entity, then retry.`
+                    );
+                }
+                const nowMs = clock.now();
+                if (!migrateInFlight && lastAutoMigrateAt !== null && (nowMs - lastAutoMigrateAt) < AUTO_MIGRATE_COOLDOWN_MS) {
+                    throw jsonrpc.INVALID_PARAMS(
+                        `Cursor pagination not available for ${entityName}: index drift persisted after recent auto-migration ` +
+                        `(has ${zCard} of ${setCard} ids indexed). Check index integrity or retry after cooldown.`
+                    );
+                }
+                if (!migrateInFlight) {
+                    migrateInFlight = Promise.resolve()
+                        .then(() => this.migrateCursorIndex())
+                        .then((res) => {
+                            // Only arm cooldown after a completed migration; transient Redis errors stay retryable.
+                            lastAutoMigrateAt = clock.now();
+                            return res;
+                        })
+                        .finally(() => {
+                            migrateInFlight = null;
+                        });
+                }
+                await migrateInFlight;
+                [setCard, zCard] = await Promise.all([redis.sCard(indexKey), redis.zCard(cursorIndexKey)]);
+                if (zCard < setCard) {
+                    throw jsonrpc.INVALID_PARAMS(
+                        `Cursor pagination not available for ${entityName}: sorted index still incomplete after auto-migration ` +
+                        `(has ${zCard} of ${setCard} ids indexed).`
+                    );
+                }
             }
 
             let afterSeq = null;
@@ -1022,30 +1187,66 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
          * Not exposed as an RPC method by convention — call it from a maintenance script.
          */
         async migrateCursorIndex({ chunkSize = 2000 } = {}) {
+            const step = Math.max(1, Math.floor(Number(chunkSize)) || 2000);
             const indexKey = getIndexKey();
             const cursorIndexKey = getCursorIndexKey();
+            const seqKey = getCursorSeqKey();
             const ids = await redis.sMembers(indexKey); // SAFE: 一次性迁移脚本，非热路径
 
             if (ids.length === 0) {
-                await redis.set(getCursorSeqKey(), '0');
                 return { migrated: 0 };
             }
 
-            const keys = ids.map(id => getDataKey(id));
-            const items = await readManyData(keys);
-            // Oldest-first assignment (rank 1..N) — same comparator as the offset path's
-            // "newest-first" sort, just ascending, so rank order matches createdAt order.
-            const ranked = ids
-                .map((id, i) => ({ id, createdAt: items[i] ? items[i].createdAt : 0 }))
-                .sort((a, b) => toSortableMs(a.createdAt) - toSortableMs(b.createdAt));
-
-            for (let i = 0; i < ranked.length; i += chunkSize) {
-                const chunk = ranked.slice(i, i + chunkSize);
-                const multi = redis.multi();
-                chunk.forEach((r, j) => multi.zAdd(cursorIndexKey, { score: i + j + 1, value: r.id }));
-                await multi.exec();
+            // Identify ONLY ids not yet present in the cursor ZSET so existing scores are never
+            // rewritten and concurrent creates / deletes cannot collide or resurrect zombies.
+            const missingIds = [];
+            for (let i = 0; i < ids.length; i += DEFAULT_READ_CHUNK_SIZE) {
+                const slice = ids.slice(i, i + DEFAULT_READ_CHUNK_SIZE);
+                const scores = await Promise.all(slice.map((id) => redis.zScore(cursorIndexKey, id)));
+                for (let j = 0; j < slice.length; j += 1) {
+                    if (scores[j] === null || scores[j] === undefined) missingIds.push(slice[j]);
+                }
+                if (i + DEFAULT_READ_CHUNK_SIZE < ids.length) await yieldEventLoop();
             }
-            await redis.set(getCursorSeqKey(), String(ranked.length));
+
+            if (missingIds.length === 0) {
+                return { migrated: 0 };
+            }
+
+            const keys = missingIds.map((id) => getDataKey(id));
+            const items = await readManyData(keys);
+            // Oldest-first assignment — skip ids whose data key was concurrently deleted.
+            const ranked = [];
+            for (let i = 0; i < missingIds.length; i += 1) {
+                if (items[i] === null) continue;
+                ranked.push({ id: missingIds[i], createdAt: items[i].createdAt || 0 });
+            }
+            if (ranked.length === 0) {
+                return { migrated: 0 };
+            }
+            ranked.sort((a, b) => toSortableMs(a.createdAt) - toSortableMs(b.createdAt));
+
+            // Atomically reserve a strictly monotonic, non-overlapping sequence range via INCRBY
+            // (never resets SEQ backwards with SET, eliminating score collisions with live creates).
+            let firstSeq;
+            if (typeof redis.incrBy === 'function') {
+                const endSeq = await redis.incrBy(seqKey, ranked.length);
+                firstSeq = endSeq - ranked.length + 1;
+            } else {
+                const curSeq = Number(await redis.get(seqKey)) || 0;
+                firstSeq = curSeq + 1;
+                await redis.set(seqKey, String(curSeq + ranked.length));
+            }
+
+            for (let i = 0; i < ranked.length; i += step) {
+                const chunk = ranked.slice(i, i + step);
+                const multi = redis.multi();
+                chunk.forEach((r, j) => {
+                    multi.zAdd(cursorIndexKey, { score: firstSeq + i + j, value: r.id }, { NX: true });
+                });
+                await multi.exec();
+                if (i + step < ranked.length) await yieldEventLoop();
+            }
 
             return { migrated: ranked.length };
         },
@@ -1133,6 +1334,12 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
             terminalStates = undefined,
             stateField = undefined,
             coldArchive = undefined,
+            timeBudgetMs = null,
+            maxScan = null,
+            cursor = null,
+            slimAfterDays = undefined,
+            slimFields = undefined,
+            slimMaxBytes = undefined,
         } = {}) {
             const owner = ownerScope();
             if (owner) {
@@ -1144,10 +1351,8 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                 }
             }
             const retCfg = retention || {};
-            const effectiveTtlDays = ttlDays !== undefined ? Number(ttlDays) : (retCfg.ttlDays !== undefined ? Number(retCfg.ttlDays) : 30);
-            if (!Number.isFinite(effectiveTtlDays) || effectiveTtlDays < 0) {
-                throw jsonrpc.INVALID_PARAM('retention ttlDays must be a non-negative number');
-            }
+            const rawTtlDays = (ttlDays !== undefined && ttlDays !== null) ? ttlDays : (retCfg.ttlDays !== undefined && retCfg.ttlDays !== null ? retCfg.ttlDays : 30);
+            const effectiveTtlDays = parseStrictNumber(rawTtlDays, 'retention ttlDays', { allowZero: true });
             const effectiveStates = new Set(
                 Array.isArray(terminalStates)
                     ? terminalStates
@@ -1156,18 +1361,50 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                         : ['DONE', 'EXPIRED', 'CANCELLED', 'COMPLETED', 'FAILED', 'DELETED'])
             );
             const effectiveStateField = stateField || retCfg.stateField || 'status';
-            const shouldColdArchive = coldArchive !== undefined ? Boolean(coldArchive) : (retCfg.coldArchive !== false);
+            const shouldColdArchive = (coldArchive !== undefined && coldArchive !== null) ? Boolean(coldArchive) : (retCfg.coldArchive !== false);
+
+            let effectiveTimeBudgetMs = null;
+            if (timeBudgetMs !== null && timeBudgetMs !== undefined) {
+                effectiveTimeBudgetMs = parseStrictNumber(timeBudgetMs, 'compact timeBudgetMs', { allowZero: false });
+            }
+            let effectiveMaxScan = null;
+            if (maxScan !== null && maxScan !== undefined) {
+                effectiveMaxScan = parseStrictNumber(maxScan, 'compact maxScan', { allowZero: false, integer: true });
+            }
+            const rawBatchSize = (batchSize !== undefined && batchSize !== null) ? batchSize : 500;
+            const step = Math.min(
+                parseStrictNumber(rawBatchSize, 'compact batchSize', { allowZero: false, integer: true }),
+                MAX_COMPACT_BATCH_SIZE
+            );
+
+            const rawSlimAfter = (slimAfterDays !== undefined && slimAfterDays !== null) ? slimAfterDays : retCfg.slimAfterDays;
+            let effectiveSlimAfterDays = null;
+            if (rawSlimAfter !== undefined && rawSlimAfter !== null) {
+                effectiveSlimAfterDays = parseStrictNumber(rawSlimAfter, 'retention slimAfterDays', { allowZero: true });
+            }
+            const rawSlimMaxBytes = (slimMaxBytes !== undefined && slimMaxBytes !== null)
+                ? slimMaxBytes
+                : (retCfg.slimMaxBytes !== undefined && retCfg.slimMaxBytes !== null ? retCfg.slimMaxBytes : DEFAULT_SLIM_MAX_BYTES);
+            const effectiveSlimMaxBytes = parseStrictNumber(rawSlimMaxBytes, 'retention slimMaxBytes', { allowZero: true, integer: true });
+            const rawSlimFields = Array.isArray(slimFields)
+                ? slimFields
+                : (Array.isArray(retCfg.slimFields) ? retCfg.slimFields : []);
+            const slimProtected = new Set(['id', 'status', 'createdAt', 'updatedAt', effectiveStateField, ...staticProtectedFields]);
+            const effectiveSlimFields = rawSlimFields.filter((f) => (
+                typeof f === 'string' &&
+                f.trim() !== '' &&
+                !f.includes('.') &&
+                !FORBIDDEN_PATH_SEGS.has(f) &&
+                !slimProtected.has(f)
+            ));
+            const slimEnabled = effectiveSlimAfterDays !== null && effectiveSlimFields.length > 0;
 
             const indexKey = getIndexKey();
             const cursorIndexKey = getCursorIndexKey();
-            const ids = await redis.sMembers(indexKey); // SAFE: explicit off-peak maintenance method
-
-            if (!ids || ids.length === 0) {
-                return { scanned: 0, archived: 0, skippedActive: 0, dryRun: !!dryRun, archiveFile: null };
-            }
-
-            const now = clock.now();
+            const runStartedAt = clock.now();
+            const now = runStartedAt;
             const cutoffMs = now - effectiveTtlDays * 86400 * 1000;
+            const slimCutoffMs = slimEnabled ? (now - effectiveSlimAfterDays * 86400 * 1000) : null;
             const d = new Date(now);
             const ym = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
             const baseLogDir = archiveDir || process.env.LOG_DIR || path.join(process.cwd(), 'logs');
@@ -1178,87 +1415,316 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
 
             let scanned = 0;
             let archived = 0;
+            let slimmed = 0;
             let skippedActive = 0;
-            const step = Math.max(1, Number(batchSize) || 500);
+            let wroteArchive = false;
 
-            for (let start = 0; start < ids.length; start += step) {
-                const slice = ids.slice(start, start + step);
-                const rows = await readManyData(slice.map(getDataKey));
+            const findSlimCandidates = (row) => {
+                const hits = [];
+                for (const field of effectiveSlimFields) {
+                    if (!Object.prototype.hasOwnProperty.call(row, field)) continue;
+                    const val = row[field];
+                    if (val === null || val === undefined) continue;
+                    if (isPlainObject(val) && val._compacted === true) continue;
+                    const serialized = JSON.stringify(val);
+                    if (serialized === undefined) continue;
+                    const byteLen = Buffer.byteLength(serialized, 'utf8');
+                    if (byteLen > effectiveSlimMaxBytes) {
+                        hits.push({ field, originalBytes: byteLen });
+                    }
+                }
+                return hits;
+            };
+
+            const appendArchiveLines = (entries) => {
+                if (!shouldColdArchive || !archiveFilePath || entries.length === 0) return;
+                fs.mkdirSync(coldDir, { recursive: true });
+                const lines = entries.map(({ row, action }) => JSON.stringify({
+                    archivedAt: now,
+                    service: serviceName,
+                    entity: entityName,
+                    ...(action ? { action } : {}),
+                    record: sanitize(row),
+                })).join('\n') + '\n';
+                const fd = fs.openSync(archiveFilePath, 'a');
+                try {
+                    fs.writeFileSync(fd, lines, 'utf8');
+                    fs.fsyncSync(fd);
+                } finally {
+                    fs.closeSync(fd);
+                }
+                wroteArchive = true;
+            };
+
+            const rowTimestampOrNull = (row) => {
+                const upd = clock.toMsOr(row.updatedAt, null);
+                if (upd !== null) return upd;
+                return clock.toMsOr(row.createdAt, null);
+            };
+
+            const processSlice = async (slice) => {
+                if (!slice || slice.length === 0) return;
+                const validEntries = [];
+                for (const id of slice) {
+                    try {
+                        validEntries.push({ id, key: getDataKey(id) });
+                    } catch (_) {
+                        try { entityLog.warn(`[entity:compact] skipping malformed id in ${indexKey}: ${String(id).slice(0, 64)}`); } catch (__) {}
+                    }
+                }
+                if (validEntries.length === 0) return;
+                const rows = await readManyData(validEntries.map((e) => e.key));
                 const toEvict = [];
+                const toSlim = [];
 
-                for (let i = 0; i < slice.length; i++) {
-                    const id = slice[i];
+                for (let i = 0; i < validEntries.length; i++) {
+                    const { id, key } = validEntries[i];
                     const row = rows[i];
                     if (!row) continue;
-                    if (owner && !owner.matches(row[owner.field])) continue;
                     scanned++;
 
                     const stateVal = row[effectiveStateField];
-                    const rowTs = toSortableMs(row.updatedAt !== undefined ? row.updatedAt : row.createdAt);
-                    if (!effectiveStates.has(stateVal) || rowTs > cutoffMs) {
+                    const rowTs = rowTimestampOrNull(row);
+                    // Fail-closed: never evict or slim a record with missing/unparseable timestamps.
+                    if (!effectiveStates.has(stateVal) || rowTs === null) {
                         skippedActive++;
                         continue;
                     }
-                    toEvict.push({ id, key: getDataKey(id), row });
+                    if (rowTs <= cutoffMs) {
+                        toEvict.push({ id, key, row });
+                        continue;
+                    }
+                    if (slimEnabled && rowTs <= slimCutoffMs) {
+                        const hits = findSlimCandidates(row);
+                        if (hits.length > 0) {
+                            toSlim.push({ id, key, row, hits });
+                            continue;
+                        }
+                    }
+                    skippedActive++;
                 }
 
-                if (toEvict.length === 0) continue;
+                if (toEvict.length === 0 && toSlim.length === 0) return;
 
                 if (dryRun) {
                     archived += toEvict.length;
-                    continue;
+                    slimmed += toSlim.length;
+                    return;
                 }
 
-                // 1. Durable cold archive write + fsync BEFORE any Redis key deletion
-                if (shouldColdArchive && archiveFilePath) {
-                    fs.mkdirSync(coldDir, { recursive: true });
-                    const lines = toEvict.map(({ row }) => JSON.stringify({
-                        archivedAt: now,
-                        service: serviceName,
-                        entity: entityName,
-                        record: sanitize(row),
-                    })).join('\n') + '\n';
-                    const fd = fs.openSync(archiveFilePath, 'a');
+                // 1. Durable cold archive write + fsync BEFORE any Redis deletion for toEvict
+                if (shouldColdArchive && archiveFilePath && toEvict.length > 0) {
+                    appendArchiveLines(toEvict.map(({ row }) => ({ row })));
+                }
+
+                // 2. Atomic eviction of > ttlDays terminal records (data + SET + ZSET)
+                if (toEvict.length > 0) {
+                    if (typeof redis.multi === 'function') {
+                        const multi = redis.multi();
+                        for (const { id, key, row } of toEvict) {
+                            multi.del(key);
+                            multi.sRem(indexKey, id);
+                            multi.zRem(cursorIndexKey, id);
+                            if (canAtomicWal) walMulti(multi, 'compact', key, row, null);
+                        }
+                        await multi.exec();
+                        if (!canAtomicWal) {
+                            for (const { key, row } of toEvict) walFile('compact', key, row, null);
+                        }
+                    } else {
+                        for (const { id, key, row } of toEvict) {
+                            await redis.del(key);
+                            await redis.sRem(indexKey, id);
+                            if (typeof redis.zRem === 'function') await redis.zRem(cursorIndexKey, id);
+                            walFile('compact', key, row, null);
+                        }
+                    }
+                    archived += toEvict.length;
+                }
+
+                // 3. CAS payload slimming for slimAfterDays..ttlDays terminal records.
+                // Preserves original updatedAt so final ttlDays eviction window does not drift.
+                // Verifies live slimmed fields match the archived snapshot before committing so a
+                // concurrent payload update can never be slimmed without first being archived.
+                for (const { key, row: archivedRow, hits: initialHits } of toSlim) {
+                    const expectedFields = new Set(initialHits.map((h) => h.field));
+                    let archivedThisRow = false;
+                    let beforeSnap = null;
+                    const mutateSlim = (current) => {
+                        if (!current) throw new SlimSkipSignal();
+                        const curState = current[effectiveStateField];
+                        const curTs = rowTimestampOrNull(current);
+                        if (!effectiveStates.has(curState) || curTs === null || curTs > slimCutoffMs || curTs <= cutoffMs) {
+                            throw new SlimSkipSignal();
+                        }
+                        const hits = findSlimCandidates(current);
+                        if (hits.length === 0) throw new SlimSkipSignal();
+                        // Ensure every field we are about to slim matches the exact snapshot archived
+                        // (prevents silently discarding a concurrent payload mutation).
+                        for (const { field } of hits) {
+                            if (!expectedFields.has(field) || !canonicalDeepEqual(current[field], archivedRow[field], 0)) {
+                                throw new SlimSkipSignal();
+                            }
+                        }
+                        // Archive once right before the first valid CAS commit attempt for this record
+                        if (shouldColdArchive && archiveFilePath && !archivedThisRow) {
+                            appendArchiveLines([{ row: current, action: 'slim' }]);
+                            archivedThisRow = true;
+                        }
+                        beforeSnap = current;
+                        const next = { ...current };
+                        for (const { field, originalBytes } of hits) {
+                            next[field] = {
+                                _compacted: true,
+                                compactedAt: now,
+                                originalBytes,
+                            };
+                        }
+                        return next;
+                    };
+
                     try {
-                        fs.writeFileSync(fd, lines, 'utf8');
-                        fs.fsyncSync(fd);
-                    } finally {
-                        fs.closeSync(fd);
+                        const updater = useJson ? optimisticJsonUpdate : optimisticUpdate;
+                        const updatedRow = await updater(
+                            redis,
+                            key,
+                            mutateSlim,
+                            canAtomicWal
+                                ? { onMulti: (multi, { before: b, next }) => walMulti(multi, 'slim', key, b, next) }
+                                : {}
+                        );
+                        if (updatedRow !== null) {
+                            if (!canAtomicWal) walFile('slim', key, beforeSnap, updatedRow);
+                            slimmed++;
+                        }
+                    } catch (e) {
+                        if (e && e.isSlimSkip) continue;
+                        throw e;
                     }
                 }
+            };
 
-                // 2. Atomic eviction of data key + SET index + ZSET cursor index
-                if (typeof redis.multi === 'function') {
-                    const multi = redis.multi();
-                    for (const { id, key, row } of toEvict) {
-                        multi.del(key);
-                        multi.sRem(indexKey, id);
-                        multi.zRem(cursorIndexKey, id);
-                        if (canAtomicWal) walMulti(multi, 'compact', key, row, null);
+            const budgetedMode = (cursor !== null && cursor !== undefined) || effectiveTimeBudgetMs !== null || effectiveMaxScan !== null;
+            let hasMore = false;
+            let nextCursor = null;
+
+            if (budgetedMode && typeof redis.sScan === 'function') {
+                let scanCursor = (cursor === null || cursor === undefined || cursor === '') ? '0' : String(cursor);
+                if (!/^\d{1,20}$/.test(scanCursor) || BigInt(scanCursor) > 18446744073709551615n) {
+                    throw jsonrpc.INVALID_PARAM(`Invalid compact cursor: ${cursor}`);
+                }
+                const seenInRun = new Set();
+                const seenCursors = new Set([scanCursor]);
+                let processedIds = 0;
+
+                while (true) {
+                    const remainingBudget = effectiveMaxScan !== null ? Math.max(1, effectiveMaxScan - processedIds) : step;
+                    const scanCount = Math.min(step, remainingBudget);
+                    const reply = await redis.sScan(indexKey, scanCursor, { COUNT: scanCount });
+                    const rawMembers = Array.isArray(reply && reply.members) ? reply.members : [];
+                    const nextScanCursor = String(reply && reply.cursor !== undefined ? reply.cursor : '0');
+
+                    const freshSlice = [];
+                    for (const id of rawMembers) {
+                        if (seenInRun.has(id)) continue;
+                        seenInRun.add(id);
+                        freshSlice.push(id);
                     }
-                    await multi.exec();
-                    if (!canAtomicWal) {
-                        for (const { key, row } of toEvict) walFile('compact', key, row, null);
+                    processedIds += freshSlice.length;
+                    await processSlice(freshSlice);
+
+                    scanCursor = nextScanCursor;
+                    if (scanCursor === '0') {
+                        hasMore = false;
+                        nextCursor = null;
+                        break;
                     }
-                } else {
-                    for (const { id, key, row } of toEvict) {
-                        await redis.del(key);
-                        await redis.sRem(indexKey, id);
-                        if (typeof redis.zRem === 'function') await redis.zRem(cursorIndexKey, id);
-                        walFile('compact', key, row, null);
+                    // Guard against stagnant/repeating non-zero cursors spinning indefinitely
+                    if (seenCursors.has(scanCursor)) {
+                        hasMore = true;
+                        nextCursor = scanCursor;
+                        break;
+                    }
+                    seenCursors.add(scanCursor);
+                    const hitMaxScan = effectiveMaxScan !== null && processedIds >= effectiveMaxScan;
+                    const hitTimeBudget = effectiveTimeBudgetMs !== null && (clock.now() - runStartedAt) >= effectiveTimeBudgetMs;
+                    if (hitMaxScan || hitTimeBudget) {
+                        hasMore = true;
+                        nextCursor = scanCursor;
+                        break;
+                    }
+                    await yieldEventLoop();
+                }
+            } else {
+                const ids = await redis.sMembers(indexKey); // SAFE: explicit off-peak maintenance method
+                if (!ids || ids.length === 0) {
+                    return {
+                        scanned: 0,
+                        archived: 0,
+                        evicted: 0,
+                        slimmed: 0,
+                        skippedActive: 0,
+                        dryRun: !!dryRun,
+                        hasMore: false,
+                        nextCursor: null,
+                        archiveFile: null,
+                        archivedFile: null,
+                    };
+                }
+                const orderedIds = budgetedMode ? [...ids].sort() : ids;
+                let startOffset = 0;
+                if (budgetedMode && cursor !== null && cursor !== undefined && cursor !== '') {
+                    const cursorStr = String(cursor);
+                    // Keyset cursor ("id:<lastProcessedId>") stays immune to sRem index shifting
+                    // when earlier rounds evict records from the SET.
+                    if (cursorStr.startsWith('id:')) {
+                        const lastId = cursorStr.slice(3);
+                        startOffset = orderedIds.findIndex((x) => x > lastId);
+                        if (startOffset === -1) startOffset = orderedIds.length;
+                    } else {
+                        const parsedOffset = Number(cursorStr);
+                        if (!Number.isInteger(parsedOffset) || parsedOffset < 0) {
+                            throw jsonrpc.INVALID_PARAM(`Invalid compact cursor: ${cursor}`);
+                        }
+                        startOffset = parsedOffset;
                     }
                 }
+                let processedIds = 0;
+                for (let start = startOffset; start < orderedIds.length; start += step) {
+                    const end = effectiveMaxScan !== null
+                        ? Math.min(orderedIds.length, start + step, startOffset + effectiveMaxScan)
+                        : Math.min(orderedIds.length, start + step);
+                    const slice = orderedIds.slice(start, end);
+                    processedIds += slice.length;
+                    await processSlice(slice);
 
-                archived += toEvict.length;
+                    const nextPos = end;
+                    if (nextPos >= orderedIds.length) {
+                        hasMore = false;
+                        nextCursor = null;
+                        break;
+                    }
+                    const hitMaxScan = effectiveMaxScan !== null && processedIds >= effectiveMaxScan;
+                    const hitTimeBudget = effectiveTimeBudgetMs !== null && (clock.now() - runStartedAt) >= effectiveTimeBudgetMs;
+                    if (hitMaxScan || hitTimeBudget) {
+                        hasMore = true;
+                        nextCursor = `id:${slice[slice.length - 1]}`;
+                        break;
+                    }
+                    await yieldEventLoop();
+                }
             }
 
-            const archivePathOut = archived > 0 && shouldColdArchive ? archiveFilePath : null;
+            const archivePathOut = wroteArchive && shouldColdArchive ? archiveFilePath : null;
             return {
                 scanned,
                 archived,
                 evicted: dryRun ? 0 : archived,
+                slimmed,
                 skippedActive,
                 dryRun: !!dryRun,
+                hasMore,
+                nextCursor,
                 archiveFile: archivePathOut,
                 archivedFile: archivePathOut,
             };

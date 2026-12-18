@@ -306,5 +306,86 @@ describe('P1-9 — $owner-scoped external passport isolation (shared bot)', () =
         expect((await asset.list({}, EXT_BOB)).items.map(i => i.id)).toEqual([aPub.id]);
         expect((await asset.list({}, EXT_ALICE)).total).toBe(3);
     });
+
+    test('unscoped system.* service bot sees all assets in list() (migrated), while $owner-scoped system.* stays isolated', async () => {
+        const redis = makeFakeRedis();
+        const asset = createAssetLogic(redis, testConfig, makeFakeStore());
+        const SYS_BOT = { user: 'system.steward', permit: 'user' };
+
+        await asset.upload({ file: b64('a-priv'), visibility: 'private' }, ALICE);
+        await asset.upload({ file: b64('a-int'), visibility: 'internal' }, ALICE);
+        await asset.upload({ file: b64('b-priv'), visibility: 'private' }, BOB);
+        await asset.upload({ file: b64('ext-priv'), visibility: 'private' }, EXT_ALICE);
+
+        await redis.set(testConfig.redis.assetVisibilityIndexReadyKey, '1');
+
+        const asSysBot = await asset.list({}, SYS_BOT);
+        expect(asSysBot.total).toBe(4);
+        expect(asSysBot.items).toHaveLength(4);
+
+        const asExtBob = await asset.list({}, EXT_BOB);
+        expect(asExtBob.total).toBe(0);
+        expect(asExtBob.items).toHaveLength(0);
+    });
+
+    test('B-P0-1: multi-value $owner.values and empty $owner fail closed (never treated as unscoped system bot or admin)', async () => {
+        const redis = makeFakeRedis();
+        const asset = createAssetLogic(redis, testConfig, makeFakeStore());
+
+        const MULTI_BOT_B12 = { user: 'system.portal-bot', permit: 'user', owner: { field: 'branchId', values: ['B01', 'B02'] } };
+        const EMPTY_OWNER_BOT = { user: 'system.portal-bot', permit: 'admin', owner: { field: 'branchId', values: [] } };
+        const B01_USER = { user: 'system.portal-bot', permit: 'user', owner: { field: 'branchId', value: 'B01' } };
+
+        const alicePriv = await asset.upload({ file: b64('alice-secret'), visibility: 'private' }, ALICE);
+        const aliceInt  = await asset.upload({ file: b64('alice-internal'), visibility: 'internal' }, ALICE);
+        const alicePub  = await asset.upload({ file: b64('alice-pub'), visibility: 'public' }, ALICE);
+        const b01Priv   = await asset.upload({ file: b64('b01-secret'), visibility: 'private' }, B01_USER);
+
+        await redis.set(testConfig.redis.assetVisibilityIndexReadyKey, '1');
+
+        // Multi-value $owner shared bot: sees public + B01/B02 own assets, NEVER Alice's private/internal
+        const listMulti = await asset.list({}, MULTI_BOT_B12);
+        expect(listMulti.items.map((i) => i.id).sort()).toEqual([alicePub.id, b01Priv.id].sort());
+        await expect(asset.get({ id: alicePriv.id }, MULTI_BOT_B12)).rejects.toMatchObject({ code: -32005 });
+        await expect(asset.get({ id: aliceInt.id }, MULTI_BOT_B12)).rejects.toMatchObject({ code: -32005 });
+        await expect(asset.delete({ id: alicePriv.id }, MULTI_BOT_B12)).rejects.toMatchObject({ code: -32005 });
+        await expect(asset.reap({}, MULTI_BOT_B12)).rejects.toMatchObject({ code: -32003 });
+        await expect(asset.upload({ file: b64('spoof'), onBehalfOf: 'uid-alice' }, MULTI_BOT_B12))
+            .rejects.toMatchObject({ code: -32005 });
+        // Can read/delete its permitted B01 asset
+        await expect(asset.get({ id: b01Priv.id }, MULTI_BOT_B12)).resolves.toMatchObject({ id: b01Priv.id });
+
+        // Empty $owner values (even with permit:'admin') MUST fail closed!
+        const listEmpty = await asset.list({}, EMPTY_OWNER_BOT);
+        expect(listEmpty.items.map((i) => i.id)).toEqual([alicePub.id]);
+        await expect(asset.get({ id: alicePriv.id }, EMPTY_OWNER_BOT)).rejects.toMatchObject({ code: -32005 });
+        await expect(asset.reap({}, EMPTY_OWNER_BOT)).rejects.toMatchObject({ code: -32003 });
+        await expect(asset.upload({ file: b64('nope') }, EMPTY_OWNER_BOT)).rejects.toMatchObject({ code: -32005 });
+    });
+
+    test('B-P2-1 & B-P2-2: list() fast path filters expired assets; bare "system." is not a system bot', async () => {
+        const clock = require('../../../library/clock');
+        let now = 1_750_000_000_000;
+        const spy = jest.spyOn(clock, 'now').mockImplementation(() => now);
+        try {
+            const redis = makeFakeRedis();
+            const asset = createAssetLogic(redis, testConfig, makeFakeStore());
+            const SYS_BOT = { user: 'system.steward', permit: 'user' };
+            const BARE_SYS = { user: 'system.', permit: 'user' };
+
+            const live = await asset.upload({ file: b64('live'), visibility: 'private' }, ALICE);
+            await asset.upload({ file: b64('temp'), visibility: 'private', ttlSec: 10 }, ALICE);
+            await redis.set(testConfig.redis.assetVisibilityIndexReadyKey, '1');
+
+            now += 20_000; // expire the 10s asset
+            const listed = await asset.list({}, SYS_BOT);
+            expect(listed.items.map((i) => i.id)).toEqual([live.id]);
+
+            // Bare "system." must not get system bot privilege
+            await expect(asset.get({ id: live.id }, BARE_SYS)).rejects.toMatchObject({ code: -32005 });
+        } finally {
+            spy.mockRestore();
+        }
+    });
 });
 

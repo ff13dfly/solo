@@ -80,6 +80,7 @@ module.exports = {
         '<rootDir>/library/tests/entity-owner-scope.test.js',
         '<rootDir>/library/tests/entity-cursor-pagination.test.js',
         '<rootDir>/library/tests/entity-chunked-slowscan.test.js',
+        '<rootDir>/library/tests/entity-wal-ignore-and-compact.test.js',
         '<rootDir>/library/tests/entity-bulk-write.test.js',
         '<rootDir>/library/tests/pagination.test.js',
         '<rootDir>/library/tests/ports.test.js',
@@ -192,5 +193,6 @@ module.exports = {
         '<rootDir>/tests/unit/agent-fulfillment-metering.test.js',
         '<rootDir>/tests/unit/security-run2-v137.test.js',
         '<rootDir>/tests/unit/agent-image-generation-hybrid.test.js',
+        '<rootDir>/tests/unit/wal-rotate.test.js',
     ],
 };
