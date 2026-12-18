@@ -13,6 +13,30 @@ SOLO 各发布版本的变更记录。**消费者升级前读这个。**
 
 ---
 
+## [v1.4.3] — 2026-12-18
+
+### 🟢 `entity` 探活免写 WAL（`walIgnoreFields`）与冷热二阶段 `compact`、大集合分片/慢扫描与断连中止防护、履约不确定超时脱敏与归属加固、`storage.asset.list` 服务 Bot 权限对称与 `$owner.values` 隔离收口、`wal-rotate.sh` 跨时区与冷归档加固（`../feedback/done/2026-12-11-peer-timeout-token-and-entity-slow-scan.md`、`../feedback/done/2026-12-18-solo-v1.4.3-wal-compaction-and-storage-feedback.md`）
+
+- **`api/library/entity.js` & `api/library/optimistic.js`：声明式探活免写 WAL、分轮/二阶段瘦身 `compact()`、大集合分片防饥饿与 `_listByCursor` opt-in 自愈**：
+  - **`walIgnoreFields`（默认 `[]`）**：支持顶层字段与点路径（如 `['lastSeenAt', 'os', 'hardware', 'capabilities.siteHealth.lastTabAt']`）。`update()` 在构造 `(before, next)` 后做规范深比较（排除 `updatedAt`），仅当实质变更全部命中白名单时跳过 `walMulti`/`walFile` 而 Redis 仍原子写入；`id`、`status`、`createdAt`、`sensitiveFields` 与 `ownerField`/`$owner` 字段受硬保护永不可跳过。同步修复 `optimisticUpdate` / `optimisticJsonUpdate` 在无 `watch`/`duplicate` 降级客户端下的 `onMulti`/`xAdd` WAL 完整性。
+  - **`compact()` 分轮预算与二阶段热查询期瘦身**：批次间补齐 `yieldEventLoop()`，新增 `timeBudgetMs` / `maxScan` / `cursor`（优先 Redis `sScan` + uint64 游标与停滞游标熔断，无 `sScan` 走抗 `sRem` 移位的 `id:` keyset 游标）返回 `{ hasMore, nextCursor }`；新增二阶段热期大载荷瘦身（`slimAfterDays` / `slimFields` / `slimMaxBytes`），严格参数校验（`null` 回退默认、时间戳缺失 fail-closed），CAS 重检终态并核对并发未篡改载荷后先落盘冷归档（`action: 'slim'`）再原地替换 `{ _compacted: true, compactedAt, originalBytes }`，严格保留原 `updatedAt` 不漂移 `ttlDays`。
+  - **大集合读取分片、慢扫描告警与 `_listByCursor` opt-in 自愈**：`readManyData` / `multiGet` 默认按 500 条分片并在批间让出事件循环，legacy `list()` 扫描 `>= 2000` 条记录时每 60s 限频输出 `[entity:slow-scan]` 告警；`list({ cursor })` 默认保持 fail-loud 契约，新增工厂级 opt-in `autoMigrateCursor: true`（仅对非 `$owner` 内部/管理调用生效、带单飞锁与 60s 漂移冷却），`migrateCursorIndex()` 改为仅补漏缺失 ID 并用 `INCRBY` + `ZADD NX` 消除并发 `SEQ` 倒退与僵尸复活。
+- **`api/apps/storage/logic/asset.js`：`storage.asset.list` 服务 Bot 权限对称性与多值 `$owner.values` 隔离修复**：
+  - `list()` 快速通道对齐 `isAdmin || isSystemBot(ctx)` 并过滤已过期资产（`!isExpired(v)`），使内部非受限 `system.*` 服务 Bot 在 `list`/`get`/`resolve`/`delete`/`reap` 权限完全一致；
+  - `run-2` 深审同步收口 `isScopedExternal(ctx)` 对多值 `$owner.values` 与空 `$owner` 的 fail-closed 隔离、`isSystemBot` 拒绝裸 `'system.'` 及 `effectiveUser` 过滤 `'anonymous'`/`'guest'`。
+- **`api/apps/fulfillment/logic/instance.js`、`api/library/auth.js`、`api/autocheck/`：履约不确定超时加固、断连请求中止与大实体分页静态检查**：
+  - 收紧 `peer_rpc_with_callback` 不确定超时判定白名单与前置连接/TLS/鉴权错误区分，对保留在途 `flcb_` 回调标定 `dispatchAmbiguous: true`，对对端错误消息与端点统一脱敏，拦截 `onError.event: 'suspend'` 注入保留 `reasonCode` 并加 `curTid === transitionId` 乐观元数据锁；
+  - `library/auth.js` 入口短路已断连客户端并挂载 `req.signal`（`AbortController`）与对称事件清理；
+  - `autocheck` 新增规则 6（`⚠️ [分页]` 非阻塞告警），提醒配置了 `retention` 或 `>= 100KB` 大载荷参数的 `EntityFactory` 实体在 `*.list` 声明 `cursor`。
+- **`deploy/wal-rotate.sh`（同步 `deploy/scaffold/wal-rotate.sh`）**：
+  - 同时保护本地与 UTC 当天（WAL `.log`/`.index`）及当月（`logs/archive/*.jsonl`，加 `-mmin +10` 临界保护）；
+  - 新增 `compress_file_safe`（单文件报错不因 `set -e` 中止、先写临时文件校验、已有 `.gz` 以 RFC 1952 多成员安全合并绝不覆写丢审计）；
+  - 新增可选 `--purge-days <N>`（默认 `0` 永不删除）、`find -H` 兼容软链目录、`--dest` 重叠防自删校验、`-print0` 文件名安全与含空格挂载点 `df -Pk` 解析。
+
+下游 action：无。全部改动向后兼容；消费项目执行 `bash ../solo/deploy/scaffold/upgrade.sh .` 即可一键升至 `v1.4.3` 获取新版 `solo.v1.4.3.js`、`deploy/wal-rotate.sh` 与脚手架文档更新。
+
+---
+
 ## [v1.4.2] — 2026-12-17
 
 ### 🟢 `local-oss` HTTP 缓存头/`304` 协商、有界磁盘缩略图缓存与透明 PNG/链式格式支持、履约跨箱派发不确定超时保留回调令牌及 `run-2` 安全深审收口（`../feedback/done/2026-12-17-local-oss-image-process-cache-and-alpha.md`）
