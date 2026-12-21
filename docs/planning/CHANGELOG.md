@@ -13,6 +13,21 @@ SOLO 各发布版本的变更记录。**消费者升级前读这个。**
 
 ---
 
+## [v1.4.4] — 2026-12-21
+
+### 🟢 `core/agent` `GeminiProvider` 全路径统一支持 `GEMINI_BASE_URL`、URL 严格规范化与 `getEmbedding` 模型校验及错误脱敏加固（`../feedback/done/2026-12-20-gemini-provider-base-url-bug.md`）
+
+- **`api/core/agent/lib/geminiImageClient.js`：统一 `GEMINI_BASE_URL` 解析与安全校验**：
+  - 新增并导出 `normalizeGeminiBaseUrl` 与 `resolveGeminiBaseUrl`（优先级：显式参数 > `config.geminiBaseUrl` > `process.env.GEMINI_BASE_URL`），自动裁剪末尾 `/` 并输出规范化 `${parsed.origin}${cleanPath}`（避免 `@google/generative-ai` 拼出 `//v1beta`）；
+  - 拒绝非 `http:`/`https:` 协议、控制字符、`?`/`#`/`\` 与嵌入凭据且报错零回显原始配置；`callGeminiGenerateContent` 改为经 `resolveGeminiBaseUrl` 兜底解析并以 `parsedTarget.protocol === 'https:'` 判定出站 CONNECT 代理。
+- **`api/core/agent/providers/gemini.js`、`api/core/agent/config.js`、`api/core/agent/.env.example`**：
+  - 新增 `_getModel(modelParams, requestOptions)` 覆盖 `GeminiProvider` 全部 **15 处** `getGenerativeModel` 调用（含清除 `suggestCategoryAttrs` 内重复实例化与保留 `getEmbedding` 的 `{ apiVersion: 'v1beta' }`），彻底修复配置私有中继 `GEMINI_BASE_URL` 时 `agent.image.parse` / `agent.chat` / `agent.decide` 等接口仍直连 `generativelanguage.googleapis.com` 超时的问题；
+  - `getEmbedding` 同步收敛走 `_resolveModel`（`stripGeminiPrefix` + 合法模型 ID 白名单），封堵 `gemini/` 前缀 404 及模型名路径穿越/query 注入；上游 SDK 报错自动将自定义 `GEMINI_BASE_URL` 脱敏为 `[GEMINI_BASE_URL]`；`config.js` 显式导出 `geminiBaseUrl` 并补齐 `.env.example`；新增纯内存回归测试 `api/core/agent/tests/gemini-base-url.test.js` 纳入 CI 白名单。
+
+下游 action：无。全部改动向后兼容；消费项目执行 `bash ../solo/deploy/scaffold/upgrade.sh .` 即可一键升至 `v1.4.4` 获取新版 `solo.v1.4.4.js` 与前端发布包。
+
+---
+
 ## [v1.4.3] — 2026-12-18
 
 ### 🟢 `entity` 探活免写 WAL（`walIgnoreFields`）与冷热二阶段 `compact`、大集合分片/慢扫描与断连中止防护、履约不确定超时脱敏与归属加固、`storage.asset.list` 服务 Bot 权限对称与 `$owner.values` 隔离收口、`wal-rotate.sh` 跨时区与冷归档加固（`../feedback/done/2026-12-11-peer-timeout-token-and-entity-slow-scan.md`、`../feedback/done/2026-12-18-solo-v1.4.3-wal-compaction-and-storage-feedback.md`）
