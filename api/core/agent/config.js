@@ -40,6 +40,7 @@ module.exports = {
     debug: process.env.DEBUG === 'true',
     provider: process.env.AI_PROVIDER || 'qwen',
     geminiApiKey: process.env.GEMINI_API_KEY,
+    geminiBaseUrl: process.env.GEMINI_BASE_URL || '',
     openaiApiKey: process.env.OPENAI_API_KEY,
     openaiBaseUrl: process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1', // RESERVED: for non-standard endpoints
     openaiJsonMode: process.env.OPENAI_JSON_MODE !== 'false',

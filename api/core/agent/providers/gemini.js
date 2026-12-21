@@ -1,7 +1,7 @@
 const { GoogleGenerativeAI } = require("@google/generative-ai");
 const { createLogger } = require('../../../library/logger');
 const tokenLogger = require('../lib/tokenLogger');
-const { stripGeminiPrefix, runGeminiImageGeneration } = require('../lib/geminiImageClient');
+const { stripGeminiPrefix, resolveGeminiBaseUrl, runGeminiImageGeneration } = require('../lib/geminiImageClient');
 const logger = createLogger('agent');
 
 /**
@@ -11,13 +11,41 @@ const logger = createLogger('agent');
  */
 class GeminiProvider {
     // --- INITIALIZATION ---
-    constructor(config) {
-        this.config = config;
-        this.genAI = new GoogleGenerativeAI(config.geminiApiKey);
+    constructor(config = {}) {
+        this.config = config || {};
+        this.genAI = new GoogleGenerativeAI(this.config.geminiApiKey);
     }
 
     _resolveModel(model, fallback = 'gemini-2.5-flash') {
         return stripGeminiPrefix(model, fallback);
+    }
+
+    _getModel(modelParams, requestOptions = {}) {
+        const reqOpts = requestOptions && typeof requestOptions === 'object' ? { ...requestOptions } : {};
+        const baseUrl = resolveGeminiBaseUrl(this.config, reqOpts.baseUrl);
+        if (baseUrl) {
+            reqOpts.baseUrl = baseUrl;
+        } else {
+            delete reqOpts.baseUrl;
+        }
+        return this.genAI.getGenerativeModel(
+            modelParams,
+            Object.keys(reqOpts).length > 0 ? reqOpts : undefined
+        );
+    }
+
+    _sanitizeError(error) {
+        if (!error || typeof error.message !== 'string') return error;
+        let baseUrl = '';
+        try {
+            baseUrl = resolveGeminiBaseUrl(this.config);
+        } catch (_) {
+            return error;
+        }
+        if (baseUrl && error.message.includes(baseUrl)) {
+            error.message = error.message.split(baseUrl).join('[GEMINI_BASE_URL]');
+        }
+        return error;
     }
 
     // --- MULTIMODAL CAPABILITIES ---
@@ -28,7 +56,7 @@ class GeminiProvider {
         const imagesToProcess = images || (legacyImages ? [legacyImages] : []);
 
         try {
-            const genModel = this.genAI.getGenerativeModel({ model: targetModel });
+            const genModel = this._getModel({ model: targetModel });
             const PromptBuilder = require('../logic/prompt');
             const lang = this.config.language || 'zh';
             const prompt = PromptBuilder.buildProductExtraction(lang, schema, meta);
@@ -72,6 +100,7 @@ class GeminiProvider {
             };
 
         } catch (error) {
+            this._sanitizeError(error);
             logger.error('[Gemini] Product Extraction Error:', error);
             throw error;
         }
@@ -82,7 +111,7 @@ class GeminiProvider {
         const targetModel = this._resolveModel(model, "gemini-2.5-flash");
         try {
             // Use specified model or default to gemini-2.5-flash
-            const genModel = this.genAI.getGenerativeModel({ model: targetModel });
+            const genModel = this._getModel({ model: targetModel });
 
             // image is expected to be base64 string
             // Remove header if present (data:image/jpeg;base64,)
@@ -138,6 +167,7 @@ class GeminiProvider {
             };
 
         } catch (error) {
+            this._sanitizeError(error);
             logger.error('[Gemini] Image Error:', error);
             throw error;
         }
@@ -147,7 +177,7 @@ class GeminiProvider {
         logger.info('[Gemini] Transcribing Audio...');
         const targetModel = this._resolveModel(model, "gemini-2.5-flash");
         try {
-            const genModel = this.genAI.getGenerativeModel({ model: targetModel });
+            const genModel = this._getModel({ model: targetModel });
 
             const base64Data = audio.replace(/^data:audio\/\w+;base64,/, "");
             const audioPart = {
@@ -185,6 +215,7 @@ class GeminiProvider {
             };
 
         } catch (error) {
+            this._sanitizeError(error);
             logger.error('[Gemini] Audio Error:', error);
             throw error;
         }
@@ -196,7 +227,7 @@ class GeminiProvider {
         logger.info('[Gemini] Parsing Text...');
         const targetModel = this._resolveModel(model, "gemini-2.5-flash");
         try {
-            const genModel = this.genAI.getGenerativeModel({ model: targetModel });
+            const genModel = this._getModel({ model: targetModel });
 
             const prompt = `
                 Analyze the following text and extract information according to this schema:
@@ -225,6 +256,7 @@ class GeminiProvider {
             throw new Error("Failed to parse JSON response");
 
         } catch (error) {
+            this._sanitizeError(error);
             logger.error('[Gemini] Text Error:', error);
             throw error;
         }
@@ -246,7 +278,7 @@ class GeminiProvider {
         const PromptBuilder = require('../logic/prompt');
         const prompt = PromptBuilder.buildDecide({ instruction, context, choices, schema });
         try {
-            const genModel = this.genAI.getGenerativeModel({
+            const genModel = this._getModel({
                 model: targetModel,
                 generationConfig: { responseMimeType: 'application/json', temperature: 0 },
             });
@@ -259,6 +291,7 @@ class GeminiProvider {
             const data = JSON.parse(match ? match[0] : text);
             return { success: true, data, metadata: { provider: 'gemini', model: targetModel } };
         } catch (error) {
+            this._sanitizeError(error);
             logger.error('[Gemini] Decide Error:', error.message);
             return { success: false, error: error.message, metadata: { provider: 'gemini', model: targetModel } };
         }
@@ -280,7 +313,7 @@ class GeminiProvider {
 
         let step1Res;
         try {
-            const genModel = this.genAI.getGenerativeModel({ model: targetModel });
+            const genModel = this._getModel({ model: targetModel });
             step1Res = await genModel.generateContent(prompt1);
         } catch (e) {
             logger.error('[Gemini] Step 1 Failed:', e);
@@ -309,7 +342,7 @@ class GeminiProvider {
 
         let step2Res;
         try {
-            const genModel = this.genAI.getGenerativeModel({ model: targetModel });
+            const genModel = this._getModel({ model: targetModel });
             step2Res = await genModel.generateContent(prompt2);
         } catch (e) {
             logger.error('[Gemini] Step 2 Failed:', e);
@@ -405,8 +438,6 @@ Rules:
         const PromptBuilder = require('../logic/prompt');
 
         try {
-            const genModel = this.genAI.getGenerativeModel({ model: targetModel });
-            
             // Support standardized messages array
             if (messages && Array.isArray(messages)) {
                 const contents = [];
@@ -439,7 +470,7 @@ Rules:
                     contents.push({ role: msg.role === 'assistant' ? 'model' : 'user', parts });
                 }
 
-                const chatModel = this.genAI.getGenerativeModel({ 
+                const chatModel = this._getModel({
                     model: targetModel,
                     systemInstruction: systemInstruction || undefined
                 });
@@ -457,6 +488,7 @@ Rules:
             }
 
             // Fallback to legacy text-only prompt
+            const genModel = this._getModel({ model: targetModel });
             const prompt = PromptBuilder.buildChat(text, this.config, lang);
             const result = await genModel.generateContent(prompt);
             const response = await result.response;
@@ -474,6 +506,7 @@ Rules:
             // swallowing errors as success:true text made that path unreachable and fed
             // human-readable markdown to structured callers
             // (docs/feedback/done/agent-provider-swallows-errors-as-success.md).
+            this._sanitizeError(error);
             logger.error('[Gemini] Chat Error:', error);
             throw error;
         }
@@ -493,7 +526,7 @@ Rules:
         if (phase === 1) {
             const prompt = PromptBuilder.buildPhase1(text, context, lang);
             try {
-                const genModel = this.genAI.getGenerativeModel({ model: targetModel });
+                const genModel = this._getModel({ model: targetModel });
                 const response = await genModel.generateContent(prompt);
                 const content = response.response.text();
                 logger.debug(`[Gemini] Phase 1 Raw: ${content}`);
@@ -514,7 +547,7 @@ Rules:
             const constraints = (this.config.chatConfig && this.config.chatConfig.constraints && this.config.chatConfig.constraints[lang]) || (this.config.chatConfig && this.config.chatConfig.constraints && this.config.chatConfig.constraints['en']) || "";
 
             try {
-                const genModel = this.genAI.getGenerativeModel({
+                const genModel = this._getModel({
                     model: targetModel,
                     systemInstruction: systemPrompt
                 });
@@ -554,7 +587,7 @@ Rules:
         const targetModel = this._resolveModel(model, "gemini-2.5-flash");
 
         try {
-            const genModel = this.genAI.getGenerativeModel({ model: targetModel });
+            const genModel = this._getModel({ model: targetModel });
 
             const prompt = `
                 Translate the following text to ${targetLang}.
@@ -583,6 +616,7 @@ Rules:
                 metadata: { provider: 'gemini', model: targetModel }
             };
         } catch (error) {
+            this._sanitizeError(error);
             logger.error('[Gemini] Translation Error:', error);
             throw error;
         }
@@ -602,7 +636,7 @@ Rules:
             : `You are a product classification expert. Choose the best matching category from the list.\n\nCategories:\n${catLines}\n\nReturn JSON only: {"categoryId":"...","categoryName":"...","confidence":0.0-1.0,"reason":"one sentence"}`;
 
         try {
-            const genModel = this.genAI.getGenerativeModel({ model: targetModel });
+            const genModel = this._getModel({ model: targetModel });
             const base64Data = image.replace(/^data:image\/\w+;base64,/, '');
             const result = await genModel.generateContent([
                 prompt,
@@ -618,6 +652,7 @@ Rules:
             }
             throw new Error('No JSON in Gemini response');
         } catch (error) {
+            this._sanitizeError(error);
             logger.error('[Gemini] classifyImage Error:', error.message);
             return { success: false, error: error.message, metadata: { provider: 'gemini', model: targetModel } };
         }
@@ -776,21 +811,24 @@ Rules:
         const PromptBuilder = require('../logic/prompt');
         const { system, user } = PromptBuilder.buildCategoryAttrSuggest(categoryPath);
         const targetModel = this._resolveModel(model, 'gemini-2.5-flash');
-        const { GoogleGenerativeAI } = require('@google/generative-ai');
-        const genAI = new GoogleGenerativeAI(this.config.geminiApiKey);
-        const genModel = genAI.getGenerativeModel({ model: targetModel });
-        const result = await genModel.generateContent(`${system}\n\n${user}`);
-        const text = result.response.text().trim().replace(/```json?\n?/g, '').replace(/```/g, '').trim();
-        const attrs = JSON.parse(text);
-        if (!Array.isArray(attrs)) throw new Error('AI 返回格式错误');
-        return attrs;
+        try {
+            const genModel = this._getModel({ model: targetModel });
+            const result = await genModel.generateContent(`${system}\n\n${user}`);
+            const text = result.response.text().trim().replace(/```json?\n?/g, '').replace(/```/g, '').trim();
+            const attrs = JSON.parse(text);
+            if (!Array.isArray(attrs)) throw new Error('AI 返回格式错误');
+            return attrs;
+        } catch (error) {
+            this._sanitizeError(error);
+            throw error;
+        }
     }
 
     async getEmbedding({ text, image, model }) {
         logger.info('[Gemini] Getting Multimodal Embedding...');
-        const targetModel = model || "gemini-embedding-2";
+        const targetModel = this._resolveModel(model, 'gemini-embedding-2');
         try {
-            const genModel = this.genAI.getGenerativeModel({ model: targetModel }, { apiVersion: 'v1beta' });
+            const genModel = this._getModel({ model: targetModel }, { apiVersion: 'v1beta' });
             
             const parts = [];
             if (text) parts.push({ text });
@@ -821,6 +859,7 @@ Rules:
                 metadata: { provider: 'gemini', model: targetModel }
             };
         } catch (error) {
+            this._sanitizeError(error);
             logger.error('[Gemini] Embedding Error:', error);
             throw error;
         }

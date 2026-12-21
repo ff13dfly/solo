@@ -305,6 +305,54 @@ function shouldBypassProxy(hostname, noProxyEnv) {
     return false;
 }
 
+function normalizeGeminiBaseUrl(raw) {
+    if (raw === undefined || raw === null) return '';
+    if (typeof raw !== 'string') {
+        throw jsonrpc.INTERNAL_ERROR('Invalid GEMINI_BASE_URL configuration');
+    }
+    if (/[\x00-\x1f\x7f]/.test(raw)) {
+        throw jsonrpc.INTERNAL_ERROR('Invalid GEMINI_BASE_URL configuration');
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    if (/[?#\\]/.test(trimmed)) {
+        throw jsonrpc.INTERNAL_ERROR('Invalid GEMINI_BASE_URL configuration: query, hash, and backslashes are not allowed');
+    }
+    const schemeSep = trimmed.indexOf('://');
+    if (schemeSep > 0) {
+        const authority = trimmed.slice(schemeSep + 3).split('/')[0];
+        if (authority.includes('@')) {
+            throw jsonrpc.INTERNAL_ERROR('Invalid GEMINI_BASE_URL configuration: embedded credentials are not supported');
+        }
+    }
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch (_) {
+        throw jsonrpc.INTERNAL_ERROR('Invalid GEMINI_BASE_URL configuration');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw jsonrpc.INTERNAL_ERROR('Invalid GEMINI_BASE_URL protocol: must be http or https');
+    }
+    if (parsed.username || parsed.password) {
+        throw jsonrpc.INTERNAL_ERROR('Invalid GEMINI_BASE_URL configuration: embedded credentials are not supported');
+    }
+    if (parsed.search || parsed.hash) {
+        throw jsonrpc.INTERNAL_ERROR('Invalid GEMINI_BASE_URL configuration: query and hash are not allowed');
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}`;
+}
+
+function resolveGeminiBaseUrl(config = {}, explicitBaseUrl = '') {
+    const candidates = [explicitBaseUrl, config && config.geminiBaseUrl, process.env.GEMINI_BASE_URL];
+    for (const candidate of candidates) {
+        const normalized = normalizeGeminiBaseUrl(candidate);
+        if (normalized) return normalized;
+    }
+    return '';
+}
+
 function resolveOutboundProxyUrl(config = {}, targetHostname = GEMINI_API_HOST) {
     if (shouldBypassProxy(targetHostname, config.noProxy)) return '';
     const candidates = [
@@ -510,7 +558,7 @@ function postJsonDirect(targetUrlStr, headers, bodyBuffer, timeoutMs) {
 
 async function callGeminiGenerateContent({
     apiKey,
-    apiBaseUrl = `https://${GEMINI_API_HOST}`,
+    apiBaseUrl = '',
     apiModel,
     parts,
     generationConfig,
@@ -521,7 +569,7 @@ async function callGeminiGenerateContent({
     if (!apiKey || typeof apiKey !== 'string') {
         throw jsonrpc.INTERNAL_ERROR('GEMINI_API_KEY is not configured');
     }
-    const base = String(apiBaseUrl || `https://${GEMINI_API_HOST}`).replace(/\/+$/, '');
+    const base = resolveGeminiBaseUrl(config, apiBaseUrl) || `https://${GEMINI_API_HOST}`;
     const url = `${base}/v1beta/models/${encodeURIComponent(apiModel)}:generateContent`;
     const bodyStr = serializedBody || JSON.stringify({
         contents: [{ parts }],
@@ -557,9 +605,10 @@ async function callGeminiGenerateContent({
     }
 
     const bodyBuf = Buffer.from(bodyStr, 'utf8');
-    const targetHost = new URL(url).hostname;
+    const parsedTarget = new URL(url);
+    const targetHost = parsedTarget.hostname;
     const proxyUrl = resolveOutboundProxyUrl(config, targetHost);
-    if (proxyUrl && url.startsWith('https://')) {
+    if (proxyUrl && parsedTarget.protocol === 'https:') {
         return postJsonViaConnectProxy(url, proxyUrl, headers, bodyBuf, timeoutMs);
     }
     return postJsonDirect(url, headers, bodyBuf, timeoutMs);
@@ -651,7 +700,7 @@ async function runGeminiImageGeneration({
     inputParts.push(...refList);
 
     const timeoutMs = Number(config.geminiImageTimeoutMs || process.env.GEMINI_IMAGE_TIMEOUT_MS || DEFAULT_TIMEOUT_MS);
-    const apiBaseUrl = config.geminiBaseUrl || process.env.GEMINI_BASE_URL || `https://${GEMINI_API_HOST}`;
+    const apiBaseUrl = resolveGeminiBaseUrl(config) || `https://${GEMINI_API_HOST}`;
 
     const generated = [];
     let totalPromptTokens = 0;
@@ -787,6 +836,8 @@ module.exports = {
     detectImageDimensions,
     normalizeInputImagePart,
     applyPostProcess,
+    normalizeGeminiBaseUrl,
+    resolveGeminiBaseUrl,
     resolveOutboundProxyUrl,
     callGeminiGenerateContent,
     runGeminiImageGeneration,
