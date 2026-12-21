@@ -13,6 +13,21 @@ SOLO 各发布版本的变更记录。**消费者升级前读这个。**
 
 ---
 
+## [v1.4.5] — 2026-12-21
+
+### 🟢 `core/user` + `router` 账号级节流滑动续期（`slidingSession` / `maxSessionAgeSec`）与只读会话状态查询（`user.session.status`）及双域 `run-2` 安全深审收口（`../feedback/done/2026-12-21-steward-sliding-session-and-status.md`）
+
+- **账号级节流滑动续期与硬上限执行（`api/core/user/logic/user.js`、`api/router/handlers/auth.js`、`api/router/config.js`、`api/core/administrator/logic/identity.js`）**：
+  - `user.account.update` 支持仅 `admin` 开关 `slidingSession`（默认 `false`，普通用户行为不变）与可选最大轮换上限 `maxSessionAgeSec`（`null` 或 `[3600, 10y]` 整数秒），拒绝改写 `DELETED`/Bot 账号；`user.login.verify` 按 `min(7d, maxSessionAgeSec)` 签发初始 TTL 与对应 `renewThresholdSec`，不提升任何 `power` / `permit` 权限。
+  - Router Scheme F 每次鉴权热同步 `userData.slidingSession` / `maxSessionAgeSec`（开启后存量在线节点免重登即时生效，关闭后立即停止续期），鉴权层硬执行 `maxSessionAgeSec`（含时钟回拨钳位）；续期采用进程内有界 `Map`（`sha256(token)`，冷却期按 `renewThresholdSec / 3` 安全钳位防饥饿）+ Redis 原子 Lua 脚本（单次原子校验无 `lockedAt`、`0 < TTL < threshold`、`target > rem` 后 `EXPIRE`），并将 `admin.self.lock` 改为原子 `setEx(sessionKey, 60, ...)`，彻底消除并发锁屏竞态与高频心跳写放大。
+- **只读脱敏会话健康度查询（`user.session.status`）与 `autocheck` 对齐（`api/core/user/{index,config,handlers/introspection,logic/user}.js`、`api/autocheck/static/public-surface-check.js`）**：
+  - 新增 `user.session.status`，经 `assertAdminOrDelegated('user.session.status')` 鉴权（委托非 `admin` 禁止探测受保护 `admin`/`operator` 账号）；支持 `uids` / `names` 合并去重（上限 `100`），通过有界 `sScanIterator`（单账号 500 / 单次请求 5000）+ `CHUNK=200` 分片管道 `TTL` + `O(1)` 空间聚合返回 `{ uid, name, exists, status, slidingSession, maxSessionAgeSec, activeCount, maxTtlSec, minTtlSec }`（零 token/salt/hash 泄露，非 `ACTIVE` 账号恒返 `activeCount: 0`）。
+  - 登记既有自助登出方法 `user.session.logout` 至 `public-surface-check.js` 白名单；新增纯内存回归套件 `api/core/user/tests/sliding-session-and-status.test.js`（纳入 `api/jest.ci.config.js`）与 `api/router/tests/auth.test.js` 扩展覆盖，完成双域并行 `run-2` 深审并清零全部 6 个 P1 与 7 个 P2。
+
+下游 action：无。全部改动向后兼容；消费项目执行 `bash ../solo/deploy/scaffold/upgrade.sh .` 即可一键升至 `v1.4.5` 获取新版 `solo.v1.4.5.js` 与前端发布包。
+
+---
+
 ## [v1.4.4] — 2026-12-21
 
 ### 🟢 `core/agent` `GeminiProvider` 全路径统一支持 `GEMINI_BASE_URL`、URL 严格规范化与 `getEmbedding` 模型校验及错误脱敏加固（`../feedback/done/2026-12-20-gemini-provider-base-url-bug.md`）
