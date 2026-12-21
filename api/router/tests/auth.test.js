@@ -4,12 +4,19 @@ const authHandlers = require('../handlers/auth');
 class MockRedisClient {
     constructor() {
         this.data = new Map();
+        this.ttls = new Map();
         this.isOpen = true;
         this.expireCalls = [];
+        this.ttlCalls = [];
     }
     async get(key) { return this.data.get(key) || null; }
     async set(key, val) { this.data.set(key, val); }
-    async expire(key, ttl) { this.expireCalls.push({ key, ttl }); }
+    async expire(key, ttl) { this.expireCalls.push({ key, ttl }); this.ttls.set(key, ttl); return 1; }
+    async ttl(key) {
+        this.ttlCalls.push(key);
+        if (!this.data.has(key)) return -2;
+        return this.ttls.has(key) ? this.ttls.get(key) : -1;
+    }
 }
 
 describe('Auth Handler', () => {
@@ -137,6 +144,9 @@ describe('Auth Handler', () => {
 
         beforeEach(() => {
             mockRedis = new MockRedisClient();
+            if (typeof authHandlers._resetRenewalCacheForTest === 'function') {
+                authHandlers._resetRenewalCacheForTest();
+            }
         });
 
         test('returns guest when no token provided', async () => {
@@ -421,6 +431,262 @@ describe('Auth Handler', () => {
             expect(authHandlers.checkPermission(permit, 'toString', 'call')).toBe(false);
             expect(authHandlers.checkPermission(permit, 'constructor', 'name')).toBe(false);
             expect(authHandlers.checkPermission(permit, '__proto__', 'x')).toBe(false);
+        });
+
+        // ── Account-level Throttled Sliding Session Renewal ─────────────────
+        test('[slidingSession] normal user with slidingSession=true renews ONLY when remaining TTL < threshold', async () => {
+            const SEVEN_DAYS = 86400 * 7;
+            const uid = 'slid01';
+            const token = 'sliding-tok-1';
+            await mockRedis.set(`user:${uid}`, JSON.stringify({
+                id: uid, status: 'ACTIVE', slidingSession: true,
+                permit: { allow_all: false, services: { hive: ['hive.node.heartbeat'] } },
+            }));
+            await mockRedis.set(`session:${token}`, JSON.stringify({
+                uid, name: 'plugin_47', role: 'user', type: 'internal',
+                ttl: SEVEN_DAYS, createdAt: Date.now(), slidingSession: true,
+                permit: { allow_all: false, services: { hive: ['hive.node.heartbeat'] } },
+            }));
+
+            // Case 1: Remaining TTL (6 days) >= threshold (3 days) -> checks TTL once, does NOT call expire
+            mockRedis.ttls.set(`session:${token}`, 86400 * 6);
+            await authHandlers.resolveSessionUser(token, mockRedis);
+            await new Promise((r) => setImmediate(r));
+            expect(mockRedis.ttlCalls.length).toBe(1);
+            expect(mockRedis.expireCalls.length).toBe(0);
+
+            // Case 2: Second heartbeat within cooldown window -> throttled, 0 extra TTL/expire calls
+            await authHandlers.resolveSessionUser(token, mockRedis);
+            await new Promise((r) => setImmediate(r));
+            expect(mockRedis.ttlCalls.length).toBe(1);
+            expect(mockRedis.expireCalls.length).toBe(0);
+
+            // Case 3: After cooldown, remaining TTL (2 days) < threshold (3 days) -> renews back to 7 days
+            authHandlers._resetRenewalCacheForTest();
+            mockRedis.ttls.set(`session:${token}`, 86400 * 2);
+            await authHandlers.resolveSessionUser(token, mockRedis);
+            await new Promise((r) => setImmediate(r));
+            expect(mockRedis.ttlCalls.length).toBe(2);
+            expect(mockRedis.expireCalls).toEqual([{ key: `session:${token}`, ttl: SEVEN_DAYS }]);
+        });
+
+        test('[slidingSession] Scheme F hot-sync: admin disabling slidingSession immediately stops renewal on live session', async () => {
+            const SEVEN_DAYS = 86400 * 7;
+            const uid = 'slid02';
+            const token = 'sliding-tok-2';
+            // User record now has slidingSession: false, even though old session snapshot had true
+            await mockRedis.set(`user:${uid}`, JSON.stringify({
+                id: uid, status: 'ACTIVE', slidingSession: false,
+                permit: { allow_all: false, services: { hive: ['hive.node.heartbeat'] } },
+            }));
+            await mockRedis.set(`session:${token}`, JSON.stringify({
+                uid, name: 'plugin_48', role: 'user', type: 'internal',
+                ttl: SEVEN_DAYS, createdAt: Date.now(), slidingSession: true,
+            }));
+            mockRedis.ttls.set(`session:${token}`, 86400 * 1);
+
+            await authHandlers.resolveSessionUser(token, mockRedis);
+            await new Promise((r) => setImmediate(r));
+            expect(mockRedis.expireCalls.length).toBe(0);
+        });
+
+        test('[slidingSession] Scheme F hot-sync: enabling slidingSession takes effect on existing live session without re-login', async () => {
+            const SEVEN_DAYS = 86400 * 7;
+            const uid = 'slid03';
+            const token = 'sliding-tok-3';
+            await mockRedis.set(`user:${uid}`, JSON.stringify({
+                id: uid, status: 'ACTIVE', slidingSession: true,
+                permit: { allow_all: false, services: { hive: ['hive.node.heartbeat'] } },
+            }));
+            // Old session minted before slidingSession was enabled
+            await mockRedis.set(`session:${token}`, JSON.stringify({
+                uid, name: 'plugin_49', role: 'user', type: 'internal',
+                ttl: SEVEN_DAYS, loginAt: new Date().toISOString(),
+            }));
+            mockRedis.ttls.set(`session:${token}`, 86400 * 1);
+
+            await authHandlers.resolveSessionUser(token, mockRedis);
+            await new Promise((r) => setImmediate(r));
+            expect(mockRedis.expireCalls).toEqual([{ key: `session:${token}`, ttl: SEVEN_DAYS }]);
+        });
+
+        test('[slidingSession] respects lockedAt, non-ACTIVE status, bot/external exclusion, and maxSessionAgeSec cap', async () => {
+            const SEVEN_DAYS = 86400 * 7;
+
+            // 1. lockedAt blocks renewal
+            await mockRedis.set('user:slidLock', JSON.stringify({ id: 'slidLock', status: 'ACTIVE', slidingSession: true, permit: { allow_all: false, services: {} } }));
+            await mockRedis.set('session:lockTok', JSON.stringify({ uid: 'slidLock', role: 'user', type: 'internal', ttl: SEVEN_DAYS, lockedAt: Date.now(), createdAt: Date.now() }));
+            mockRedis.ttls.set('session:lockTok', 86400);
+            await authHandlers.resolveSessionUser('lockTok', mockRedis);
+            await new Promise((r) => setImmediate(r));
+            expect(mockRedis.expireCalls.length).toBe(0);
+
+            // 2. maxSessionAgeSec clamps final renewal and stops once age exceeded
+            const now = Date.now();
+            await mockRedis.set('user:slidAge', JSON.stringify({ id: 'slidAge', status: 'ACTIVE', slidingSession: true, maxSessionAgeSec: 86400 * 10, permit: { allow_all: false, services: {} } }));
+            await mockRedis.set('session:ageClampTok', JSON.stringify({
+                uid: 'slidAge', role: 'user', type: 'internal', ttl: SEVEN_DAYS,
+                createdAt: now - (86400 * 8 * 1000), // 8 days old -> 2 days remaining before 10d max age
+            }));
+            mockRedis.ttls.set('session:ageClampTok', 3600); // 1h remaining < 3d threshold
+            await authHandlers.resolveSessionUser('ageClampTok', mockRedis);
+            await new Promise((r) => setImmediate(r));
+            expect(mockRedis.expireCalls.length).toBe(1);
+            expect(mockRedis.expireCalls[0].ttl).toBeLessThanOrEqual(86400 * 2);
+            expect(mockRedis.expireCalls[0].ttl).toBeGreaterThan(86400 * 2 - 10);
+
+            // 3. Past maxSessionAgeSec -> zero renewal
+            mockRedis.expireCalls = [];
+            authHandlers._resetRenewalCacheForTest();
+            await mockRedis.set('session:ageExpiredTok', JSON.stringify({
+                uid: 'slidAge', role: 'user', type: 'internal', ttl: SEVEN_DAYS,
+                createdAt: now - (86400 * 11 * 1000), // 11 days old > 10d max age
+            }));
+            mockRedis.ttls.set('session:ageExpiredTok', 3600);
+            await authHandlers.resolveSessionUser('ageExpiredTok', mockRedis);
+            await new Promise((r) => setImmediate(r));
+            expect(mockRedis.expireCalls.length).toBe(0);
+
+            // 4. Bot and external sessions NEVER slide even if flag smuggled into session JSON
+            await mockRedis.set('user:bot:system.worker', JSON.stringify({ id: 'system.worker', type: 'bot', status: 'ACTIVE', slidingSession: true, permit: { allow_all: false, services: {} } }));
+            await mockRedis.set('session:botSlideTok', JSON.stringify({ uid: 'system.worker', type: 'bot', role: 'user', ttl: 86400, slidingSession: true }));
+            mockRedis.ttls.set('session:botSlideTok', 100);
+            await authHandlers.resolveSessionUser('botSlideTok', mockRedis);
+            await new Promise((r) => setImmediate(r));
+            expect(mockRedis.expireCalls.length).toBe(0);
+
+            await mockRedis.set('session:extSlideTok', JSON.stringify({ uid: 'ext-1', type: 'external', role: 'user', ttl: SEVEN_DAYS, slidingSession: true }));
+            mockRedis.ttls.set('session:extSlideTok', 100);
+            await authHandlers.resolveSessionUser('extSlideTok', mockRedis);
+            await new Promise((r) => setImmediate(r));
+            expect(mockRedis.expireCalls.length).toBe(0);
+        });
+
+        // ── run-2 Audit Regression Cases (Domain A P1-1..P1-4, P2-1..P2-2) ─
+        test('[A-P1-1] concurrent admin.self.lock (lockedAt written mid-flight) must NOT be extended back to 7d', async () => {
+            const SEVEN_DAYS = 86400 * 7;
+            const uid = 'admRace1';
+            const token = 'adm-race-tok';
+            await mockRedis.set(`user:${uid}`, JSON.stringify({
+                id: uid, status: 'ACTIVE', permit: { allow_all: true, services: {} },
+                categories: { POWER: 'admin' },
+            }));
+            await mockRedis.set(`session:${token}`, JSON.stringify({
+                uid, username: 'admin', role: 'admin', type: 'internal',
+                ttl: SEVEN_DAYS, createdAt: Date.now(),
+            }));
+            mockRedis.ttls.set(`session:${token}`, 86400 * 6);
+
+            // Simulate lockAdmin mutating the session key with lockedAt + TTL 60 right as ttl() runs
+            const origTtl = mockRedis.ttl.bind(mockRedis);
+            mockRedis.ttl = async (k) => {
+                await mockRedis.set(k, JSON.stringify({
+                    uid, username: 'admin', role: 'admin', type: 'internal',
+                    ttl: 60, lockedAt: new Date().toISOString(),
+                }));
+                mockRedis.ttls.set(k, 60);
+                return origTtl(k);
+            };
+
+            await authHandlers.resolveSessionUser(token, mockRedis);
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+            expect(mockRedis.expireCalls.length).toBe(0);
+            expect(mockRedis.ttls.get(`session:${token}`)).toBe(60);
+        });
+
+        test('[A-P1-2] short slidingSession ttl clamps checkCooldownMs below renewThresholdSec so traffic cannot starve renewal', async () => {
+            const uid = 'slidShort';
+            const token = 'short-slide-tok';
+            await mockRedis.set(`user:${uid}`, JSON.stringify({
+                id: uid, status: 'ACTIVE', slidingSession: true,
+                permit: { allow_all: false, services: {} },
+            }));
+            // ttl = 600s -> defaultThreshold = 257s < default 600s cooldown!
+            await mockRedis.set(`session:${token}`, JSON.stringify({
+                uid, role: 'user', type: 'internal', ttl: 600, createdAt: Date.now(),
+            }));
+
+            const realNow = Date.now;
+            let fakeNow = 1_700_000_000_000;
+            Date.now = () => fakeNow;
+            try {
+                // First heartbeat at rem = 260s (> 257s threshold): no renew, caches check
+                mockRedis.ttls.set(`session:${token}`, 260);
+                await authHandlers.resolveSessionUser(token, mockRedis);
+                await new Promise((r) => setImmediate(r));
+                expect(mockRedis.expireCalls.length).toBe(0);
+
+                // 100s later (< 600s default cooldown, but > clamped cooldown ~85s), rem = 160s (< 257s): MUST renew!
+                fakeNow += 100 * 1000;
+                mockRedis.ttls.set(`session:${token}`, 160);
+                await authHandlers.resolveSessionUser(token, mockRedis);
+                await new Promise((r) => setImmediate(r));
+                await new Promise((r) => setImmediate(r));
+                expect(mockRedis.expireCalls).toEqual([{ key: `session:${token}`, ttl: 600 }]);
+            } finally {
+                Date.now = realNow;
+            }
+        });
+
+        test('[A-P1-3] synchronous throw from redisClient.ttl() or expire() never rejects resolveSessionUser', async () => {
+            await mockRedis.set('user:syncErr', JSON.stringify({
+                id: 'syncErr', status: 'ACTIVE', slidingSession: true,
+                permit: { allow_all: false, services: { hive: ['*'] } },
+            }));
+            await mockRedis.set('session:syncErrTok', JSON.stringify({
+                uid: 'syncErr', role: 'user', type: 'internal', ttl: 86400 * 7, createdAt: Date.now(),
+            }));
+            mockRedis.ttl = () => { throw new Error('ClientClosedError'); };
+            const user = await authHandlers.resolveSessionUser('syncErrTok', mockRedis);
+            expect(user.uid).toBe('syncErr');
+
+            // Unthrottled short admin session with synchronous expire throw
+            await mockRedis.set('session:syncAdmTok', JSON.stringify({ username: 'admin', role: 'admin', ttl: 1800 }));
+            mockRedis.expire = () => { throw new Error('ClientClosedError'); };
+            const adm = await authHandlers.resolveSessionUser('syncAdmTok', mockRedis);
+            expect(adm.username).toBe('admin');
+        });
+
+        test('[A-P1-4] maxSessionAgeSec is hard-enforced at auth time (rejects expired age as guest) and clamps future clock skew', async () => {
+            const now = Date.now();
+            // 1. Live session exceeds tightened maxSessionAgeSec (1h) even with 6d Redis TTL left -> rejected as guest
+            await mockRedis.set('user:ageHard', JSON.stringify({
+                id: 'ageHard', status: 'ACTIVE', slidingSession: true, maxSessionAgeSec: 3600,
+                permit: { allow_all: false, services: { hive: ['*'] } },
+            }));
+            await mockRedis.set('session:ageHardTok', JSON.stringify({
+                uid: 'ageHard', role: 'user', type: 'internal', ttl: 86400 * 7,
+                createdAt: now - (3601 * 1000),
+            }));
+            mockRedis.ttls.set('session:ageHardTok', 86400 * 6);
+            const rejected = await authHandlers.resolveSessionUser('ageHardTok', mockRedis);
+            expect(rejected.username).toBe('guest');
+            expect(rejected.permit.allow_all).toBe(false);
+
+            // 2. Future createdAt skew (+2h) must NOT inflate renewal TTL past maxSessionAgeSec (3600s)
+            await mockRedis.set('session:skewTok', JSON.stringify({
+                uid: 'ageHard', role: 'user', type: 'internal', ttl: 86400 * 7,
+                createdAt: now + (7200 * 1000),
+            }));
+            mockRedis.ttls.set('session:skewTok', 1000);
+            await authHandlers.resolveSessionUser('skewTok', mockRedis);
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+            expect(mockRedis.expireCalls).toEqual([{ key: 'session:skewTok', ttl: 3600 }]);
+        });
+
+        test('[A-P2-1] bot/external principal never renews even with role=admin or legacy user record', async () => {
+            await mockRedis.set('session:botAdmTok', JSON.stringify({
+                uid: 'system.weird', type: 'bot', role: 'admin', ttl: 1800,
+                permit: { allow_all: false, services: {} },
+            }));
+            await mockRedis.set('user:bot:system.weird', JSON.stringify({
+                id: 'system.weird', type: 'bot', status: 'ACTIVE', permit: { allow_all: false, services: {} },
+            }));
+            await authHandlers.resolveSessionUser('botAdmTok', mockRedis);
+            await new Promise((r) => setImmediate(r));
+            expect(mockRedis.expireCalls.length).toBe(0);
         });
     });
 

@@ -196,8 +196,12 @@ const IdentityLogic = {
 
         sess.ttl = 60;
         sess.lockedAt = new Date().toISOString();
-        await redisClient.set(sessionKey, JSON.stringify(sess));
-        await redisClient.expire(sessionKey, 60);
+        if (typeof redisClient.setEx === 'function') {
+            await redisClient.setEx(sessionKey, 60, JSON.stringify(sess));
+        } else {
+            await redisClient.set(sessionKey, JSON.stringify(sess));
+            await redisClient.expire(sessionKey, 60);
+        }
 
         // Also revoke any other live admin sessions in USER:SESSIONS:__admin__
         if (typeof redisClient.sMembers === 'function' && typeof redisClient.del === 'function') {

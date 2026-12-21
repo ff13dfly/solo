@@ -40,6 +40,8 @@ const ALLOWED_PUBLIC_METHODS = {
         // bot permit 不必逐个记得写这条 infra 方法——漏写的代价是 24h 后静默死亡
         // (docs/feedback/done/relay-token-lazy-refresh-dies-when-idle.md)。
         'user.token.refresh',
+        // 自助登出：handler 强制校验 req.user 且仅允许吊销调用者自身会话，无越权面。
+        'user.session.logout',
     ]),
     administrator: new Set([
         'admin.login.request',

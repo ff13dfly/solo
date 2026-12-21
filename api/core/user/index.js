@@ -174,6 +174,10 @@ app.post('/jsonrpc', async (req, res) => {
                     if (!req.user || req.user === 'anonymous') throw jsonrpc.UNAUTHORIZED();
                     return Methods.user.sessionLogout(p, { user: req.user, token: extractBearerToken() });
                 },
+                'user.session.status': async (p) => {
+                    await assertAdminOrDelegated('user.session.status');
+                    return Methods.user.sessionStatus(p, { isAdmin, user: req.user });
+                },
                 'user.password.reset': async (p) => {
                     const isSelf = Boolean(req.user && req.user !== 'anonymous' && !req.constraints?.$owner && req.user === p?.uid);
                     if (!isAdmin && !isSelf) {

@@ -5,6 +5,7 @@ const jsonrpc = require('../handlers/jsonrpc');
 const { STATUS } = require('../../../library/constants');
 const { resolvePaging } = require('../../../library/pagination');
 const { optimisticUpdate } = require('../../../library/optimistic');
+const clock = require('../../../library/clock');
 const createSessions = require('./sessions');
 const { isProtectedUserAccount } = require('./role');
 
@@ -14,11 +15,22 @@ const { isProtectedUserAccount } = require('./role');
  */
 module.exports = (redisClient, config) => {
     const CHUNK = 200;
+    const SESSION_TTL = 86400 * 7; // 7 days
+    const MIN_MAX_SESSION_AGE_SEC = 3600; // 1 hour minimum hard cap
+    const MAX_MAX_SESSION_AGE_SEC = 365 * 86400 * 10; // 10 years upper bound
+    const MAX_SESSION_STATUS_BATCH = 100;
+    const MAX_SESSION_STATUS_RAW_INPUT = 200;
+    const MAX_TOKENS_PER_UID = 500;
+    const MAX_TOTAL_SESSION_TOKENS = 5000;
+
+    function computeRenewThresholdSec(ttlSec) {
+        return ttlSec <= 60 ? Math.max(1, Math.floor(ttlSec / 2)) : Math.max(60, Math.floor((ttlSec * 3) / 7));
+    }
 
     // Session minting + revocation — shared with bot.js (logic/sessions.js). Human logins
     // MUST go through persistSession(): a bare setEx leaves the session out of the
     // USER:SESSIONS index, and anything that revokes by uid then silently misses it.
-    const { persistSession, killSessions, logoutSession } = createSessions(redisClient, config);
+    const { sessionKey, userSessionsKey, persistSession, killSessions, logoutSession } = createSessions(redisClient, config);
 
     function isAdminAccount(u) {
         return isProtectedUserAccount(u);
@@ -250,7 +262,8 @@ module.exports = (redisClient, config) => {
 
             // 4. Success - Handle Session & Device Info
             const token = crypto.randomBytes(32).toString('hex');
-            const now = new Date().toISOString();
+            const nowTime = clock.now();
+            const now = new Date(nowTime).toISOString();
 
             // Update User Device Info
             const deviceKey = deviceId || 'unknown_device';
@@ -262,7 +275,6 @@ module.exports = (redisClient, config) => {
 
             // PRUNE: Remove inactive devices older than 7 days
             const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
-            const nowTime = new Date(now).getTime();
 
             Object.keys(user.devices).forEach(did => {
                 const deviceLast = new Date(user.devices[did].last).getTime();
@@ -281,24 +293,33 @@ module.exports = (redisClient, config) => {
             });
             if (!updated) throw jsonrpc.USER_NOT_FOUND();
 
-            const SESSION_TTL = 86400 * 7; // 7 days
+            const hasValidMaxAge = Number.isInteger(updated.maxSessionAgeSec)
+                && updated.maxSessionAgeSec >= MIN_MAX_SESSION_AGE_SEC;
+            const initialTtl = hasValidMaxAge ? Math.min(SESSION_TTL, updated.maxSessionAgeSec) : SESSION_TTL;
+
             // Store Session
             const sessionData = {
-                uid: user.id,
-                name: user.name,
+                uid: updated.id || user.id,
+                name: updated.name || user.name,
                 deviceId: deviceKey,
                 loginAt: now,
-                permit: user.permit, // CRITICAL: Pass permissions to Router
-                role: user.role || (user.permit?.allow_all ? (config.roles?.admin || 'admin') : 'user'),
-                ttl: SESSION_TTL,    // tells Router's sliding-expiry window to match this policy
+                createdAt: nowTime,
+                permit: updated.permit, // CRITICAL: Pass permissions to Router
+                role: updated.role || (updated.permit?.allow_all ? (config.roles?.admin || 'admin') : 'user'),
+                ttl: initialTtl,     // tells Router's sliding-expiry window to match this policy
                 // Principal kind, mirroring bot ('bot') and passport ('external'). The Router
                 // keys its account-lifecycle gate off this: an internal session whose user:{uid}
                 // record has vanished is a hard-deleted account, not an externally-anchored one.
                 type: 'internal',
+                ...(updated.slidingSession === true ? {
+                    slidingSession: true,
+                    renewThresholdSec: computeRenewThresholdSec(initialTtl),
+                } : {}),
+                ...(hasValidMaxAge ? { maxSessionAgeSec: updated.maxSessionAgeSec } : {}),
             };
             // Indexed under the uid so user.token.revoke / account deletion can actually reach
             // it. This used to be a bare setEx — see logic/sessions.js for why that mattered.
-            await persistSession(user.id, token, SESSION_TTL, sessionData);
+            await persistSession(user.id, token, initialTtl, sessionData);
 
             // Ensure permit is returned (normalize legacy format)
             let permit = user.permit;
@@ -624,12 +645,40 @@ module.exports = (redisClient, config) => {
             throw jsonrpc.FORBIDDEN('Non-admin caller cannot grant POWER=admin or POWER=operator');
         }
 
+        const touchesSlidingPolicy = others.slidingSession !== undefined || others.maxSessionAgeSec !== undefined;
+        if (touchesSlidingPolicy) {
+            if (!callerCtx || callerCtx.isAdmin !== true) {
+                throw jsonrpc.FORBIDDEN('Only admin can modify slidingSession or maxSessionAgeSec');
+            }
+            if (others.slidingSession !== undefined && typeof others.slidingSession !== 'boolean') {
+                throw jsonrpc.INVALID_PARAMS('slidingSession must be a boolean');
+            }
+            if (others.maxSessionAgeSec !== undefined && others.maxSessionAgeSec !== null) {
+                if (
+                    typeof others.maxSessionAgeSec !== 'number'
+                    || !Number.isInteger(others.maxSessionAgeSec)
+                    || others.maxSessionAgeSec < MIN_MAX_SESSION_AGE_SEC
+                    || others.maxSessionAgeSec > MAX_MAX_SESSION_AGE_SEC
+                ) {
+                    throw jsonrpc.INVALID_PARAMS(
+                        `maxSessionAgeSec must be null or an integer between ${MIN_MAX_SESSION_AGE_SEC} and ${MAX_MAX_SESSION_AGE_SEC}`
+                    );
+                }
+            }
+        }
+
         try {
             // 原子 read-modify-write(WATCH/MULTI 乐观 CAS):并发 meta/categories patch
             // 真正互不覆盖 —— 之前是普通读改写,并发下会丢更新.
             const result = await optimisticUpdate(redisClient, `${config.redis.userPrefix}${uid}`, (userData) => {
                 if (isDelegatedNonAdmin && isAdminAccount(userData) && callerCtx.user !== uid) {
                     throw jsonrpc.FORBIDDEN('Non-admin caller cannot modify an admin account');
+                }
+                if (touchesSlidingPolicy && userData.status === STATUS.DELETED) {
+                    throw jsonrpc.ACCOUNT_DELETED();
+                }
+                if (touchesSlidingPolicy && userData.type === 'bot') {
+                    throw jsonrpc.FORBIDDEN('slidingSession is not supported on bot accounts');
                 }
                 if (categories) {
                     userData.categories = { ...(userData.categories || {}), ...categories };
@@ -643,10 +692,28 @@ module.exports = (redisClient, config) => {
                 if (others.meta && typeof others.meta === 'object') {
                     userData.meta = { ...(userData.meta || {}), ...others.meta };
                 }
+                if (others.slidingSession !== undefined) {
+                    userData.slidingSession = others.slidingSession;
+                }
+                if (others.maxSessionAgeSec !== undefined) {
+                    if (others.maxSessionAgeSec === null) {
+                        delete userData.maxSessionAgeSec;
+                    } else {
+                        userData.maxSessionAgeSec = others.maxSessionAgeSec;
+                    }
+                }
+                userData.updatedAt = new Date().toISOString();
                 return userData;
             });
             if (result === null) throw jsonrpc.USER_NOT_FOUND();
-            return { success: true, uid, categories: result.categories, meta: result.meta };
+            return {
+                success: true,
+                uid,
+                categories: result.categories,
+                meta: result.meta,
+                slidingSession: Boolean(result.slidingSession),
+                maxSessionAgeSec: Number.isInteger(result.maxSessionAgeSec) ? result.maxSessionAgeSec : null,
+            };
         } catch (err) {
             if (err.code) throw err;
             console.error(err);
@@ -719,6 +786,227 @@ module.exports = (redisClient, config) => {
         }
         const revoked = await logoutSession(uid, token);
         return { success: true, uid, revoked };
+    },
+
+    /**
+     * sessionStatus
+     * @why Read-only, desensitized session health query for internal monitoring / host
+     *      diagnostics (`hive.host.list`, `bence-probe`). Reads only the `USER:SESSIONS:{uid}`
+     *      index and pipelined Redis `TTL` — O(K) with zero global SCAN and zero token disclosure.
+     */
+    async sessionStatus(params = {}, callerCtx = {}) {
+        const rawUids = params && params.uids;
+        const rawNames = params && params.names;
+        if (rawUids !== undefined && !Array.isArray(rawUids)) {
+            throw jsonrpc.INVALID_PARAMS('uids must be an array');
+        }
+        if (rawNames !== undefined && !Array.isArray(rawNames)) {
+            throw jsonrpc.INVALID_PARAMS('names must be an array');
+        }
+        const uidInput = rawUids || [];
+        const nameInput = rawNames || [];
+        if (uidInput.length === 0 && nameInput.length === 0) {
+            throw jsonrpc.INVALID_PARAMS('uids or names must be a non-empty array');
+        }
+        if (uidInput.length + nameInput.length > MAX_SESSION_STATUS_RAW_INPUT) {
+            throw jsonrpc.INVALID_PARAMS(`Input list length must not exceed ${MAX_SESSION_STATUS_RAW_INPUT}`);
+        }
+
+        const expectedUidLen = config.idLengths?.user || 16;
+        const cleanUids = [];
+        for (const item of uidInput) {
+            if (typeof item !== 'string' || !item.trim() || /[\s*?\x00-\x1f\x7f]/.test(item)) {
+                throw jsonrpc.INVALID_PARAMS('Each uid must be a valid non-empty ID string');
+            }
+            const uid = item.trim();
+            if (!validateId(uid, expectedUidLen)) {
+                throw jsonrpc.INVALID_PARAMS('Invalid uid format');
+            }
+            cleanUids.push(uid);
+        }
+
+        const cleanNames = [];
+        for (const item of nameInput) {
+            if (typeof item !== 'string' || !item.trim() || /[*?\x00-\x1f\x7f]/.test(item) || item.length > 128) {
+                throw jsonrpc.INVALID_PARAMS('Each name must be a valid non-empty username string');
+            }
+            cleanNames.push(normalizeName(item));
+        }
+
+        const isDelegatedNonAdmin = callerCtx && callerCtx.isAdmin === false;
+
+        try {
+            // Resolve names -> uids in a single MGET
+            const resolvedByName = new Map();
+            const uniqueNames = [...new Set(cleanNames)];
+            if (uniqueNames.length > 0) {
+                const nameKeys = uniqueNames.map((n) => `${config.redis.userNamePrefix}${n}`);
+                const mappedUids = await redisClient.mGet(nameKeys);
+                uniqueNames.forEach((n, idx) => {
+                    resolvedByName.set(n, mappedUids[idx] || null);
+                });
+            }
+
+            // Preserve request order while deduplicating targets (dedup by resolved uid or missing name)
+            const targets = [];
+            const seenUids = new Set();
+            const seenMissingNames = new Set();
+
+            for (const uid of cleanUids) {
+                if (seenUids.has(uid)) continue;
+                seenUids.add(uid);
+                targets.push({ uid, requestedName: null });
+            }
+            for (const name of cleanNames) {
+                const mappedUid = resolvedByName.get(name) || null;
+                if (mappedUid) {
+                    if (seenUids.has(mappedUid)) continue;
+                    seenUids.add(mappedUid);
+                    targets.push({ uid: mappedUid, requestedName: name });
+                } else {
+                    if (seenMissingNames.has(name)) continue;
+                    seenMissingNames.add(name);
+                    targets.push({ uid: null, requestedName: name });
+                }
+            }
+
+            if (targets.length > MAX_SESSION_STATUS_BATCH) {
+                throw jsonrpc.INVALID_PARAMS(`Total targets must not exceed ${MAX_SESSION_STATUS_BATCH}`);
+            }
+
+            // Batch hydrate user records via MGET
+            const existingUids = targets.map((t) => t.uid).filter(Boolean);
+            const userDocs = new Map();
+            if (existingUids.length > 0) {
+                const rawUsers = await redisClient.mGet(existingUids.map((u) => `${config.redis.userPrefix}${u}`));
+                existingUids.forEach((u, idx) => {
+                    if (!rawUsers[idx]) return;
+                    try {
+                        userDocs.set(u, JSON.parse(rawUsers[idx]));
+                    } catch (_) { /* ignore malformed */ }
+                });
+            }
+
+            // Cross-path authz parity: delegated non-admin callers cannot probe protected admin/operator accounts
+            if (isDelegatedNonAdmin) {
+                for (const [u, doc] of userDocs.entries()) {
+                    if (isProtectedUserAccount(doc) && callerCtx.user !== u) {
+                        throw jsonrpc.FORBIDDEN('Non-admin caller cannot inspect protected account session status');
+                    }
+                }
+            }
+
+            // Only ACTIVE accounts (matching Router Scheme F) can have live accepted sessions.
+            // Scan each uid's USER:SESSIONS set with bounded per-uid and global caps to prevent pipeline DoS.
+            const activeTargetUids = existingUids.filter((u) => {
+                const doc = userDocs.get(u);
+                return doc && (!doc.status || doc.status === STATUS.ACTIVE);
+            });
+
+            const allTokenEntries = [];
+            const truncatedUids = new Set();
+
+            for (const u of activeTargetUids) {
+                const idxKey = userSessionsKey(u);
+                let uidCount = 0;
+                const remainingGlobal = MAX_TOTAL_SESSION_TOKENS - allTokenEntries.length;
+                if (remainingGlobal <= 0) {
+                    truncatedUids.add(u);
+                    continue;
+                }
+                const uidLimit = Math.min(MAX_TOKENS_PER_UID, remainingGlobal);
+
+                if (typeof redisClient.sScanIterator === 'function') {
+                    for await (const batch of redisClient.sScanIterator(idxKey, { COUNT: CHUNK })) {
+                        const members = Array.isArray(batch) ? batch : [batch];
+                        for (const tok of members) {
+                            if (uidCount >= uidLimit) {
+                                truncatedUids.add(u);
+                                break;
+                            }
+                            allTokenEntries.push({ uid: u, tok });
+                            uidCount++;
+                        }
+                        if (truncatedUids.has(u)) break;
+                    }
+                } else {
+                    const members = await redisClient.sMembers(idxKey);
+                    const list = Array.isArray(members) ? members : [];
+                    if (list.length > uidLimit) {
+                        truncatedUids.add(u);
+                    }
+                    const slice = list.slice(0, uidLimit);
+                    for (const tok of slice) {
+                        allTokenEntries.push({ uid: u, tok });
+                    }
+                }
+            }
+
+            // Chunked pipelined TTL reads (<= CHUNK per batch) + O(1)-space min/max aggregation
+            const statsByUid = new Map();
+            for (let i = 0; i < allTokenEntries.length; i += CHUNK) {
+                const batch = allTokenEntries.slice(i, i + CHUNK);
+                const multi = redisClient.multi();
+                for (const entry of batch) {
+                    multi.ttl(sessionKey(entry.tok));
+                }
+                const ttlResults = await multi.exec();
+                if (!Array.isArray(ttlResults)) {
+                    throw jsonrpc.INTERNAL_ERROR('Storage error');
+                }
+                batch.forEach((entry, idx) => {
+                    const rem = Number(ttlResults[idx]);
+                    // Count both expiring live keys (rem > 0) and persistent live keys (rem === -1)
+                    if (!Number.isFinite(rem) || (rem <= 0 && rem !== -1)) return;
+                    let st = statsByUid.get(entry.uid);
+                    if (!st) {
+                        st = { activeCount: 0, maxTtlSec: null, minTtlSec: null };
+                        statsByUid.set(entry.uid, st);
+                    }
+                    st.activeCount++;
+                    if (rem > 0) {
+                        st.maxTtlSec = st.maxTtlSec === null ? rem : Math.max(st.maxTtlSec, rem);
+                        st.minTtlSec = st.minTtlSec === null ? rem : Math.min(st.minTtlSec, rem);
+                    }
+                });
+            }
+
+            const items = targets.map(({ uid, requestedName }) => {
+                const doc = uid ? userDocs.get(uid) : null;
+                if (!doc) {
+                    return {
+                        uid: uid || null,
+                        name: requestedName || null,
+                        exists: false,
+                        status: null,
+                        slidingSession: false,
+                        maxSessionAgeSec: null,
+                        activeCount: 0,
+                        maxTtlSec: null,
+                        minTtlSec: null,
+                    };
+                }
+                const st = statsByUid.get(uid);
+                return {
+                    uid,
+                    name: doc.name || requestedName || null,
+                    exists: true,
+                    status: doc.status || STATUS.ACTIVE,
+                    slidingSession: doc.slidingSession === true,
+                    maxSessionAgeSec: Number.isInteger(doc.maxSessionAgeSec) ? doc.maxSessionAgeSec : null,
+                    activeCount: st ? st.activeCount : 0,
+                    maxTtlSec: st ? st.maxTtlSec : null,
+                    minTtlSec: st ? st.minTtlSec : null,
+                    ...(truncatedUids.has(uid) ? { truncated: true } : {}),
+                };
+            });
+
+            return { items };
+        } catch (err) {
+            if (err && err.code) throw err;
+            console.error(err);
+            throw jsonrpc.INTERNAL_ERROR('Storage error');
+        }
     },
 
     /**

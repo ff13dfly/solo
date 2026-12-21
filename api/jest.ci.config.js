@@ -32,6 +32,7 @@ module.exports = {
         '<rootDir>/core/user/tests/bot-revoke.test.js',
         '<rootDir>/core/user/tests/login-challenge.test.js',
         '<rootDir>/core/user/tests/session-migrate.test.js',
+        '<rootDir>/core/user/tests/sliding-session-and-status.test.js',
         '<rootDir>/core/user/tests/bot-suspend.test.js',
         '<rootDir>/core/gateway/tests/webhook.test.js',
         '<rootDir>/core/gateway/tests/sms-provider.test.js',

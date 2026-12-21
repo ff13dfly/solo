@@ -131,6 +131,12 @@ module.exports = {
     operator: 'operator'
   },
 
+  // Throttled Sliding Session Renewal (for slidingSession-enabled accounts & long-TTL sessions)
+  sessionRenewal: {
+    checkCooldownMs: intFromEnv('SESSION_RENEW_CHECK_COOLDOWN_MS', 10 * 60 * 1000),
+    maxCacheEntries: intFromEnv('SESSION_RENEW_MAX_CACHE_ENTRIES', 10000),
+  },
+
   // Rate Limiting Configuration
   // RATE_LIMIT_DISABLED=true bypasses the limiter entirely — for test harnesses where
   // all traffic comes from one IP and would falsely trip limits (e2e). Off in prod.
