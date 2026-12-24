@@ -13,6 +13,25 @@ SOLO 各发布版本的变更记录。**消费者升级前读这个。**
 
 ---
 
+## [v1.4.6] — 2026-12-25
+
+### 🟢 跨服务主体元数据与批量解析（`req.userName` / `req.principalType` / `user.principal.resolve`）、标准分布式锁（`library/lock`）与唯一槽位索引（`library/slot`）、出站受信任内网 HTTPS 白名单（`trustedHttpsHosts`）、`core/agent` 千问统一兼容端点与多图/Schema 契约补齐及三域 `run-2` 安全深审收口（`../feedback/done/2026-12-22-catalog-bypass-audit-solo-primitives.md`、`../feedback/done/2026-12-24-qwen-provider-parse-image-text-bug.md`）
+
+- **跨服务主体显示名、身份分类与只读批量解析（`api/router/handlers/{auth,forward,tasks}.js`、`api/router/index.js`、`api/library/{router-auth,auth}.js`、`api/core/user/{index,config,handlers/introspection,logic/user,logic/bot}.js`）**：
+  - Router Scheme F 鉴权零额外 RTT 热同步 `name` / `botClass` / `principalType` 并写入签名 `X-Router-Token` 与 `_tasks` 派发令牌，`library/auth.js` 同步注入 `req.userName`（经控制字符清洗）与白名单校验的 `req.principalType`（`'human' | 'system' | 'integrator' | 'passport' | 'guest'`）；`_tasks` 带 `$owner` 行隔离时自动将 `principalType: 'system'` 降级为 `'passport'`；
+  - `user.bot.{create,update}` 新增 `botClass: 'internal' | 'integrator'`（默认 `'internal'`，`internal -> integrator` 降级立即吊销存量会话并阻止 `user.profile` / `user.principal.resolve` 越权）；新增批量脱敏 RPC `user.principal.resolve`（严格键空间分区、拒收 `OTP:/LOCK:/IDS` 旁路、阻断 `integrator` Bot）；同步收口 Scheme F Redis 抖动 fail-closed、严格布尔 `allow_all` 校验与保留用户名拦截。
+- **原生分布式锁、唯一槽位索引与出站受信任内网 HTTPS 白名单（`api/library/{lock,slot,outbound,ssrf}.js`、`api/library/README.md`、`api/apps/fulfillment/GUIDE.md`、`docs/protocol/zh/fulfillment.md`）**：
+  - 新增 `api/library/lock.js`（`acquireLock` / `releaseLock` / `extendLock` / `withLock` / `claimOnce`：128-bit 随机令牌 + 原子 Lua Compare-And-Del/Pexpire + fail-closed）与 `api/library/slot.js`（`createSlotIndex`：支持 `$owner` 隔离、软删悬空指针自愈、批量 `getMany` 及防跨 `$owner` 自动清理劫持）；
+  - `api/library/outbound.js` 新增 opt-in HTTPS-only `trustedHttpsHosts` / `SOLO_OUTBOUND_TRUSTED_HTTPS_HOSTS`（仅放行 RFC1918 / CGNAT 排除 `100.100.100.200` / IPv6 ULA，强制绑定 URL `Host` 头防虚拟主机前置、跨域重定向剥离内网白名单与敏感头）；`ssrf.js` 同步封堵 IPv4-translated / Site-Local / Discard / 尾点空白与裸 `nip.io` 绕过；履约文档新增附录 D（父子履约联动与异步启动标准范式）。
+- **`core/agent` 千问统一兼容端点、多图/Schema 契约对齐、去型号硬编码与 `run-2` 加固（`api/core/agent/providers/qwen/{index,vision,text,helpers,constants,intent,tools}.js`、`api/core/agent/providers/{gemini,openai,ollama}.js`、`api/core/agent/{config,logic/index,logic/model_config,lib/tokenLogger,handlers/introspection}.js`）**：
+  - `QwenProvider` 新增 `_callCompatApi` 接入百炼 `/compatible-mode/v1/chat/completions` 统一端点（`parseImage`、`parseText`、`scanLabel`、`classifyImage`、`extractProductInfo` 全量切通，一套 `messages` + `image_url` 兼容老 `qwen-*` 与现役 `qwen3-vl-*` / `qwen3.5+`～`qwen3.8-max`），新增 `QWEN_CHAT_MODEL` / `QWEN_VL_MODEL` / `QWEN_TIMEOUT_MS` 环境变量兜底（配合 `agent.model.set` 运行时覆盖去硬编码），默认 VL 升至 `qwen3-vl-plus`，`tokenLogger` 补齐 `qwen3*` 现役单价；
+  - `parseImage` 补齐调用方 `prompt`、`images[]` 多图合并、`schema`、`mimeType`、`think` 与自动 Data URI / MIME 魔数识别，并同步对齐 `GeminiProvider` / `OpenAIProvider` / `OllamaProvider` 及 `introspection.js` 参数声明；`parseText` 修复 `schema` 注入与线性无 ReDoS `<think>` / 围栏 JSON 提取；
+  - `run-2` 深审清零 13 项问题：修复 `_postJson` Buffer 分片 UTF-8 乱码、16MB 响应上限、断流防挂死、429/5xx 可重试标注与边界密钥脱敏，封堵 `normalizeImageUri` 内网/元数据 SSRF、凭据 URL、非法 Base64 与深层嵌套 DoS，消除 `classifyImage` `...result` 覆盖与 `extractProductInfo` `__proto__` 污染。
+
+下游 action：无。全部改动向后兼容；消费项目执行 `bash ../solo/deploy/scaffold/upgrade.sh .` 即可一键升至 `v1.4.6` 获取新版 `solo.v1.4.6.js`、`api/library/{lock,slot}.js` 与前端发布包。
+
+---
+
 ## [v1.4.5] — 2026-12-21
 
 ### 🟢 `core/user` + `router` 账号级节流滑动续期（`slidingSession` / `maxSessionAgeSec`）与只读会话状态查询（`user.session.status`）及双域 `run-2` 安全深审收口（`../feedback/done/2026-12-21-steward-sliding-session-and-status.md`）
