@@ -156,7 +156,7 @@ app.post('/jsonrpc', async (req, res) => {
             const raw = await redisClient.get(key);
             if (!raw) throw jsonrpc.UNAUTHORIZED();
             const doc = JSON.parse(raw);
-            if (doc.status === 'DELETED' || doc.status === 'SUSPENDED') throw jsonrpc.UNAUTHORIZED();
+            if (doc.status && doc.status !== 'ACTIVE') throw jsonrpc.UNAUTHORIZED();
             const svcList = doc.permit && doc.permit.services && doc.permit.services.user;
             if (doc.permit?.allow_all === true) return;
             if (Array.isArray(svcList) && (svcList.includes('*') || svcList.includes(targetMethod))) {
@@ -178,6 +178,22 @@ app.post('/jsonrpc', async (req, res) => {
                     await assertAdminOrDelegated('user.session.status');
                     return Methods.user.sessionStatus(p, { isAdmin, user: req.user });
                 },
+                'user.principal.resolve': async (p) => {
+                    await assertAdminOrDelegated('user.principal.resolve');
+                    let effectivePrincipalType = req.principalType || null;
+                    if (!isAdmin && !effectivePrincipalType && typeof req.user === 'string' && req.user.startsWith('system.')) {
+                        const rawBot = await redisClient.get(`${config.redis.bot.prefix}${req.user}`);
+                        if (rawBot) {
+                            try {
+                                const botDoc = JSON.parse(rawBot);
+                                if (typeof botDoc?.botClass === 'string' && botDoc.botClass.trim().toLowerCase() === 'integrator') {
+                                    effectivePrincipalType = 'integrator';
+                                }
+                            } catch (_) { /* ignore */ }
+                        }
+                    }
+                    return Methods.user.resolvePrincipals(p, { isAdmin, user: req.user, principalType: effectivePrincipalType });
+                },
                 'user.password.reset': async (p) => {
                     const isSelf = Boolean(req.user && req.user !== 'anonymous' && !req.constraints?.$owner && req.user === p?.uid);
                     if (!isAdmin && !isSelf) {
@@ -186,8 +202,25 @@ app.post('/jsonrpc', async (req, res) => {
                     return Methods.user.passwordReset(p, { isAdmin, user: req.user });
                 },
                 'user.profile': async (p) => {
-                    const isSystemBot = typeof req.user === 'string' && req.user.startsWith('system.');
-                    if (!isAdmin && req.user !== p?.uid && !isSystemBot) throw jsonrpc.UNAUTHORIZED();
+                    let isInternalSystemBot = typeof req.user === 'string'
+                        && req.user.startsWith('system.')
+                        && !req.constraints?.$owner
+                        && req.principalType !== 'integrator';
+                    if (isInternalSystemBot && req.principalType !== 'system') {
+                        // Defense-in-depth for legacy Router tokens lacking principalType:
+                        // verify live bot record is ACTIVE and not classified as an external integrator.
+                        const rawBot = await redisClient.get(`${config.redis.bot.prefix}${req.user}`);
+                        if (rawBot) {
+                            try {
+                                const botDoc = JSON.parse(rawBot);
+                                if ((botDoc.status && botDoc.status !== 'ACTIVE')
+                                    || (typeof botDoc.botClass === 'string' && botDoc.botClass.trim().toLowerCase() === 'integrator')) {
+                                    isInternalSystemBot = false;
+                                }
+                            } catch (_) { isInternalSystemBot = false; }
+                        }
+                    }
+                    if (!isAdmin && req.user !== p?.uid && !isInternalSystemBot) throw jsonrpc.UNAUTHORIZED();
                     const prof = await Methods.user.getProfile(p);
                     if (!isAdmin && req.user !== p?.uid) {
                         const { permit, devices, ...redacted } = prof;

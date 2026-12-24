@@ -11,11 +11,13 @@
  *
  *   // 在 middleware 中替换原有内联解码：
  *   const payload = parseRouterToken(req.headers, config.routerPublicKey);
- *   req.user        = payload.user;
- *   req.permit      = payload.permit;       // 'admin' | 'user'
- *   req.context     = payload.context;      // 'task' | null
- *   req.constraints = payload.constraints;  // 数据权限约束对象
- *   req.meta        = payload.meta;         // 路由级元数据
+ *   req.user          = payload.user;
+ *   req.userName      = payload.userName;      // 显示名（人类用户名 / Bot uid / Passport 名称）
+ *   req.principalType = payload.principalType; // 'human' | 'system' | 'integrator' | 'passport' | 'guest' | null
+ *   req.permit        = payload.permit;        // 'admin' | 'user'
+ *   req.context       = payload.context;       // 'task' | null
+ *   req.constraints   = payload.constraints;   // 数据权限约束对象
+ *   req.meta          = payload.meta;          // 路由级元数据
  */
 
 const bs58 = require('bs58').default || require('bs58');
@@ -38,6 +40,7 @@ const TOKEN_MAX_AGE_MS = (() => {
     return Number.isFinite(n) && n > 0 ? n : 300_000;
 })();
 const TOKEN_FUTURE_SKEW_MS = 60_000;
+const VALID_PRINCIPAL_TYPES = new Set(['human', 'system', 'integrator', 'passport', 'guest']);
 
 function makeError(descriptor) {
     const err = new Error(descriptor.message);
@@ -92,14 +95,23 @@ function parseRouterToken(headers, routerPublicKey) {
         throw makeError(ERR_STALE);
     }
 
+    const rawUserName = typeof payload.userName === 'string'
+        ? payload.userName.replace(/[\r\n\x00-\x1f\x7f]/g, ' ').trim()
+        : '';
+    const principalType = (typeof payload.principalType === 'string' && VALID_PRINCIPAL_TYPES.has(payload.principalType))
+        ? payload.principalType
+        : null;
+
     return {
-        iss:         payload.iss         || 'router',
-        iat:         payload.iat         || 0,
-        user:        payload.user        || 'anonymous',
-        permit:      payload.permit      || 'user',
-        context:     (typeof payload.context === 'string' && payload.context) ? payload.context : null,
-        constraints: payload.constraints || {},
-        meta:        payload.meta        || {}
+        iss:           payload.iss         || 'router',
+        iat:           payload.iat         || 0,
+        user:          payload.user        || 'anonymous',
+        userName:      rawUserName.slice(0, 128),
+        principalType,
+        permit:        payload.permit      || 'user',
+        context:       (typeof payload.context === 'string' && payload.context) ? payload.context : null,
+        constraints:   payload.constraints || {},
+        meta:          payload.meta        || {}
     };
 }
 

@@ -20,7 +20,7 @@ Using a shared library in a microservices environment involves a deliberate stra
 
 | Module | Responsibility | Why it's shared |
 | :--- | :--- | :--- |
-| `auth.js` | Service-side auth middleware | Parses the signed `X-Router-Token` into `req.user` / `req.permit` / `req.constraints` (see CLAUDE.md §7). |
+| `auth.js` | Service-side auth middleware | Parses the signed `X-Router-Token` into `req.user` / `req.userName` / `req.principalType` / `req.permit` / `req.constraints` (see CLAUDE.md §7). |
 | `bootstrap.js` | Service boot helpers | Redis connect + seeds default categories **and indexes them into `{SERVICE}:CONFIG:CATEGORY_IDX`** so `category.list` can find them. |
 | `category.js` | Federated Categories | Coordinates shared namespaces via the Router (reserve) + local CRUD. |
 | `clock.js` | Injectable Time Source | Drop-in replacement for `Date.now()`. Production behaves identically; tests with `CLOCK_TEST_MODE=true` can `freeze`/`fastForward`/`reset` time without touching system clock. Time-manipulation methods throw outside test mode (payment-system safety). |
@@ -35,16 +35,19 @@ Using a shared library in a microservices environment involves a deliberate stra
 | `indexer.js` | RediSearch index management | FT.*/JSON index lifecycle — single source of truth for index schemas. |
 | `jsonlogic.js` | JsonLogic evaluation | Shared rule engine for declarative conditions (e.g. fulfillment transitions). |
 | `jsonrpc.js` | Protocol & Error Catalog | Ensures every service responds with valid JSON-RPC 2.0. |
+| `lock.js` | Distributed lock & claimOnce | Redis mutual-exclusion lock (`withLock` / `acquireLock` / `extendLock` / `releaseLock`) with random owner token + Lua compare-and-del safety, plus `claimOnce` short-lived idempotent dedup gate. |
 | `logger.js` | Audit Trace Storage | Implements the standardized 3-level directory log partitioning + WAL. |
 | `optimistic.js` | Optimistic locking | Read-modify-write with version checks; auto-falls back to plain RMW when `duplicate()` is unavailable. |
+| `outbound.js` | SSRF-hardened HTTP client | Standalone worker-safe outbound HTTP/HTTPS client with socket-level DNS pinning, redirect re-validation, `trustedPeers` (`host=ip`), and opt-in HTTPS-only `trustedHttpsHosts` (RFC1918/CGNAT org endpoints, never loopback/metadata). |
 | `passport.js` | External-identity anchors | Account-less, anchor-bound device tokens for external users (see authority.md). |
 | `permit.js` | Permit helpers | `isAdmin` (`req.permit === 'admin'`), footprint precheck — the compressed-permit contract (§7). |
 | `pagination.js` | List paging normalization | `resolvePaging()` — folds the legacy `page`/`pageSize` dialect into the fleet-standard `limit`/`offset`/`cursor` that `entity.list()` reads. Use it in any `*.list` that must keep accepting both. |
 | `ports.js` | Service port resolution | `portFor()` with env override — keeps ports consistent with `services.json`. |
 | `process.js` | Process / worker helpers | Shared worker lifecycle / message correlation utilities. |
 | `relay.js` | Bot-token lifecycle | The ONLY place that mints/rotates relay bot tokens (security.md §7.7) — services must not reimplement. |
-| `router-auth.js` | `parseRouterToken` | Decodes + Ed25519-verifies the Router token; the canonical §7 parser new services should reuse. |
+| `router-auth.js` | `parseRouterToken` | Decodes + Ed25519-verifies the Router token (`user`, `userName`, `principalType`, `permit`, `context`, `constraints`, `meta`); the canonical §7 parser new services should reuse. |
 | `search.js` | In-Memory Search & RediSearch Utils | `applySearch` pipeline (match→keyword→filter→sort→paginate) for small datasets; `escapeTag` for RediSearch TAG queries. Single source of truth — do not reimplement in microservices. |
+| `slot.js` | Scoped business-key slots | Thin `$owner`-aware unique natural-key slot index (`createSlotIndex`) with Lua compare-and-del/set soft-delete self-healing and batched `getMany` over `entity.multiGet`. |
 | `validate.js` | Param-string hygiene | `PATTERNS` registry + `checkString`/`hasControlChars`/`isBlank`/`normalizeString`. Backs the Router's param validator and per-service semantic checks (declare in the schema, enforce at the Router, implement here). |
 | `vector.js` | Vector search helpers | ⚠️ **未实现桩**（占位、零生产引用；见 `docs/planning/BACKLOG.md` §6）。设想：Embedding/KNN utilities over redis-stack。 |
 
@@ -56,10 +59,11 @@ Using a shared library in a microservices environment involves a deliberate stra
 | 能力 | Entity Factory | 你自己写的二级索引 |
 |---|---|---|
 | 按 id 的 CRUD + 索引 + MULTI/EXEC + WAL | ✅ 全包 | — |
-| 分页（`limit`/`offset`/`cursor`）、行隔离（`$owner`）、敏感字段掩码 | ✅ 全包 | — |
-| 按业务键 upsert（身份槽）/ 按 `requestId` 去重（幂等槽）/ 枚举集合 | ❌ **无原语** | 你写裸 Redis 键 |
-| 删除时清理你的键 | ❌ **无 hook，不通知** | 在你自己的 `delete` 里撤 |
-| 软删后把记录藏起来 | ⚠️ **只有 `list` 藏，`get` 不藏** | **你必须自己判 `status`** |
+| 批量按 id 读（`entity.multiGet`）、全量游标遍历（`entity.listAll`）、分页、`$owner` 行隔离、敏感字段掩码 | ✅ 全包 | — |
+| 按业务键唯一槽位（`$owner` 隔离 + 软删悬空自愈 + 批量反查） | ❌ 不膨胀进 `entity.js` | ✅ 复用薄工具 `library/slot.js`（`createSlotIndex`） |
+| 复杂多级回退 / 枚举集合 | ❌ **无原语** | 业务层自管 |
+| 删除时清理你的键 | ❌ **无 hook，不通知** | 在你自己的 `delete` 里调 `slot.release()` |
+| 软删后把记录藏起来 | ⚠️ **只有 `list` 藏，`get` 不藏** | `slot.get()` / `slot.claim()` 已内置活性核验与原子自愈；裸键需自行判 `status` |
 
 🔴 **最后一行是唯一会静默咬人的那条**：`softDelete: true` 时 `delete` 只盖 `status='DELETED'`，
 `get({id})` **照常返回该记录**，而 `list()` 默认 `status = ACTIVE` 会过滤掉。于是存了 id 的

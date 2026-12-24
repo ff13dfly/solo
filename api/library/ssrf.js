@@ -22,12 +22,12 @@ const REBINDING_HOST_RE = [
     /\.local$/i,
     /\.internal$/i,
     /(^|\.)metadata\.google\.internal\.?$/i,
-    /\.(nip|sslip|xip)\.io$/i,
+    /(^|\.)(nip|sslip|xip)\.io$/i,
     /(^|\.)(localtest\.me|lvh\.me)$/i,
 ];
 
 function normalizeHostname(hostname) {
-    return String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    return String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
 }
 
 /**
@@ -95,7 +95,7 @@ function isLoopbackHost(hostname) {
         }
         return false;
     }
-    return /^127\./.test(h);
+    return /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(h);
 }
 
 function isInternalOrReservedHost(hostname, { allowLoopback = false } = {}) {
@@ -120,6 +120,14 @@ function isInternalOrReservedHost(hostname, { allowLoopback = false } = {}) {
             if (v6[5] === 0) return true; // RFC 4291 deprecated IPv4-compatible IPv6 is always reserved
             return isInternalOrReservedHost(embeddedV4, { allowLoopback });
         }
+        // IPv4-translated (::ffff:0:0/96, RFC 2765 SIIT) — always reserved/internal
+        if (v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0xffff && v6[5] === 0) {
+            return true;
+        }
+        // Discard-Only (100::/64, RFC 6666)
+        if (v6[0] === 0x0100 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0) {
+            return true;
+        }
         // NAT64 well-known prefix (64:ff9b::/96 or 64:ff9b:1::/48)
         if (v6[0] === 0x0064 && v6[1] === 0xff9b) {
             return true;
@@ -134,9 +142,10 @@ function isInternalOrReservedHost(hostname, { allowLoopback = false } = {}) {
         if (v6[0] === 0x2001 && (v6[1] === 0x0000 || v6[1] === 0x0db8)) {
             return true;
         }
-        // Link-local (fe80::/10), Unique-Local (fc00::/7), Multicast (ff00::/8)
+        // Link-local (fe80::/10), Site-local (fec0::/10, deprecated), Unique-Local (fc00::/7), Multicast (ff00::/8)
         if (
             (v6[0] & 0xffc0) === 0xfe80 ||
+            (v6[0] & 0xffc0) === 0xfec0 ||
             (v6[0] & 0xfe00) === 0xfc00 ||
             (v6[0] & 0xff00) === 0xff00
         ) {
@@ -198,6 +207,7 @@ async function assertPublicHostname(hostname, { allowLoopback = false, lookupFn 
 
 module.exports = {
     normalizeHostname,
+    parseIpv6Words,
     isLoopbackHost,
     isInternalOrReservedHost,
     assertPublicHostname

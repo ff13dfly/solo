@@ -78,6 +78,12 @@ module.exports = (redisClient, config) => {
         return users;
     }
 
+    const RESERVED_USERNAMES = new Set(['admin', 'administrator', 'root', 'system', 'operator', 'guest', 'anonymous']);
+    const RESERVED_USERNAME_PREFIXES = ['system.', 'integrator.', 'bot.'];
+    const BOT_UID_RE = /^system\.[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+    const RESERVED_PASSPORT_KEY_RE = /^(OTP|LOCK|OTPREQ|IDS)(:|$)/i;
+    const isIntegratorBotClass = (raw) => typeof raw === 'string' && raw.trim().toLowerCase() === 'integrator';
+
     return {
     // --- USER REGISTRATION ---
     /**
@@ -98,8 +104,16 @@ module.exports = (redisClient, config) => {
      */
     async register(params) {
         const { email, phone, salt, hash } = params;
-        const name = normalizeName(params.name);
+        const rawName = params.name;
+        if (typeof rawName === 'string' && /[\r\n\x00-\x1f\x7f:]/.test(rawName)) {
+            throw jsonrpc.INVALID_PARAMS('Username contains forbidden control characters or colons');
+        }
+        const name = normalizeName(rawName);
         if (!name) throw jsonrpc.MISSING_PARAM('name');
+        if (name.length > 128) throw jsonrpc.INVALID_PARAMS('Username must not exceed 128 characters');
+        if (RESERVED_USERNAMES.has(name) || RESERVED_USERNAME_PREFIXES.some((p) => name.startsWith(p))) {
+            throw jsonrpc.INVALID_PARAMS(`Username "${name}" is reserved`);
+        }
         if (!salt || !hash) {
             throw jsonrpc.INVALID_PARAMS(
                 'register requires client-computed salt + hash — the server cannot recover them later ' +
@@ -306,6 +320,7 @@ module.exports = (redisClient, config) => {
                 createdAt: nowTime,
                 permit: updated.permit, // CRITICAL: Pass permissions to Router
                 role: updated.role || (updated.permit?.allow_all ? (config.roles?.admin || 'admin') : 'user'),
+                ...(updated.categories?.POWER ? { power: updated.categories.POWER } : {}),
                 ttl: initialTtl,     // tells Router's sliding-expiry window to match this policy
                 // Principal kind, mirroring bot ('bot') and passport ('external'). The Router
                 // keys its account-lifecycle gate off this: an internal session whose user:{uid}
@@ -1001,6 +1016,179 @@ module.exports = (redisClient, config) => {
                 };
             });
 
+            return { items };
+        } catch (err) {
+            if (err && err.code) throw err;
+            console.error(err);
+            throw jsonrpc.INTERNAL_ERROR('Storage error');
+        }
+    },
+
+    /**
+     * resolvePrincipals
+     * @why Batch read-only, desensitized lookup of principal display name, kind, botClass,
+     *      and lifecycle status across internal users (`user:`), bots (`user:bot:`), and
+     *      external passports (`USER:PASSPORT:`). Eliminates cross-service raw Redis reads
+     *      of `user:{uid}` while never exposing credentials, permits, contact info, or devices.
+     */
+    async resolvePrincipals(params = {}, callerCtx = {}) {
+        if (callerCtx && callerCtx.isAdmin === false && callerCtx.principalType === 'integrator') {
+            throw jsonrpc.FORBIDDEN('External integrator bot cannot resolve principal directory');
+        }
+        const rawUids = params?.uids;
+        if (!Array.isArray(rawUids) || rawUids.length === 0) {
+            throw jsonrpc.INVALID_PARAMS('uids must be a non-empty array');
+        }
+        if (rawUids.length > MAX_SESSION_STATUS_RAW_INPUT) {
+            throw jsonrpc.INVALID_PARAMS(`uids length must not exceed ${MAX_SESSION_STATUS_RAW_INPUT}`);
+        }
+
+        const uniqueUids = [];
+        const seen = new Set();
+        for (const raw of rawUids) {
+            if (typeof raw !== 'string') {
+                throw jsonrpc.INVALID_PARAMS('Each uid must be a non-empty string');
+            }
+            const uid = raw.trim();
+            if (!uid || uid.length > 128 || /[\s*?\x00-\x1f\x7f]/.test(uid)) {
+                throw jsonrpc.INVALID_PARAMS('Each uid must be a valid non-empty string without whitespace, wildcards, or control chars');
+            }
+            if (!seen.has(uid)) {
+                seen.add(uid);
+                uniqueUids.push(uid);
+            }
+        }
+        if (uniqueUids.length > MAX_SESSION_STATUS_BATCH) {
+            throw jsonrpc.INVALID_PARAMS(`Deduplicated uids count must not exceed ${MAX_SESSION_STATUS_BATCH}`);
+        }
+
+        const mGetKeys = async (keys) => {
+            if (!keys.length) return [];
+            if (typeof redisClient.mGet === 'function') {
+                return redisClient.mGet(keys);
+            }
+            return Promise.all(keys.map((k) => redisClient.get(k)));
+        };
+
+        const parseJsonSafe = (raw) => {
+            if (!raw || typeof raw !== 'string') return null;
+            try {
+                const parsed = JSON.parse(raw);
+                return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : null;
+            } catch (_) {
+                return null;
+            }
+        };
+
+        const userPrefix = config.redis?.userPrefix || 'user:';
+        const botPrefix = config.redis?.bot?.prefix || 'user:bot:';
+        const passportPrefix = config.redis?.passport?.prefix || 'USER:PASSPORT:';
+        const expectedUidLen = config.idLengths?.user || 16;
+
+        try {
+            // Strictly partition by validated keyspace syntax so malformed IDs (e.g. `bot:system.*`,
+            // `OTP:*`, `LOCK:*`, `ids`) can never cross Redis namespaces or probe OTP records.
+            const systemUids = uniqueUids.filter((u) => BOT_UID_RE.test(u));
+            const humanUidCandidates = uniqueUids.filter((u) => !u.startsWith('system.') && validateId(u, expectedUidLen));
+            const passportOnlyCandidates = uniqueUids.filter(
+                (u) => !u.startsWith('system.') && !validateId(u, expectedUidLen) && !RESERVED_PASSPORT_KEY_RE.test(u)
+            );
+
+            const resolved = new Map();
+
+            // 1. system.* bot principals: check user:bot:{uid} first, fallback to legacy user:{uid}
+            if (systemUids.length > 0) {
+                const botRaws = await mGetKeys(systemUids.map((u) => `${botPrefix}${u}`));
+                const legacyBotFallbacks = [];
+                systemUids.forEach((uid, idx) => {
+                    const doc = parseJsonSafe(botRaws[idx]);
+                    if (doc && doc.id === uid) {
+                        const status = typeof doc.status === 'string' && doc.status ? doc.status : STATUS.ACTIVE;
+                        resolved.set(uid, {
+                            id: uid,
+                            exists: true,
+                            name: (typeof doc.name === 'string' && doc.name.trim()) ? doc.name.trim() : uid,
+                            kind: 'bot',
+                            botClass: isIntegratorBotClass(doc.botClass) ? 'integrator' : 'internal',
+                            status,
+                            disabled: status !== STATUS.ACTIVE,
+                        });
+                    } else {
+                        legacyBotFallbacks.push(uid);
+                    }
+                });
+                if (legacyBotFallbacks.length > 0) {
+                    const legacyRaws = await mGetKeys(legacyBotFallbacks.map((u) => `${userPrefix}${u}`));
+                    legacyBotFallbacks.forEach((uid, idx) => {
+                        const doc = parseJsonSafe(legacyRaws[idx]);
+                        if (!doc || doc.id !== uid) return;
+                        const status = typeof doc.status === 'string' && doc.status ? doc.status : STATUS.ACTIVE;
+                        resolved.set(uid, {
+                            id: uid,
+                            exists: true,
+                            name: (typeof doc.name === 'string' && doc.name.trim()) ? doc.name.trim() : uid,
+                            kind: 'bot',
+                            botClass: isIntegratorBotClass(doc.botClass) ? 'integrator' : 'internal',
+                            status,
+                            disabled: status !== STATUS.ACTIVE,
+                        });
+                    });
+                }
+            }
+
+            // 2. Valid Base58 internal user UIDs: check user:{uid}
+            const passportFallbackFromHuman = [];
+            if (humanUidCandidates.length > 0) {
+                const userRaws = await mGetKeys(humanUidCandidates.map((u) => `${userPrefix}${u}`));
+                humanUidCandidates.forEach((uid, idx) => {
+                    const doc = parseJsonSafe(userRaws[idx]);
+                    if (doc) {
+                        const status = typeof doc.status === 'string' && doc.status ? doc.status : STATUS.ACTIVE;
+                        const isBot = doc.type === 'bot';
+                        resolved.set(uid, {
+                            id: uid,
+                            exists: true,
+                            name: (typeof doc.name === 'string' && doc.name.trim()) ? doc.name.trim() : uid,
+                            kind: isBot ? 'bot' : 'human',
+                            botClass: isBot ? (isIntegratorBotClass(doc.botClass) ? 'integrator' : 'internal') : null,
+                            status,
+                            disabled: status !== STATUS.ACTIVE,
+                        });
+                    } else if (!RESERVED_PASSPORT_KEY_RE.test(uid)) {
+                        passportFallbackFromHuman.push(uid);
+                    }
+                });
+            }
+
+            // 3. Passport anchors: check USER:PASSPORT:{uid} and verify real passport document shape
+            const passportCandidates = [...passportOnlyCandidates, ...passportFallbackFromHuman];
+            if (passportCandidates.length > 0) {
+                const passportRaws = await mGetKeys(passportCandidates.map((u) => `${passportPrefix}${u}`));
+                passportCandidates.forEach((uid, idx) => {
+                    const doc = parseJsonSafe(passportRaws[idx]);
+                    if (!doc || doc.id !== uid || (typeof doc.role !== 'string' && typeof doc.bot !== 'string')) return;
+                    const status = typeof doc.status === 'string' && doc.status ? doc.status : STATUS.ACTIVE;
+                    resolved.set(uid, {
+                        id: uid,
+                        exists: true,
+                        name: (typeof doc.name === 'string' && doc.name.trim()) ? doc.name.trim() : uid,
+                        kind: 'passport',
+                        botClass: null,
+                        status,
+                        disabled: status !== STATUS.ACTIVE,
+                    });
+                });
+            }
+
+            const items = uniqueUids.map((uid) => resolved.get(uid) || {
+                id: uid,
+                exists: false,
+                name: null,
+                kind: null,
+                botClass: null,
+                status: null,
+                disabled: false,
+            });
             return { items };
         } catch (err) {
             if (err && err.code) throw err;

@@ -7,7 +7,28 @@ const { isReservedAnchorSyntax } = require('./anchors');
 const { isProtectedUserAccount } = require('./role');
 
 const BOT_UID_PREFIX = 'system.';
+const BOT_UID_RE = /^system\.[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const BOT_TOKEN_TTL_SEC = 24 * 60 * 60; // 24 hours
+const VALID_BOT_CLASSES = new Set(['internal', 'integrator']);
+
+function isIntegratorClass(raw) {
+    return typeof raw === 'string' && raw.trim().toLowerCase() === 'integrator';
+}
+
+function normalizeBotClass(raw, { allowEmpty = false } = {}) {
+    if (raw === undefined || raw === null || raw === '') {
+        if (allowEmpty) return 'internal';
+        throw jsonrpc.INVALID_PARAMS('botClass must be "internal" or "integrator"');
+    }
+    if (typeof raw !== 'string') {
+        throw jsonrpc.INVALID_PARAMS('botClass must be "internal" or "integrator"');
+    }
+    const clean = raw.trim().toLowerCase();
+    if (!VALID_BOT_CLASSES.has(clean)) {
+        throw jsonrpc.INVALID_PARAMS('botClass must be "internal" or "integrator"');
+    }
+    return clean;
+}
 
 module.exports = (redisClient, config) => {
     const KEY = config.redis.bot;
@@ -24,18 +45,21 @@ module.exports = (redisClient, config) => {
     // allow_all bypasses the minimum-privilege constraint that §7.6 risk 2 mitigation
     // depends on. Reject any attempt to set it.
     function assertPermitSafe(permit) {
-        if (permit && permit.allow_all === true) {
-            throw jsonrpc.INVALID_PARAMS('Bot permit must not set allow_all=true; enumerate services.method explicitly');
+        if (permit && permit.allow_all !== undefined && permit.allow_all !== false) {
+            throw jsonrpc.INVALID_PARAMS('Bot permit must not set allow_all; enumerate services.method explicitly');
         }
     }
 
-    function issueSession(uid, permit) {
+    function issueSession(uid, permit, botClass = 'internal') {
         const token = crypto.randomBytes(32).toString('hex');
         const expiresAt = Date.now() + BOT_TOKEN_TTL_SEC * 1000;
+        const normalizedClass = isIntegratorClass(botClass) ? 'integrator' : 'internal';
         const sessionData = {
             uid,
             name: uid,
             type: 'bot',
+            botClass: normalizedClass,
+            principalType: normalizedClass === 'integrator' ? 'integrator' : 'system',
             permit,
             role: 'user',
             loginAt: new Date().toISOString(),
@@ -54,12 +78,13 @@ module.exports = (redisClient, config) => {
     return {
         // ── CRUD ────────────────────────────────────────────────────────────
 
-        async create({ uid, permit, desc }) {
+        async create({ uid, permit, desc, botClass }) {
             if (!uid) throw jsonrpc.MISSING_PARAM('uid');
-            if (!uid.startsWith(BOT_UID_PREFIX)) {
-                throw jsonrpc.INVALID_PARAMS(`Bot uid must start with "${BOT_UID_PREFIX}"`);
+            if (typeof uid !== 'string' || !uid.startsWith(BOT_UID_PREFIX) || !BOT_UID_RE.test(uid)) {
+                throw jsonrpc.INVALID_PARAMS(`Bot uid must match ${BOT_UID_RE}`);
             }
             assertPermitSafe(permit);
+            const normalizedClass = normalizeBotClass(botClass, { allowEmpty: true });
 
             const exists = await redisClient.get(botKey(uid));
             if (exists) throw jsonrpc.INVALID_PARAMS(`Bot "${uid}" already exists`);
@@ -68,6 +93,7 @@ module.exports = (redisClient, config) => {
                 id: uid,
                 name: uid,
                 type: 'bot',
+                botClass: normalizedClass,
                 hash: null,
                 permit: permit || { allow_all: false, services: {} },
                 desc: desc || '',
@@ -100,14 +126,27 @@ module.exports = (redisClient, config) => {
             return getBot(uid);
         },
 
-        async update({ uid, permit, desc }) {
+        async update({ uid, permit, desc, botClass }) {
             if (!uid) throw jsonrpc.MISSING_PARAM('uid');
             assertPermitSafe(permit);
             const bot = await getBot(uid);
+            const prevClass = isIntegratorClass(bot.botClass) ? 'integrator' : 'internal';
             if (permit !== undefined) bot.permit = permit;
             if (desc !== undefined) bot.desc = desc;
+            let downgradedToIntegrator = false;
+            if (botClass !== undefined) {
+                const nextClass = normalizeBotClass(botClass, { allowEmpty: false });
+                if (prevClass !== 'integrator' && nextClass === 'integrator') {
+                    downgradedToIntegrator = true;
+                }
+                bot.botClass = nextClass;
+            }
             bot.updatedAt = new Date().toISOString();
             await redisClient.set(botKey(uid), JSON.stringify(bot));
+            if (downgradedToIntegrator) {
+                // Immediately invalidate stale internal-system session snapshots on downgrade
+                await killSessions(uid);
+            }
             return { id: uid };
         },
 
@@ -133,7 +172,7 @@ module.exports = (redisClient, config) => {
             const bot = await getBot(uid);
             if (bot.status !== 'ACTIVE') throw jsonrpc.INVALID_PARAMS(`Bot "${uid}" is not active`);
 
-            const { token, expiresAt, sessionData } = issueSession(uid, bot.permit);
+            const { token, expiresAt, sessionData } = issueSession(uid, bot.permit, bot.botClass);
             await persistSession(uid, token, sessionData);
 
             // §7.6 risk-1 mitigation: every bot token issuance is recorded so
@@ -175,7 +214,7 @@ module.exports = (redisClient, config) => {
                 throw jsonrpc.INVALID_PARAMS(`Bot "${callerUid}" is not active`);
             }
 
-            const { token, expiresAt, sessionData } = issueSession(callerUid, bot.permit);
+            const { token, expiresAt, sessionData } = issueSession(callerUid, bot.permit, bot.botClass);
             await persistSession(callerUid, token, sessionData);
             return { token, expiresAt };
         },

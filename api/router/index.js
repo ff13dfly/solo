@@ -155,7 +155,14 @@ const updateCapabilityMap = async () => await handlers.capability.updateCapabili
                 isAdmin || (sessionUser && (sessionUser.uid || sessionUser.username) && sessionUser.uid !== 'anonymous' && sessionUser.username !== 'anonymous')
             );
             const hasRowOwner = Boolean(sessionUser?.permit?.constraints?.$owner);
-            const isExternalSession = Boolean(sessionUser?.external || sessionUser?.passport || sessionUser?.meta?.passport);
+            const isExternalSession = Boolean(
+                sessionUser?.external
+                || sessionUser?.passport
+                || sessionUser?.meta?.passport
+                || sessionUser?.type === 'external'
+                || sessionUser?.kind === 'external'
+                || sessionUser?.principalType === 'passport'
+            );
             const traceCtx = handlers.trace.resolve(req.headers, {
                 authenticated: isAuthenticatedCaller,
                 rowScoped: !isAdmin && hasRowOwner,
@@ -395,7 +402,8 @@ const updateCapabilityMap = async () => await handlers.capability.updateCapabili
                 // 3.5 Background Task Processing
                 const tasks = handlers.forward.extractTasks(responseData);
                 if (tasks) {
-                    handlers.tasks.processTasks(tasks, userId, isAdmin, SERVICES, getKeypair(), redisClient, targetServiceName, CAPABILITY_MAP, traceCtx, sessionUser.permit?.constraints || null)
+                    const principalMeta = handlers.auth.resolvePrincipalMeta(sessionUser);
+                    handlers.tasks.processTasks(tasks, userId, isAdmin, SERVICES, getKeypair(), redisClient, targetServiceName, CAPABILITY_MAP, traceCtx, sessionUser.permit?.constraints || null, principalMeta)
                         .catch(err => logger.error('Async Task Error:', err));
                 }
 

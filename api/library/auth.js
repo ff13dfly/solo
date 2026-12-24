@@ -14,11 +14,13 @@
  *   });
  *
  * 注入到 req：
- *   req.user        — uid 字符串（payload.user）
- *   req.permit      — 'admin' | 'user'
- *   req.context     — 调用上下文（Router _tasks 为 'task'，常规转发为 null）
- *   req.constraints — 数据权限约束对象（Router 透传）
- *   req.meta        — 路由级元数据
+ *   req.user          — uid 字符串（payload.user）
+ *   req.userName      — 主体显示名（payload.userName，缺省为 ''）
+ *   req.principalType — 主体类别（'human' | 'system' | 'integrator' | 'passport' | 'guest' | null）
+ *   req.permit        — 'admin' | 'user'
+ *   req.context       — 调用上下文（Router _tasks 为 'task'，常规转发为 null）
+ *   req.constraints   — 数据权限约束对象（Router 透传）
+ *   req.meta          — 路由级元数据
  */
 
 const crypto = require('crypto');
@@ -165,6 +167,8 @@ function createAuthHandlers(config, options = {}) {
         // Bypass: handshake endpoints
         if (typeof req?.path === 'string' && req.path.startsWith('/auth/')) return next();
         req.context = null;
+        req.userName = '';
+        req.principalType = null;
 
         // Bypass: public JSON-RPC methods (Router discovery). Public = auth not
         // REQUIRED — not identity-blind: when the Router forwarded a valid identity
@@ -174,11 +178,13 @@ function createAuthHandlers(config, options = {}) {
         if (req.body && publicMethods.includes(req.body.method)) {
             try {
                 const payload = parseRouterToken(req.headers, config.routerPublicKey);
-                req.user        = payload.user;
-                req.permit      = payload.permit;
-                req.context     = payload.context;
-                req.constraints = payload.constraints;
-                req.meta        = payload.meta;
+                req.user          = payload.user;
+                req.userName      = payload.userName;
+                req.principalType = payload.principalType;
+                req.permit        = payload.permit;
+                req.context       = payload.context;
+                req.constraints   = payload.constraints;
+                req.meta          = payload.meta;
             } catch (_) { /* anonymous public call */ }
             return next();
         }
@@ -197,11 +203,13 @@ function createAuthHandlers(config, options = {}) {
         // Verify Router token
         try {
             const payload = parseRouterToken(req.headers, config.routerPublicKey);
-            req.user        = payload.user;
-            req.permit      = payload.permit;
-            req.context     = payload.context;
-            req.constraints = payload.constraints;
-            req.meta        = payload.meta;
+            req.user          = payload.user;
+            req.userName      = payload.userName;
+            req.principalType = payload.principalType;
+            req.permit        = payload.permit;
+            req.context       = payload.context;
+            req.constraints   = payload.constraints;
+            req.meta          = payload.meta;
             next();
         } catch (e) {
             const status = e.code === -32000 ? 400 : (e.code === -32001 ? 401 : 403);

@@ -33,6 +33,7 @@ module.exports = {
         '<rootDir>/core/user/tests/login-challenge.test.js',
         '<rootDir>/core/user/tests/session-migrate.test.js',
         '<rootDir>/core/user/tests/sliding-session-and-status.test.js',
+        '<rootDir>/core/user/tests/principal-resolve-and-meta.test.js',
         '<rootDir>/core/user/tests/bot-suspend.test.js',
         '<rootDir>/core/gateway/tests/webhook.test.js',
         '<rootDir>/core/gateway/tests/sms-provider.test.js',
@@ -185,6 +186,9 @@ module.exports = {
         '<rootDir>/library/tests/feedback-v133-convergence.test.js',
         // 出站分层、core/agent 原生 OllamaProvider 与跨栈 peer-relay 回归套件（2026-11-12）
         '<rootDir>/library/tests/outbound-peer-ollama.test.js',
+        '<rootDir>/library/tests/outbound-trusted-hosts.test.js',
+        '<rootDir>/library/tests/lock.test.js',
+        '<rootDir>/library/tests/slot.test.js',
         // v1.3.6–v1.3.7 增量能力与对抗性安全深审纯内存回归套件（2026-11-30）
         '<rootDir>/apps/fulfillment/tests/peer-dispatch-enhancements.test.js',
         '<rootDir>/apps/fulfillment/tests/delayed-actions.test.js',
@@ -196,5 +200,6 @@ module.exports = {
         '<rootDir>/tests/unit/security-run2-v137.test.js',
         '<rootDir>/tests/unit/agent-image-generation-hybrid.test.js',
         '<rootDir>/tests/unit/wal-rotate.test.js',
+        '<rootDir>/tests/unit/security-run2-v146.test.js',
     ],
 };

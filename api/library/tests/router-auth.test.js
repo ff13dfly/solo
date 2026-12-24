@@ -50,6 +50,8 @@ describe('router-auth — happy path field extraction (CLAUDE.md §7)', () => {
         };
         const out = parseRouterToken(signHeaders(payload), ROUTER_PUB);
         expect(out.user).toBe('uid-abc123');
+        expect(out.userName).toBe('');
+        expect(out.principalType).toBeNull();
         expect(out.permit).toBe('admin');
         expect(out.context).toBe('task');
         expect(out.constraints).toEqual({ tenantId: 't1', region: 'eu' });
@@ -97,11 +99,32 @@ describe('router-auth — defaults for omitted fields', () => {
         expect(nonStrCtx.context).toBeNull();
     });
 
-    test('return object exposes exactly the seven documented keys', () => {
+    test('return object exposes exactly the nine documented keys', () => {
         const out = parseRouterToken(signHeaders({ user: 'u' }), ROUTER_PUB);
         expect(Object.keys(out).sort()).toEqual(
-            ['constraints', 'context', 'iat', 'iss', 'meta', 'permit', 'user'].sort(),
+            ['constraints', 'context', 'iat', 'iss', 'meta', 'permit', 'principalType', 'user', 'userName'].sort(),
         );
+    });
+
+    test('extracts userName and validates principalType whitelist (rejecting unknown values to null)', () => {
+        const human = parseRouterToken(
+            signHeaders({ user: 'uid-1', userName: '  alice  ', principalType: 'human' }),
+            ROUTER_PUB,
+        );
+        expect(human.userName).toBe('alice');
+        expect(human.principalType).toBe('human');
+
+        for (const valid of ['human', 'system', 'integrator', 'passport', 'guest']) {
+            const out = parseRouterToken(signHeaders({ user: 'u', principalType: valid }), ROUTER_PUB);
+            expect(out.principalType).toBe(valid);
+        }
+
+        const spoofed = parseRouterToken(
+            signHeaders({ user: 'u', userName: 12345, principalType: 'superadmin' }),
+            ROUTER_PUB,
+        );
+        expect(spoofed.userName).toBe('');
+        expect(spoofed.principalType).toBeNull();
     });
 });
 

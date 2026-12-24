@@ -30,7 +30,7 @@ const dns = require('dns').promises;
 const net = require('net');
 const http = require('http');
 const https = require('https');
-const { normalizeHostname, isInternalOrReservedHost } = require('./ssrf');
+const { normalizeHostname, isInternalOrReservedHost, parseIpv6Words } = require('./ssrf');
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
 const MAX_TIMEOUT_MS = 60000;           // 60 s
@@ -46,9 +46,19 @@ const FORBIDDEN_HOST_RE = [
     /\.local$/i,
     /\.internal$/i,
     /(^|\.)metadata\.google\.internal\.?$/i,
-    /\.(nip|sslip|xip)\.io$/i,
+    /(^|\.)(nip|sslip|xip)\.io$/i,
     /(^|\.)(localtest\.me|lvh\.me)$/i,
 ];
+
+const SAFE_CROSS_ORIGIN_REDIRECT_HEADERS = new Set([
+    'accept',
+    'accept-encoding',
+    'accept-language',
+    'user-agent',
+    'range',
+    'if-none-match',
+    'if-modified-since',
+]);
 
 const _dnsCache = new Map();
 
@@ -82,17 +92,30 @@ function parseTrustedPeers(trustedPeersOpt) {
         entries.push({ host: cleanHost || '*', ip: cleanIp });
     };
 
-    if (Array.isArray(trustedPeersOpt)) {
-        for (const item of trustedPeersOpt) {
-            if (!item) continue;
-            if (typeof item === 'string') {
-                const eqIdx = item.indexOf('=');
-                if (eqIdx > 0) addEntry(item.slice(0, eqIdx).trim(), item.slice(eqIdx + 1).trim());
-                else addEntry('*', item.trim());
-            } else if (typeof item === 'object' && item.ip) {
-                addEntry(item.host || '*', item.ip);
+    // Only fall back to ambient process env vars when option is omitted (`undefined` / `null`).
+    // Explicit arrays/strings (including `[]` or a narrowed allowlist) override env rather than merging it.
+    if (trustedPeersOpt !== undefined && trustedPeersOpt !== null) {
+        if (Array.isArray(trustedPeersOpt)) {
+            for (const item of trustedPeersOpt) {
+                if (!item) continue;
+                if (typeof item === 'string') {
+                    const eqIdx = item.indexOf('=');
+                    if (eqIdx > 0) addEntry(item.slice(0, eqIdx).trim(), item.slice(eqIdx + 1).trim());
+                    else addEntry('*', item.trim());
+                } else if (typeof item === 'object' && item.ip) {
+                    addEntry(item.host || '*', item.ip);
+                }
+            }
+        } else if (typeof trustedPeersOpt === 'string') {
+            for (const raw of trustedPeersOpt.split(',')) {
+                const token = raw.trim();
+                if (!token) continue;
+                const eqIdx = token.indexOf('=');
+                if (eqIdx > 0) addEntry(token.slice(0, eqIdx).trim(), token.slice(eqIdx + 1).trim());
+                else addEntry('*', token);
             }
         }
+        return entries;
     }
 
     const soloEnv = String(process.env.SOLO_OUTBOUND_TRUSTED_PEERS || '').trim();
@@ -138,6 +161,97 @@ function isTrustedPeer(hostname, ip, trustedPeersOpt) {
     return peers.some((p) => p.ip === cleanIp && matchHostPattern(cleanHost, p.host));
 }
 
+/**
+ * Parse opt-in trusted HTTPS hostname patterns (`trustedHttpsHosts` / `SOLO_OUTBOUND_TRUSTED_HTTPS_HOSTS`).
+ * Only accepts concrete FQDNs (`meli.w3os.net`) or scoped domain wildcards with >= 2 labels (`*.w3os.net`).
+ * Rejects bare IPs, `*`, single-label TLD wildcards (`*.com`), and forbidden/rebinding hostnames.
+ */
+function parseTrustedHttpsHosts(trustedHttpsHostsOpt) {
+    if (trustedHttpsHostsOpt === false) return [];
+    const patterns = [];
+    const seen = new Set();
+
+    const addPattern = (raw) => {
+        if (typeof raw !== 'string') return;
+        const clean = normalizeHostname(raw.trim());
+        if (!clean || clean === '*' || clean.length > 253) return;
+        if (net.isIP(clean)) return;
+        if (clean.startsWith('*.')) {
+            const base = clean.slice(2);
+            if (!base || base.includes('*') || !base.includes('.') || net.isIP(base)) return;
+            if (isForbiddenHostname(base) || isForbiddenHostname(`x.${base}`)) return;
+        } else {
+            if (clean.includes('*') || !clean.includes('.')) return;
+            if (isForbiddenHostname(clean)) return;
+        }
+        if (!seen.has(clean)) {
+            seen.add(clean);
+            patterns.push(clean);
+        }
+    };
+
+    // Only fall back to SOLO_OUTBOUND_TRUSTED_HTTPS_HOSTS when option is omitted (`undefined` / `null`).
+    if (trustedHttpsHostsOpt !== undefined && trustedHttpsHostsOpt !== null) {
+        if (trustedHttpsHostsOpt instanceof Set) {
+            for (const item of trustedHttpsHostsOpt) addPattern(item);
+        } else if (Array.isArray(trustedHttpsHostsOpt)) {
+            for (const item of trustedHttpsHostsOpt) addPattern(item);
+        } else if (typeof trustedHttpsHostsOpt === 'string') {
+            for (const token of trustedHttpsHostsOpt.split(',')) addPattern(token);
+        }
+        return patterns;
+    }
+
+    const envHosts = String(process.env.SOLO_OUTBOUND_TRUSTED_HTTPS_HOSTS || '').trim();
+    if (envHosts) {
+        for (const token of envHosts.split(',')) addPattern(token);
+    }
+
+    return patterns;
+}
+
+/**
+ * Narrow internal-IP classifier for `trustedHttpsHosts`:
+ * Allows ONLY organization private networks (RFC1918, CGNAT/Tailscale excluding Alibaba ECS
+ * metadata 100.100.100.200, and IPv6 ULA fc00::/7).
+ * NEVER allows loopback (127.0.0.0/8, ::1), unspecified (0.0.0.0/8, ::), link-local / cloud
+ * metadata (169.254.0.0/16, fe80::/10, 100.100.100.200), or multicast/reserved ranges.
+ */
+function isOrgPrivateIp(ip) {
+    const clean = normalizeHostname(ip);
+    if (!clean || !net.isIP(clean)) return false;
+
+    const v6 = typeof parseIpv6Words === 'function' ? parseIpv6Words(clean) : null;
+    if (v6) {
+        const isZero0to4 = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0;
+        if (isZero0to4 && v6[5] === 0xffff) {
+            const v4 = `${(v6[6] >> 8) & 0xff}.${v6[6] & 0xff}.${(v6[7] >> 8) & 0xff}.${v6[7] & 0xff}`;
+            return isOrgPrivateIp(v4);
+        }
+        // IPv6 Unique-Local Address (fc00::/7) only
+        return (v6[0] & 0xfe00) === 0xfc00;
+    }
+
+    if (clean === '100.100.100.200') return false; // Alibaba Cloud ECS metadata — always blocked
+    return (
+        /^10\./.test(clean) ||
+        /^192\.168\./.test(clean) ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(clean) ||
+        /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(clean)
+    );
+}
+
+function isTrustedHttpsHost(hostname, ip, trustedHttpsHostsOpt, protocol) {
+    if (protocol !== 'https:') return false;
+    const cleanHost = normalizeHostname(hostname);
+    const cleanIp = normalizeHostname(ip);
+    if (!cleanHost || net.isIP(cleanHost) || isForbiddenHostname(cleanHost)) return false;
+    if (!isOrgPrivateIp(cleanIp)) return false;
+    const patterns = parseTrustedHttpsHosts(trustedHttpsHostsOpt);
+    if (patterns.length === 0) return false;
+    return patterns.some((p) => matchHostPattern(cleanHost, p));
+}
+
 function dnsLookupWithTimeout(hostname, options, timeoutMs = DNS_LOOKUP_TIMEOUT_MS, lookupFn = dns.lookup) {
     let timer = null;
     const timeoutPromise = new Promise((_, reject) => {
@@ -161,6 +275,8 @@ async function assertPublicHost(hostname, opts = {}) {
     const {
         allowLoopback = false,
         trustedPeers = null,
+        trustedHttpsHosts = null,
+        protocol = null,
         lookupFn = dns.lookup,
         useCache = lookupFn === dns.lookup,
     } = opts;
@@ -215,14 +331,33 @@ async function assertPublicHost(hostname, opts = {}) {
         throw err;
     }
 
+    const validated = [];
+    let matchedTrustedHttpsHost = false;
     for (const r of list) {
         const addr = typeof r === 'string' ? r : r?.address;
-        if (!addr) continue;
-        if (isPrivateOrReservedIp(addr, { allowLoopback }) && !isTrustedPeer(clean, addr, trustedPeers)) {
-            const err = new Error(`outbound: hostname "${hostname}" resolved to private/reserved IP (${addr})`);
-            err.code = 'SSRF_BLOCKED';
-            throw err;
+        if (!addr || typeof addr !== 'string') continue;
+        const cleanAddr = normalizeHostname(addr);
+        const fam = (typeof r === 'object' && (r.family === 4 || r.family === 6))
+            ? r.family
+            : net.isIP(cleanAddr);
+        if (!fam) continue;
+        if (isPrivateOrReservedIp(cleanAddr, { allowLoopback })) {
+            const okPeer = isTrustedPeer(clean, cleanAddr, trustedPeers);
+            const okHttpsHost = !okPeer && isTrustedHttpsHost(clean, cleanAddr, trustedHttpsHosts, protocol);
+            if (!okPeer && !okHttpsHost) {
+                const err = new Error(`outbound: hostname "${hostname}" resolved to private/reserved IP (${addr})`);
+                err.code = 'SSRF_BLOCKED';
+                throw err;
+            }
+            if (okHttpsHost) matchedTrustedHttpsHost = true;
         }
+        validated.push({ address: cleanAddr, family: fam });
+    }
+
+    if (validated.length === 0) {
+        const err = new Error(`outbound: DNS lookup returned no valid IP records for "${hostname}"`);
+        err.code = 'ENOTFOUND';
+        throw err;
     }
 
     if (useCache) {
@@ -230,13 +365,13 @@ async function assertPublicHost(hostname, opts = {}) {
             const oldestKey = _dnsCache.keys().next().value;
             if (oldestKey !== undefined) _dnsCache.delete(oldestKey);
         }
-        _dnsCache.set(clean, { records: list, expiresAt: now + DNS_CACHE_TTL_MS });
+        _dnsCache.set(clean, { records: validated, expiresAt: now + DNS_CACHE_TTL_MS });
     }
 
-    const first = list[0];
-    const firstAddr = typeof first === 'string' ? first : first.address;
-    const firstFamily = (typeof first === 'object' && first.family) ? first.family : (net.isIP(firstAddr) || 4);
-    return { address: firstAddr, family: firstFamily };
+    const first = validated[0];
+    return matchedTrustedHttpsHost
+        ? { address: first.address, family: first.family, matchedTrustedHttpsHost: true }
+        : { address: first.address, family: first.family };
 }
 
 /**
@@ -250,11 +385,25 @@ function pinnedHttpRequest(parsedUrl, {
     maxBodyBytes = MAX_BODY_BYTES,
     pinnedAddress,
     pinnedFamily,
+    forceUrlHost = false,
 }) {
     const isHttps = parsedUrl.protocol === 'https:';
     const transport = isHttps ? https : http;
     const defaultPort = isHttps ? 443 : 80;
     const cleanHost = normalizeHostname(parsedUrl.hostname);
+
+    // Normalize Host header case-insensitively (avoid duplicate `host` + `Host`) and
+    // prevent virtual-host fronting on trustedHttpsHosts private-network connections.
+    const cleanHeaders = {};
+    let callerHostHeader = null;
+    for (const [k, v] of Object.entries(headers || {})) {
+        if (k.toLowerCase() === 'host') {
+            if (!forceUrlHost && callerHostHeader === null) callerHostHeader = v;
+            continue;
+        }
+        cleanHeaders[k] = v;
+    }
+    cleanHeaders.Host = forceUrlHost ? parsedUrl.host : (callerHostHeader || parsedUrl.host);
 
     return new Promise((resolve, reject) => {
         let settled = false;
@@ -274,11 +423,8 @@ function pinnedHttpRequest(parsedUrl, {
             port: parsedUrl.port ? Number(parsedUrl.port) : defaultPort,
             path: (parsedUrl.pathname || '/') + (parsedUrl.search || ''),
             method,
-            headers: {
-                ...headers,
-                Host: headers.Host || headers.host || parsedUrl.host,
-            },
-            servername: cleanHost,
+            headers: cleanHeaders,
+            ...(net.isIP(cleanHost) ? {} : { servername: cleanHost }),
             lookup: (_host, lookupOpts, cb) => {
                 if (typeof lookupOpts === 'function') {
                     return lookupOpts(null, pinnedAddress, pinnedFamily);
@@ -359,6 +505,7 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
  * @param {number} [opts.maxRedirects=5]
  * @param {boolean} [opts.allowLoopback=false]
  * @param {Array|string} [opts.trustedPeers]
+ * @param {Array|Set|string|false} [opts.trustedHttpsHosts] - Opt-in HTTPS-only hostname allowlist for org RFC1918/CGNAT endpoints (never exempts loopback/metadata)
  * @param {Function} [opts.lookupFn]
  */
 async function outboundRequest(urlInput, {
@@ -371,6 +518,7 @@ async function outboundRequest(urlInput, {
     maxRedirects = DEFAULT_MAX_REDIRECTS,
     allowLoopback = false,
     trustedPeers = null,
+    trustedHttpsHosts = null,
     lookupFn = dns.lookup,
 } = {}) {
     let currentUrl = new URL(String(urlInput));
@@ -390,6 +538,8 @@ async function outboundRequest(urlInput, {
     const redirectLimit = followRedirects ? Math.min(Math.max(Number(maxRedirects) || 0, 0), 10) : 0;
 
     let redirectsFollowed = 0;
+    let hopTrustedPeers = trustedPeers;
+    let hopTrustedHttpsHosts = trustedHttpsHosts;
 
     while (true) {
         if (currentUrl.protocol !== 'http:' && currentUrl.protocol !== 'https:') {
@@ -405,7 +555,9 @@ async function outboundRequest(urlInput, {
 
         const pinned = await assertPublicHost(currentUrl.hostname, {
             allowLoopback,
-            trustedPeers,
+            trustedPeers: hopTrustedPeers,
+            trustedHttpsHosts: hopTrustedHttpsHosts,
+            protocol: currentUrl.protocol,
             lookupFn,
         });
 
@@ -417,6 +569,7 @@ async function outboundRequest(urlInput, {
             maxBodyBytes: effectiveMaxBody,
             pinnedAddress: pinned.address,
             pinnedFamily: pinned.family,
+            forceUrlHost: Boolean(pinned.matchedTrustedHttpsHost),
         });
 
         if (REDIRECT_STATUSES.has(res.status) && res.headers.location) {
@@ -434,31 +587,25 @@ async function outboundRequest(urlInput, {
                 err.code = 'SSRF_BLOCKED';
                 throw err;
             }
-            // Strip sensitive headers and drop request body when crossing origins on redirect
+            // Cross-origin redirect containment:
+            //   1. Drop private-network allowlists so an untrusted external origin cannot pivot into LAN/Tailnet.
+            //   2. Keep only safe non-credential headers (allowlist instead of blacklist) and strip stale Host.
+            //   3. Downgrade any non-GET/HEAD method to GET and drop body.
             if (nextUrl.origin !== currentUrl.origin) {
-                for (const hk of Object.keys(currentHeaders)) {
-                    const low = hk.toLowerCase();
-                    if (
-                        low === 'authorization' ||
-                        low === 'proxy-authorization' ||
-                        low === 'cookie' ||
-                        low === 'x-api-key' ||
-                        low === 'x-auth-token' ||
-                        low === 'x-solo-signature' ||
-                        low === 'x-router-token'
-                    ) {
-                        delete currentHeaders[hk];
+                hopTrustedPeers = false;
+                hopTrustedHttpsHosts = false;
+                const filteredHeaders = {};
+                for (const [hk, hv] of Object.entries(currentHeaders)) {
+                    if (SAFE_CROSS_ORIGIN_REDIRECT_HEADERS.has(hk.toLowerCase())) {
+                        filteredHeaders[hk] = hv;
                     }
                 }
-                if (reqBody !== undefined && reqBody !== null) {
+                currentHeaders = filteredHeaders;
+                if (currentMethod !== 'GET' && currentMethod !== 'HEAD') {
                     currentMethod = 'GET';
                     reqBody = undefined;
-                    for (const hk of Object.keys(currentHeaders)) {
-                        const low = hk.toLowerCase();
-                        if (low === 'content-length' || low === 'content-type') {
-                            delete currentHeaders[hk];
-                        }
-                    }
+                } else if (reqBody !== undefined && reqBody !== null) {
+                    reqBody = undefined;
                 }
             }
             if (res.status === 303 || ((res.status === 301 || res.status === 302) && currentMethod === 'POST')) {
@@ -500,6 +647,9 @@ module.exports = {
     isForbiddenHostname,
     isTrustedPeer,
     parseTrustedPeers,
+    isTrustedHttpsHost,
+    parseTrustedHttpsHosts,
+    isOrgPrivateIp,
     pinnedHttpRequest,
     MAX_BODY_BYTES,
     MAX_TIMEOUT_MS,

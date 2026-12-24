@@ -1,6 +1,7 @@
 const axios = require('axios');
 const tweetnacl = require('tweetnacl');
 const bs58 = require('bs58').default || require('bs58');
+const { resolvePrincipalMeta } = require('./auth');
 
 // --- RPC FORWARDING LOGIC ---
 
@@ -39,10 +40,13 @@ async function forwardRequest({
 }) {
     // Generate Level 3 Auth Payload
     const { fulfillmentId: _dropFid, profileId: _dropPid, ...safeSessionMeta } = sessionUser.meta || {};
+    const { userName, principalType } = resolvePrincipalMeta(sessionUser);
     const authPayload = {
         iss: 'router',
         iat: Date.now(),
         user: sessionUser.uid || sessionUser.username || 'anonymous',
+        userName,
+        principalType,
         permit: isAdmin ? 'admin' : 'user',
         constraints: sessionUser.permit?.constraints || {},
         meta: {

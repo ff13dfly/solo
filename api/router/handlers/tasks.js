@@ -271,7 +271,7 @@ async function postWithRetry(url, rpcBody, buildHeaders, redisClient, targetServ
  *      await/retry only bounds how long a task keeps trying in the background, it does
  *      not change the overall at-most-once delivery semantics (still no durable queue).
  */
-async function processTasks(tasks, username, isAdmin, SERVICES, keypair, redisClient, sourceService, CAPABILITY_MAP, traceCtx = null, constraints = null) {
+async function processTasks(tasks, username, isAdmin, SERVICES, keypair, redisClient, sourceService, CAPABILITY_MAP, traceCtx = null, constraints = null, principalMeta = null) {
     if (!Array.isArray(tasks) || tasks.length === 0) return;
 
     console.log(`[Tasks] Dispatching ${tasks.length} background operations from ${sourceService}...`);
@@ -413,9 +413,24 @@ async function processTasks(tasks, username, isAdmin, SERVICES, keypair, redisCl
                 ? ((constraints && constraints.$owner) ? constraints : { ...(constraints || {}), $owner: task._owner })
                 : constraints;
 
+            const VALID_PRINCIPAL_TYPES = new Set(['human', 'system', 'integrator', 'passport', 'guest']);
+            const rawUserName = (principalMeta && typeof principalMeta.userName === 'string')
+                ? principalMeta.userName.replace(/[\r\n\x00-\x1f\x7f]/g, ' ').trim().slice(0, 128)
+                : '';
+            let effectivePrincipalType = (principalMeta && typeof principalMeta.principalType === 'string' && VALID_PRINCIPAL_TYPES.has(principalMeta.principalType))
+                ? principalMeta.principalType
+                : null;
+            // When fulfillment downgrades an unscoped system/admin caller to a tenant $owner scope,
+            // never forward principalType='system' alongside constraints.$owner.
+            if (hasTaskOwner && effectivePrincipalType === 'system') {
+                effectivePrincipalType = 'passport';
+            }
+
             const baseAuthPayload = {
                 iss: 'router',
                 user: username,
+                ...(rawUserName ? { userName: rawUserName } : {}),
+                ...(effectivePrincipalType ? { principalType: effectivePrincipalType } : {}),
                 permit: effectiveIsAdmin ? 'admin' : 'user',
                 context: 'task',
                 ...(effectiveConstraints && typeof effectiveConstraints === 'object' && Object.keys(effectiveConstraints).length ? { constraints: effectiveConstraints } : {}),

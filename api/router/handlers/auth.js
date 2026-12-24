@@ -171,6 +171,74 @@ function _resetRenewalCacheForTest() {
     sessionRenewCheckedAt.clear();
 }
 
+const VALID_PRINCIPAL_TYPES = new Set(['human', 'system', 'integrator', 'passport', 'guest']);
+
+function guestSession() {
+    return { username: 'guest', permit: { allow_all: false, services: {} }, principalType: 'guest' };
+}
+
+function isIntegratorClass(raw) {
+    return typeof raw === 'string' && raw.trim().toLowerCase() === 'integrator';
+}
+
+function sanitizeUserName(raw) {
+    if (typeof raw !== 'string') return '';
+    return raw.replace(/[\r\n\x00-\x1f\x7f]/g, ' ').trim().slice(0, 128);
+}
+
+/**
+ * Derive authoritative display name (`userName`) and identity classification
+ * (`principalType`) from a resolved sessionUser object.
+ *
+ * Orthogonal to `permit` ('admin' | 'user'):
+ *   - 'human'      : internal human account (including administrator / operator / normal users)
+ *   - 'system'     : internal system bot (`system.*` with botClass !== 'integrator')
+ *   - 'integrator' : external PoLP integrator bot (`botClass === 'integrator'`)
+ *   - 'passport'   : external user authenticated via passport anchor
+ *   - 'guest'      : unauthenticated / anonymous caller
+ */
+function resolvePrincipalMeta(sessionUser) {
+    if (!sessionUser || typeof sessionUser !== 'object') {
+        return { userName: '', principalType: 'guest' };
+    }
+    const uid = sanitizeUserName(typeof sessionUser.uid === 'string' ? sessionUser.uid : '');
+    const rawName = sanitizeUserName(
+        (typeof sessionUser.name === 'string' && sessionUser.name.trim())
+            ? sessionUser.name
+            : (typeof sessionUser.username === 'string' ? sessionUser.username : '')
+    );
+
+    const isGuest = !uid && (!rawName || rawName === 'guest' || rawName === 'anonymous');
+    if (isGuest) {
+        return { userName: '', principalType: 'guest' };
+    }
+
+    const isExternal = sessionUser.type === 'external'
+        || sessionUser.kind === 'external'
+        || sessionUser.type === 'passport'
+        || Boolean(sessionUser.meta?.passport);
+
+    let principalType = null;
+    if (typeof sessionUser.principalType === 'string' && VALID_PRINCIPAL_TYPES.has(sessionUser.principalType)) {
+        principalType = sessionUser.principalType;
+    } else if (isExternal) {
+        principalType = 'passport';
+    } else if (sessionUser.type === 'bot' || uid.startsWith('system.')) {
+        principalType = isIntegratorClass(sessionUser.botClass) ? 'integrator' : 'system';
+    } else {
+        principalType = 'human';
+    }
+
+    const userName = (rawName && rawName !== 'guest' && rawName !== 'anonymous')
+        ? rawName
+        : uid;
+
+    return {
+        userName,
+        principalType,
+    };
+}
+
 // --- SESSION & USER RESOLUTION ---
 
 /**
@@ -188,7 +256,7 @@ function _resetRenewalCacheForTest() {
  *      of how it's stored in Redis.
  */
 async function resolveSessionUser(token, redisClient) {
-    let sessionUser = { username: 'guest', permit: { allow_all: false, services: {} } };
+    let sessionUser = { username: 'guest', permit: { allow_all: false, services: {} }, principalType: 'guest' };
 
     if (!token || !redisClient || !redisClient.isOpen) {
         return sessionUser;
@@ -219,85 +287,86 @@ async function resolveSessionUser(token, redisClient) {
     // a bot kept its issuance-time permit snapshot until token TTL, i.e. permit
     // changes bit humans instantly but not machines (the higher-risk principal).
     if (sessionUser.uid) {
-        // External passports are anchored under USER:PASSPORT:, never user:{uid} — the
-        // account-lifecycle gates below must not read their missing user record as "deleted".
+        // External passports are anchored under USER:PASSPORT:, never user:{uid} — check
+        // `isExternal` first so passport anchors never cross into internal keyspaces.
         const isExternal = sessionUser.type === 'external'
             || sessionUser.kind === 'external'
             || sessionUser.type === 'passport'
             || Boolean(sessionUser.meta?.passport);
-        try {
-            const userStr = await redisClient.get(`user:${sessionUser.uid}`);
-            if (userStr) {
-                const userData = JSON.parse(userStr);
-                // Account lifecycle bites live sessions immediately — symmetric with the bot
-                // branch below. Deleting/suspending an account used to leave every already
-                // issued token authorized until TTL, and admin/operator tokens self-renew
-                // (see the sliding-expiry block), so "until TTL" could mean indefinitely.
-                // Truthiness guard, as for bots: records predating STATUS carry no `status`
-                // field and must keep working.
-                if (userData.status && userData.status !== 'ACTIVE') {
-                    console.warn(`[Auth] User ${sessionUser.uid} is ${userData.status} — rejecting live session`);
-                    return { username: 'guest', permit: { allow_all: false, services: {} } };
-                }
-                if (userData.permit) {
-                    sessionUser.permit = userData.permit;
-                }
-                if (userData.role) {
-                    sessionUser.role = userData.role;   // RBAC assigned role (informational)
-                }
-                // POWER = account tier (admin/operator/normal) — distinct from RBAC role.
-                if (userData.categories?.POWER) {
-                    sessionUser.power = userData.categories.POWER;
-                }
-                // Hot-sync opt-in slidingSession policy from live user record so admin
-                // enable/disable takes effect immediately without re-login or stale renewal.
-                // Never honor slidingSession for bot-typed or system.* records.
-                const isBotRecord = userData.type === 'bot' || String(sessionUser.uid).startsWith('system.');
-                sessionUser.slidingSession = !isBotRecord && userData.slidingSession === true;
-                if (!isBotRecord && userData.maxSessionAgeSec !== undefined && userData.maxSessionAgeSec !== null) {
-                    sessionUser.maxSessionAgeSec = userData.maxSessionAgeSec;
+        if (isExternal) {
+            sessionUser.principalType = 'passport';
+        } else {
+            try {
+                const userStr = await redisClient.get(`user:${sessionUser.uid}`);
+                if (userStr) {
+                    const userData = JSON.parse(userStr);
+                    if (userData.status && userData.status !== 'ACTIVE') {
+                        console.warn(`[Auth] User ${sessionUser.uid} is ${userData.status} — rejecting live session`);
+                        return guestSession();
+                    }
+                    if (userData.permit) {
+                        sessionUser.permit = userData.permit;
+                    }
+                    if (userData.role) {
+                        sessionUser.role = userData.role;   // RBAC assigned role (informational)
+                    }
+                    // POWER = account tier (admin/operator/normal) — distinct from RBAC role.
+                    if (userData.categories?.POWER) {
+                        sessionUser.power = userData.categories.POWER;
+                    }
+                    // Hot-sync opt-in slidingSession policy & principal metadata from live user record.
+                    const isBotRecord = userData.type === 'bot' || String(sessionUser.uid).startsWith('system.');
+                    const cleanName = sanitizeUserName(userData.name);
+                    if (cleanName) {
+                        sessionUser.name = cleanName;
+                    }
+                    if (isBotRecord) {
+                        sessionUser.botClass = isIntegratorClass(userData.botClass) ? 'integrator' : 'internal';
+                        sessionUser.principalType = sessionUser.botClass === 'integrator' ? 'integrator' : 'system';
+                    } else {
+                        sessionUser.principalType = 'human';
+                    }
+                    sessionUser.slidingSession = !isBotRecord && userData.slidingSession === true;
+                    if (!isBotRecord && userData.maxSessionAgeSec !== undefined && userData.maxSessionAgeSec !== null) {
+                        sessionUser.maxSessionAgeSec = userData.maxSessionAgeSec;
+                    } else {
+                        delete sessionUser.maxSessionAgeSec;
+                    }
+                    liveRecordVerified = !isBotRecord;
+                } else if (sessionUser.uid.startsWith('system.')) {
+                    const botStr = await redisClient.get(`user:bot:${sessionUser.uid}`);
+                    if (botStr) {
+                        const botData = JSON.parse(botStr);
+                        if (botData.status && botData.status !== 'ACTIVE') {
+                            console.warn(`[Auth] Bot ${sessionUser.uid} is ${botData.status} — rejecting live session`);
+                            return guestSession();
+                        }
+                        if (botData.permit) {
+                            sessionUser.permit = botData.permit;
+                        }
+                        sessionUser.name = sanitizeUserName(botData.name) || sessionUser.uid;
+                        sessionUser.botClass = isIntegratorClass(botData.botClass) ? 'integrator' : 'internal';
+                        sessionUser.principalType = sessionUser.botClass === 'integrator' ? 'integrator' : 'system';
+                    } else if (sessionUser.type === 'bot') {
+                        console.warn(`[Auth] Bot ${sessionUser.uid} has no bot record — rejecting live session`);
+                        return guestSession();
+                    } else {
+                        sessionUser.principalType = isIntegratorClass(sessionUser.botClass) ? 'integrator' : 'system';
+                    }
                 } else {
-                    delete sessionUser.maxSessionAgeSec;
+                    console.warn(`[Auth] User ${sessionUser.uid} has no account record — rejecting live session`);
+                    return guestSession();
                 }
-                liveRecordVerified = !isBotRecord;
-            } else if (sessionUser.uid.startsWith('system.')) {
-                const botStr = await redisClient.get(`user:bot:${sessionUser.uid}`);
-                if (botStr) {
-                    const botData = JSON.parse(botStr);
-                    // Suspension bites live sessions immediately: a non-ACTIVE bot
-                    // resolves to guest even if its session token is still in Redis.
-                    if (botData.status && botData.status !== 'ACTIVE') {
-                        console.warn(`[Auth] Bot ${sessionUser.uid} is ${botData.status} — rejecting live session`);
-                        return { username: 'guest', permit: { allow_all: false, services: {} } };
-                    }
-                    if (botData.permit) {
-                        sessionUser.permit = botData.permit;
-                    }
-                } else if (sessionUser.type === 'bot') {
-                    // Hard-deleted bot record (user.bot.delete): real bot sessions carry
-                    // type:'bot' (set at issuance in bot.js) and must fail closed when
-                    // their user:bot:{uid} record is deleted.
-                    console.warn(`[Auth] Bot ${sessionUser.uid} has no bot record — rejecting live session`);
-                    return { username: 'guest', permit: { allow_all: false, services: {} } };
+            } catch (err) {
+                console.error('[Auth] Dynamic permit loading failed:', err.message);
+                // Fail closed for ALL privileged tiers, allow_all accounts, and bot principals.
+                const claimed = sessionUser.power || sessionUser.role;
+                const isBotPrincipal = sessionUser.type === 'bot' || String(sessionUser.uid).startsWith('system.');
+                const hasAllowAll = sessionUser.permit?.allow_all === true || sessionUser.permit === adminRole;
+                if (claimed === adminRole || claimed === operatorRole || hasAllowAll || isBotPrincipal) {
+                    console.warn(`[Auth] Refusing privileged/bot session for ${sessionUser.uid}: permit refresh failed`);
+                    return guestSession();
                 }
-            } else if (!isExternal) {
-                // Hard-deleted internal account: the record is gone, so there is nothing left
-                // to refresh from and the permit frozen into the session at login time would
-                // otherwise keep working. Only reachable for internal principals — bots took
-                // the branch above, passports are excluded by isExternal, and the administrator
-                // service mints sessions with no uid at all (this whole block is skipped).
-                console.warn(`[Auth] User ${sessionUser.uid} has no account record — rejecting live session`);
-                return { username: 'guest', permit: { allow_all: false, services: {} } };
-            }
-        } catch (err) {
-            console.error('[Auth] Dynamic permit loading failed:', err.message);
-            // Fail closed for privileged tiers. Falling through here means "authorize at the
-            // last known privilege level", which turns a Redis blip into an admin bypass.
-            // Normal users keep the degraded path — their blast radius is their own permit.
-            const claimed = sessionUser.power || sessionUser.role;
-            if (claimed === adminRole || claimed === operatorRole) {
-                console.warn(`[Auth] Refusing ${claimed} session for ${sessionUser.uid}: permit refresh failed`);
-                return { username: 'guest', permit: { allow_all: false, services: {} } };
             }
         }
     }
@@ -307,7 +376,7 @@ async function resolveSessionUser(token, redisClient) {
     const remainingAgeSec = computeRemainingMaxAgeSec(sessionUser, Date.now());
     if (remainingAgeSec !== null && remainingAgeSec <= 0) {
         console.warn(`[Auth] Session for ${sessionUser.uid || sessionUser.username} exceeded maxSessionAgeSec — rejecting`);
-        return { username: 'guest', permit: { allow_all: false, services: {} } };
+        return guestSession();
     }
 
     // SLIDING EXPIRATION: Auto-renew admin/operator sessions OR internal accounts
@@ -332,6 +401,12 @@ async function resolveSessionUser(token, redisClient) {
         sessionUser.permit = { allow_all: (tier === adminRole), services: {} };
     } else if (typeof sessionUser.permit === 'string') {
         sessionUser.permit = { allow_all: (sessionUser.permit === adminRole), services: {} };
+    }
+
+    // Ensure principalType is always populated on resolved sessions (covers administrator
+    // sessions with no uid and degraded fallback sessions).
+    if (!sessionUser.principalType || !VALID_PRINCIPAL_TYPES.has(sessionUser.principalType)) {
+        sessionUser.principalType = resolvePrincipalMeta(sessionUser).principalType;
     }
 
     return sessionUser;
@@ -384,7 +459,7 @@ function isLoopbackRequest(req) {
  */
 function checkPermission(permit, service, method) {
     if (!permit) return false;
-    if (permit.allow_all) return true;
+    if (permit.allow_all === true) return true;
     if (!permit.services || typeof permit.services !== 'object') return false;
     if (!Object.prototype.hasOwnProperty.call(permit.services, service)) return false;
 
@@ -423,6 +498,7 @@ function resolveTargetService(method, SERVICES) {
 
 module.exports = {
     resolveSessionUser,
+    resolvePrincipalMeta,
     extractToken,
     isAdmin,
     isLoopbackRequest,

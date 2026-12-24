@@ -879,3 +879,48 @@ history 记录中的 `reason` 字段使用以下标准码：
 | `LANE_HOLD_TIMEOUT` | v1.8：车道租约持有超过 `maxHoldMs` |
 | `LANE_CASCADE` | v1.8：车道持有者异常挂起导致排队单连带挂起 |
 | `PREPARE_FAILED` | v1.8：`transition.prepare` 准备算子失败（建议值，可自定义） |
+
+---
+
+## 附录 D. 生产编排配方：父子履约终局联动与异步启动范式
+
+### D.1 父子履约终局联动（消灭业务层 `while (true)` 子单轮询）
+
+当父履约（如套图/批量批处理）需扇出 1 个或 N 个子履约并在子单进入终态时自动推动父单，**严禁在业务算子里开 `while (true)` 定时轮询 `fulfillment.instance.get`**（占用请求线程、服务重启丢失状态）。标准编排直接组合已内置的 `fulfillment.barrier.*` 与 `v1.8` `kind: "barrier_checkin"`：
+
+1. **建屏障（支持 1:1 与 1:N）**：父单扇出前调 `fulfillment.barrier.create`：
+   ```json
+   {
+     "barrierKey": "suite:FL-20261222-0001",
+     "expectedCount": 4,
+     "ttlMs": 960000,
+     "onSettled": {
+       "target": "fulfillment",
+       "instanceId": "FL-20261222-0001",
+       "event": "children_settled",
+       "failedEvent": "children_failed",
+       "timeoutEvent": "children_timed_out"
+     }
+   }
+   ```
+   > 仅编排 1 个子单时传 `expectedCount: 1` 即可复用同一套终局回调，无需单独协议。
+2. **建子单携带屏障键**：创建每个子单时写入 `meta.batchBarrierKey = "suite:FL-20261222-0001"`。
+3. **子单终态自动打卡**：子单 Profile 在每条进入终态（`COMPLETED` / `FAILED` / `CANCELLED`）的跃迁上挂一条 `kind: "barrier_checkin"` 动作：
+   ```json
+   {
+     "kind": "barrier_checkin",
+     "barrierKey": { "var": "instance.meta.batchBarrierKey" },
+     "itemId": { "var": "instance.id" },
+     "outcome": "DONE",
+     "skipIfEmpty": true
+   }
+   ```
+4. **超时与孤儿兜底**：定时巡检调 `fulfillment.barrier.reap` 会在超过 `ttlMs` 时原子结算为 `EXPIRED` 并触发 `timeoutEvent` 推进父单，避免父单永久挂死。
+
+### D.2 异步启动标准范式（严禁进程内 `setImmediate` 野任务）
+
+`fulfillment.instance.create` 固定落库在 `DRAFT` 且不派 `_tasks`。需要「建单即异步开跑且重启可自动续跑」时，按以下三步收口：
+
+1. **幂等建单**：调 `fulfillment.instance.create({ sourceId, profileId, idempotent: true, meta })` 落盘 `DRAFT`。
+2. **立即首跳发 `_tasks`**：紧接着调 `fulfillment.instance.transition({ id, event: "start" })` 切到 `DISPATCHED`，由该跃迁声明的 `actions` 经 Router `_tasks` 异步驱动下游算子（自带 `idempotency_key` 与失败入 `ERROR:QUEUE:router` 留痕）。
+3. **配置 `stateTtls` 重启自愈**：在 Profile 中声明 `stateTtls.DISPATCHED`（例如 `{ "ttlMs": 300000, "event": "dispatch_timeout" }`）配合 `reap` 定时收割。即使进程在 `_tasks` 尚未投递前崩溃重启，超时收割也会把卡在 `DISPATCHED` 的实例安全拉入重试或人工协办，彻底消除 `setImmediate` 进程内野任务丢单风险。
