@@ -36,7 +36,7 @@ module.exports = {
             context.candidates = context.candidates.filter(cap => !cap.includes('[工作流名称:'));
         }
         logger.info(`[Qwen] Purpose Detection - Phase ${phase}${noWorkflow ? ' [noWorkflow]' : ''}${memory ? ' [with Memory]' : ''}`);
-        const targetModel = model || MODEL_CHAT;
+        const targetModel = this._resolveModel(model, this.defaultChatModel || MODEL_CHAT);
         const lang = this.config.language || 'zh';
 
         if (phase === 1) {
@@ -96,7 +96,7 @@ module.exports = {
 
     async focus({ text, memory = '', workflow, currentParams, missingFields, model }) {
         logger.info(`[Qwen] Focus - Parameter Extraction${memory ? ' [with Memory]' : ''}`);
-        const targetModel = model || MODEL_CHAT;
+        const targetModel = this._resolveModel(model, this.defaultChatModel || MODEL_CHAT);
         const lang = this.config.language || 'zh';
 
         const now = new Date();

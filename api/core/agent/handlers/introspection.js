@@ -116,15 +116,26 @@ const methods = [
     },
 
     // 2 Dots
-    // qwen general → { success, text, metadata }; qwen product (extractProductInfo) & gemini →
+    // qwen / ollama → { success, text, data?, metadata }; qwen product (extractProductInfo) & gemini →
     // { success, data, metadata }. Only success + metadata are common. Legacy
     // ['intent','entities','description'] were fictional.
-    { name: 'agent.image.parse', params: [{ name: 'image', type: 'string', maxLength: 10485760 }, { name: 'mode', type: 'string', optional: true, maxLength: 64, description: "'general' (default) | 'product' — product mode extracts structured product info" }, { name: 'images', type: 'array', optional: true, description: 'Used in product mode for multi-image extraction' }, { name: 'schema', type: 'object', optional: true }, { name: 'model', type: 'string', optional: true, maxLength: 128 }], returns: ['success'], returns_schema: [
+    { name: 'agent.image.parse', params: [
+        { name: 'image', type: 'string', optional: true, maxLength: 10485760, description: 'Primary image (base64, Data URI, or public HTTP(S) URL; optional when images[] is provided)' },
+        { name: 'images', type: 'array', optional: true, description: 'Multi-image inputs (base64, Data URI, public URL, or { data|image, mimeType?, role? })' },
+        { name: 'mimeType', type: 'string', optional: true, maxLength: 64, description: 'Optional explicit MIME type for raw base64 inputs (auto-sniffed when omitted)' },
+        { name: 'prompt', type: 'string', optional: true, maxLength: 32000, description: 'Custom vision instruction / structured extraction prompt (overrides built-in scene preset)' },
+        { name: 'scene', type: 'string', optional: true, maxLength: 64, description: 'Built-in vision prompt preset when prompt is omitted' },
+        { name: 'lang', type: 'string', optional: true, maxLength: 16, description: "Output language hint (e.g. 'zh' | 'en')" },
+        { name: 'mode', type: 'string', optional: true, maxLength: 64, description: "'general' (default) | 'product' — product mode extracts structured product info" },
+        { name: 'schema', type: 'object', optional: true, description: 'Optional JSON schema appended to the vision prompt for structured extraction' },
+        { name: 'model', type: 'string', optional: true, maxLength: 128 },
+        { name: 'think', type: 'boolean', optional: true, description: 'Optional reasoning toggle for thinking-capable models (Ollama / Qwen 3+)' },
+    ], returns: ['success'], returns_schema: [
         { name: 'success', type: 'boolean', required: true },
-        { name: 'text', type: 'string' },    // qwen general mode
-        { name: 'data', type: 'object' },     // qwen product mode + gemini (parsed JSON / { text })
+        { name: 'text', type: 'string' },    // qwen / ollama general mode
+        { name: 'data', type: 'object' },     // parsed JSON (qwen / ollama / gemini) or { text } (gemini fallback)
         { name: 'metadata', type: 'object', required: true },
-    ], description: 'Parse image; mode=product extracts structured product info', ai: true },
+    ], description: 'Parse one or more images with optional custom prompt/schema; mode=product extracts structured product info', ai: true },
     // Unified image editing / compositing contract across Gemini Image 3, Qwen/Wanxiang, and
     // storage.asset direct bridge (`storeAsset: true` returns zero-Base64 `{ assetId, url, items }`).
     {
@@ -305,7 +316,7 @@ const methods = [
     // success path spreads parsed JSON (categoryId/categoryName/confidence/reason) but these are
     // only present when JSON parsed; error path → { success:false, error, metadata }. So only
     // success + metadata are guaranteed. The four legacy keys are conditional, not required.
-    { name: 'agent.image.classify', params: [{ name: 'image', type: 'string', maxLength: 10485760, description: 'Image as data URI' }, { name: 'categories', type: 'array', description: 'Category candidates [{id, label, parentId}]' }, { name: 'provider', type: 'string', optional: true, maxLength: 64, description: "'qwen' | 'gemini'" }, { name: 'lang', type: 'string', optional: true, maxLength: 64 }, { name: 'model', type: 'string', optional: true, maxLength: 128 }], returns: ['success'], returns_schema: [
+    { name: 'agent.image.classify', params: [{ name: 'image', type: 'string', maxLength: 10485760, description: 'Image as base64, Data URI, or public HTTP(S) URL' }, { name: 'mimeType', type: 'string', optional: true, maxLength: 64 }, { name: 'categories', type: 'array', description: 'Category candidates [{id, label, parentId}]' }, { name: 'provider', type: 'string', optional: true, maxLength: 64, description: "'qwen' | 'gemini'" }, { name: 'lang', type: 'string', optional: true, maxLength: 64 }, { name: 'model', type: 'string', optional: true, maxLength: 128 }], returns: ['success'], returns_schema: [
         { name: 'success', type: 'boolean', required: true },
         { name: 'categoryId', type: 'string' },
         { name: 'categoryName', type: 'string' },
@@ -316,7 +327,7 @@ const methods = [
     ], description: 'Classify product image against a category list using VL model', ai: false },
     // qwen scanLabel → { success, sku, barcode } on EVERY path (sku/barcode set to null when not
     // found, and even the error catch returns them). No metadata. Only QwenProvider implements it.
-    { name: 'agent.label.scan', params: [{ name: 'image', type: 'string', maxLength: 1048576, description: 'JPEG base64 of product label (no data-URL prefix)' }, { name: 'model', type: 'string', optional: true, maxLength: 128 }], returns: ['sku', 'barcode'], returns_schema: [
+    { name: 'agent.label.scan', params: [{ name: 'image', type: 'string', maxLength: 1048576, description: 'Product label image (base64, Data URI, or public HTTP(S) URL)' }, { name: 'mimeType', type: 'string', optional: true, maxLength: 64 }, { name: 'model', type: 'string', optional: true, maxLength: 128 }], returns: ['sku', 'barcode'], returns_schema: [
         { name: 'success', type: 'boolean', required: true },
         { name: 'sku', type: 'string' },       // nullable (null when not found)
         { name: 'barcode', type: 'string' },   // nullable (null when not found)
@@ -332,7 +343,12 @@ const methods = [
     // fictional — the extracted payload lives under `data`.
     // `schema` was implemented by both providers but undeclared — same contract gap as
     // agent.chat's `messages` (docs/feedback/agent-chat-contract-hides-provider-capability.md).
-    { name: 'agent.text.parse', params: [{ name: 'text', type: 'string', maxLength: 4000 }, { name: 'schema', type: 'object', optional: true, description: 'Desired output shape; honored by qwen and gemini (qwen returns the raw string under `data` when omitted)' }, { name: 'model', type: 'string', optional: true, maxLength: 128 }], returns: ['success', 'data'], returns_schema: [
+    { name: 'agent.text.parse', params: [
+        { name: 'text', type: 'string', maxLength: 4000 },
+        { name: 'schema', type: 'object', optional: true, description: 'Desired output shape; honored by qwen, ollama, openai, and gemini (qwen returns the raw string under `data` when omitted)' },
+        { name: 'model', type: 'string', optional: true, maxLength: 128 },
+        { name: 'think', type: 'boolean', optional: true, description: 'Optional reasoning toggle for thinking-capable models (Ollama / Qwen 3+)' },
+    ], returns: ['success', 'data'], returns_schema: [
         { name: 'success', type: 'boolean', required: true },
         { name: 'data', required: true },        // parsed object OR raw string (qwen passes raw when no schema)
         { name: 'metadata', type: 'object', required: true },

@@ -1,21 +1,31 @@
 const PromptBuilder = require('../../logic/prompt');
 const { createLogger } = require('../../../../library/logger');
-const { MODEL_VL, VL_API, MODEL_EMBED, EMBED_API } = require('./constants');
+const { MODEL_VL, MODEL_EMBED, EMBED_API } = require('./constants');
+const {
+    MAX_IMAGES_PER_REQUEST,
+    normalizeImageUri,
+    collectImageInputs,
+    extractJsonObject,
+    extractCompatContent,
+    extractCompatUsage,
+} = require('./helpers');
 const tokenLogger = require('../../lib/tokenLogger');
 
 const logger = createLogger('agent');
+const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 module.exports = {
     async extractProductInfo({ images, schema, meta, model }) {
         logger.info('[Qwen] Extracting Product Info (Grouped Strategy)...');
-        const targetModel = model || MODEL_VL;
+        const targetModel = this._resolveModel(model, this.defaultVlModel || MODEL_VL);
         const lang = this.config.language || 'zh';
 
-        const appearanceGroup = images.filter(img =>
-            ['front', 'left', 'right', 'label'].includes(img.meta?.role) || !img.meta?.role
+        const safeImages = (Array.isArray(images) ? images : (images ? [images] : [])).slice(0, MAX_IMAGES_PER_REQUEST);
+        const appearanceGroup = safeImages.filter(img =>
+            ['front', 'left', 'right', 'label'].includes(img?.meta?.role) || !img?.meta?.role
         );
-        const technicalGroup = images.filter(img =>
-            ['back', 'nameplate', 'specs', 'specs_close'].includes(img.meta?.role)
+        const technicalGroup = safeImages.filter(img =>
+            ['back', 'nameplate', 'specs', 'specs_close'].includes(img?.meta?.role)
         );
 
         if (appearanceGroup.length === 0 && technicalGroup.length > 0) appearanceGroup.push(...technicalGroup);
@@ -24,23 +34,23 @@ module.exports = {
         const runExtraction = async (groupImages, focus) => {
             if (groupImages.length === 0) return null;
             const prompt = PromptBuilder.buildProductExtraction(lang, schema, meta, focus);
-            const content = groupImages.map(img => ({ image: `data:image/jpeg;base64,${img.data}` }));
-            content.push({ text: prompt });
+            const imageUris = collectImageInputs({ images: groupImages });
+            if (imageUris.length === 0) return null;
+            const content = imageUris.map((url) => ({
+                type: 'image_url',
+                image_url: { url },
+            }));
+            content.push({ type: 'text', text: prompt });
 
-            const response = await this._callApi(VL_API, {
-                input: { messages: [{ role: 'user', content }] },
-                parameters: { result_format: 'message' }
+            const response = await this._callCompatApi({
+                messages: [{ role: 'user', content }],
             }, targetModel);
 
-            if (response.output?.choices) {
-                const choiceContent = response.output.choices[0].message.content;
-                const text = typeof choiceContent === 'string' ? choiceContent : (choiceContent[0].text || '');
-                try {
-                    const match = text.match(/\{[\s\S]*\}/);
-                    if (match) return JSON.parse(match[0]);
-                } catch (e) {
-                    logger.warn(`[Qwen] Group ${focus} parse failed:`, text.substring(0, 100));
-                }
+            const text = extractCompatContent(response);
+            if (typeof text === 'string' && text) {
+                const parsed = extractJsonObject(text);
+                if (parsed && !Array.isArray(parsed)) return parsed;
+                logger.warn(`[Qwen] Group ${focus} parse failed:`, text.substring(0, 100));
             }
             return null;
         };
@@ -57,14 +67,17 @@ module.exports = {
             const languages = ['zh', 'en', 'ja', 'ko'];
 
             languages.forEach(l => {
-                const dataA = resA?.[l] || {};
-                const dataB = resB?.[l] || {};
+                const rawA = resA?.[l];
+                const rawB = resB?.[l];
+                const dataA = (rawA && typeof rawA === 'object' && !Array.isArray(rawA)) ? rawA : {};
+                const dataB = (rawB && typeof rawB === 'object' && !Array.isArray(rawB)) ? rawB : {};
                 finalResults[l] = {};
                 const allFields = new Set([...Object.keys(dataA), ...Object.keys(dataB)]);
 
                 allFields.forEach(field => {
-                    const valA = dataA[field];
-                    const valB = dataB[field];
+                    if (PROTO_KEYS.has(field)) return;
+                    const valA = Object.prototype.hasOwnProperty.call(dataA, field) ? dataA[field] : undefined;
+                    const valB = Object.prototype.hasOwnProperty.call(dataB, field) ? dataB[field] : undefined;
                     let winner = valA;
                     const isTechField = ['specs', 'sku', 'model'].includes(field.toLowerCase());
                     const isAppField = ['name', 'description', 'title'].includes(field.toLowerCase());
@@ -83,58 +96,79 @@ module.exports = {
                 metadata: { provider: 'qwen', model: targetModel, strategy: 'grouped', groups: { a: appearanceGroup.length, b: technicalGroup.length } }
             };
         } catch (error) {
+            if (error._isNetwork) throw error;
             logger.error('[Qwen] Grouped Extraction Failed:', error.message);
             return { success: false, error: `分组提取失败: ${error.message}`, metadata: { provider: 'qwen', model: targetModel } };
         }
     },
 
-    async parseImage({ image, scene, lang, model }) {
+    async parseImage({ image, images, prompt, schema, scene, lang, model, mimeType, think } = {}) {
         logger.info('[Qwen] Parsing Image...');
-        const targetModel = model || MODEL_VL;
+        const targetModel = this._resolveModel(model, this.defaultVlModel || MODEL_VL);
         const targetLang = lang || this.config.language || 'zh';
-        const prompt = PromptBuilder.buildVision(scene, targetLang);
 
         try {
-            const response = await this._callApi(VL_API, {
-                input: {
-                    messages: [{
-                        role: 'user',
-                        content: [
-                            { image: image },
-                            { text: prompt }
-                        ]
-                    }]
-                }
-            }, targetModel);
-
-            if (response.output?.choices) {
-                if (response.usage) {
-                    tokenLogger.log({ 
-                        method: 'agent.image.parse', 
-                        model: targetModel, 
-                        provider: 'qwen', 
-                        inputTokens: response.usage.input_tokens || 0, 
-                        outputTokens: response.usage.output_tokens || 0 
-                    });
-                }
-                const content = response.output.choices[0].message.content;
-                const text = typeof content === 'string' ? content : (content[0].text || '');
-                return { 
-                    success: true, 
-                    text, 
-                    metadata: { 
-                        provider: 'qwen', 
-                        model: targetModel, 
-                        request_id: response.request_id,
-                        usage: response.usage ? {
-                            inputTokens: response.usage.input_tokens,
-                            outputTokens: response.usage.output_tokens,
-                            totalTokens: response.usage.input_tokens + response.usage.output_tokens
-                        } : null
-                    } 
-                };
+            const imageUris = collectImageInputs({ image, images, mimeType });
+            if (imageUris.length === 0) {
+                throw new Error('Missing required image input');
             }
-            throw new Error(response.message || 'No output from Qwen VL');
+
+            let effectivePrompt = (typeof prompt === 'string' && prompt.trim())
+                ? prompt.trim()
+                : PromptBuilder.buildVision(scene, targetLang);
+
+            if (schema && typeof schema === 'object') {
+                effectivePrompt = [
+                    effectivePrompt,
+                    '',
+                    'Extract structured information strictly according to this JSON schema:',
+                    JSON.stringify(schema, null, 2),
+                    'Return ONLY valid JSON without markdown explanation.',
+                ].join('\n');
+            }
+
+            const content = imageUris.map((url) => ({
+                type: 'image_url',
+                image_url: { url },
+            }));
+            content.push({ type: 'text', text: effectivePrompt });
+
+            const payload = {
+                messages: [{ role: 'user', content }],
+            };
+            if (typeof think === 'boolean') {
+                payload.enable_thinking = think;
+            }
+
+            const response = await this._callCompatApi(payload, targetModel);
+            const text = extractCompatContent(response);
+            if (text === null) {
+                throw new Error(response?.error?.message || response?.message || 'No output from Qwen VL');
+            }
+
+            const usage = extractCompatUsage(response);
+            if (usage) {
+                tokenLogger.log({
+                    method: 'agent.image.parse',
+                    model: targetModel,
+                    provider: 'qwen',
+                    inputTokens: usage.inputTokens,
+                    outputTokens: usage.outputTokens,
+                });
+            }
+
+            const maybeJson = extractJsonObject(text);
+            return {
+                success: true,
+                text,
+                ...(maybeJson && !Array.isArray(maybeJson) ? { data: maybeJson } : {}),
+                metadata: {
+                    provider: 'qwen',
+                    model: targetModel,
+                    request_id: response.id || response.request_id,
+                    usage,
+                }
+            };
         } catch (error) {
             if (error._isNetwork) { logger.warn('[Qwen] Image Network Error (Will retry):', error.message); throw error; }
             logger.error('[Qwen] Image Error:', error.message);
@@ -142,31 +176,35 @@ module.exports = {
         }
     },
 
-    async scanLabel({ image, model, prompt: customPrompt }) {
+    async scanLabel({ image, model, mimeType, prompt: customPrompt, think } = {}) {
         logger.info('[Qwen] Scanning label...');
-        const targetModel = model || MODEL_VL;
+        const targetModel = this._resolveModel(model, this.defaultVlModel || MODEL_VL);
         const prompt = customPrompt || '请识别图片中产品标签上的SKU编号（料号/货号/型号）和条形码数值。只返回JSON，格式：{"sku":"...","barcode":"..."}。如果某项找不到，设为null。';
 
         try {
-            const response = await this._callApi(VL_API, {
-                input: {
-                    messages: [{
-                        role: 'user',
-                        content: [
-                            { image: `data:image/jpeg;base64,${image}` },
-                            { text: prompt }
-                        ]
-                    }]
-                },
-                parameters: { result_format: 'message' }
-            }, targetModel);
+            const imageUri = normalizeImageUri(image, mimeType);
+            if (!imageUri) throw new Error('Missing required image input');
 
-            const content = response.output?.choices?.[0]?.message?.content;
-            const text = typeof content === 'string' ? content : (Array.isArray(content) ? (content[0]?.text || '') : '');
-            if (response.usage) tokenLogger.log({ method: 'agent.label.scan', model: targetModel, provider: 'qwen', inputTokens: response.usage.input_tokens || 0, outputTokens: response.usage.output_tokens || 0 });
-            const match = text.match(/\{[\s\S]*\}/);
-            if (match) {
-                const { sku = null, barcode = null } = JSON.parse(match[0]);
+            const payload = {
+                messages: [{
+                    role: 'user',
+                    content: [
+                        { type: 'image_url', image_url: { url: imageUri } },
+                        { type: 'text', text: prompt }
+                    ]
+                }],
+            };
+            if (typeof think === 'boolean') payload.enable_thinking = think;
+
+            const response = await this._callCompatApi(payload, targetModel);
+
+            const text = extractCompatContent(response) || '';
+            const usage = extractCompatUsage(response);
+            if (usage) tokenLogger.log({ method: 'agent.label.scan', model: targetModel, provider: 'qwen', inputTokens: usage.inputTokens, outputTokens: usage.outputTokens });
+            const parsed = extractJsonObject(text);
+            if (parsed && !Array.isArray(parsed)) {
+                const sku = parsed.sku === undefined || parsed.sku === null ? null : String(parsed.sku);
+                const barcode = parsed.barcode === undefined || parsed.barcode === null ? null : String(parsed.barcode);
                 return { success: true, sku, barcode };
             }
             return { success: true, sku: null, barcode: null };
@@ -177,9 +215,9 @@ module.exports = {
         }
     },
 
-    async classifyImage({ image, categories, lang, model }) {
+    async classifyImage({ image, categories, lang, model, mimeType, think } = {}) {
         logger.info('[Qwen] Classifying image against category list...');
-        const targetModel = model || MODEL_VL;
+        const targetModel = this._resolveModel(model, this.defaultVlModel || MODEL_VL);
         const targetLang = lang || this.config.language || 'zh';
 
         // Build a compact category list for the prompt (leaf nodes preferred)
@@ -192,31 +230,43 @@ module.exports = {
             : `You are a product classification expert. Based on the product in the image, choose the best matching category from the list below.\n\nCategory list:\n${catLines}\n\nReturn JSON only: {"categoryId":"...","categoryName":"...","confidence":0.0-1.0,"reason":"one sentence"}`;
 
         try {
-            const response = await this._callApi(VL_API, {
-                input: {
-                    messages: [{
-                        role: 'user',
-                        content: [
-                            { image: image.startsWith('data:') ? image : `data:image/jpeg;base64,${image}` },
-                            { text: prompt }
-                        ]
-                    }]
-                },
-                parameters: { result_format: 'message' }
-            }, targetModel);
+            const imageUri = normalizeImageUri(image, mimeType);
+            if (!imageUri) throw new Error('Missing required image input');
 
-            if (response.output?.choices) {
-                if (response.usage) tokenLogger.log({ method: 'agent.image.classify', model: targetModel, provider: 'qwen', inputTokens: response.usage.input_tokens || 0, outputTokens: response.usage.output_tokens || 0 });
-                const content = response.output.choices[0].message.content;
-                const text = typeof content === 'string' ? content : (content[0]?.text || '');
-                const match = text.match(/\{[\s\S]*\}/);
-                if (match) {
-                    const result = JSON.parse(match[0]);
-                    return { success: true, ...result, metadata: { provider: 'qwen', model: targetModel } };
+            const payload = {
+                messages: [{
+                    role: 'user',
+                    content: [
+                        { type: 'image_url', image_url: { url: imageUri } },
+                        { type: 'text', text: prompt }
+                    ]
+                }],
+            };
+            if (typeof think === 'boolean') payload.enable_thinking = think;
+
+            const response = await this._callCompatApi(payload, targetModel);
+
+            const text = extractCompatContent(response);
+            if (text !== null) {
+                const usage = extractCompatUsage(response);
+                if (usage) tokenLogger.log({ method: 'agent.image.classify', model: targetModel, provider: 'qwen', inputTokens: usage.inputTokens, outputTokens: usage.outputTokens });
+                const result = extractJsonObject(text);
+                if (result && !Array.isArray(result)) {
+                    const confidence = typeof result.confidence === 'number' && Number.isFinite(result.confidence)
+                        ? result.confidence
+                        : 0;
+                    return {
+                        success: true,
+                        categoryId: result.categoryId !== undefined && result.categoryId !== null ? String(result.categoryId) : '',
+                        categoryName: result.categoryName !== undefined && result.categoryName !== null ? String(result.categoryName) : '',
+                        confidence,
+                        reason: result.reason !== undefined && result.reason !== null ? String(result.reason) : '',
+                        metadata: { provider: 'qwen', model: targetModel },
+                    };
                 }
                 throw new Error('No JSON in response');
             }
-            throw new Error(response.message || 'No output from Qwen VL');
+            throw new Error(response?.error?.message || response?.message || 'No output from Qwen VL');
         } catch (error) {
             if (error._isNetwork) throw error;
             logger.error('[Qwen] classifyImage Error:', error.message);
@@ -232,13 +282,8 @@ module.exports = {
         const count = Math.max(1, Math.min(4, Math.trunc(Number(n) || 1)));
 
         try {
-            let dataUri;
-            if (Buffer.isBuffer(image)) {
-                dataUri = `data:${mimeType || 'image/png'};base64,${image.toString('base64')}`;
-            } else {
-                const str = String(image || '');
-                dataUri = str.startsWith('data:') ? str : `data:${mimeType || 'image/jpeg'};base64,${str}`;
-            }
+            const dataUri = normalizeImageUri(image, mimeType);
+            if (!dataUri) throw new Error('Missing required image input');
 
             // Step 1: Submit async task
             const submitRes = await this._callApi(WANX_EDIT_API, {
@@ -284,20 +329,23 @@ module.exports = {
         }
     },
 
-    async getMultimodalEmbedding({ image, text, model }) {
+    async getMultimodalEmbedding({ image, text, model, mimeType } = {}) {
         logger.info('[Qwen] Getting Multimodal Embedding...');
-        const targetModel = model || MODEL_EMBED;
-        const contents = [];
-        
-        if (image) {
-            const dataUri = image.startsWith('data:') ? image : `data:image/jpeg;base64,${image}`;
-            contents.push({ image: dataUri });
-        }
-        if (text) {
-            contents.push({ text });
-        }
+        const targetModel = this._resolveModel(model, MODEL_EMBED);
 
         try {
+            const contents = [];
+            if (image) {
+                const dataUri = normalizeImageUri(image, mimeType);
+                if (dataUri) contents.push({ image: dataUri });
+            }
+            if (text) {
+                contents.push({ text });
+            }
+            if (contents.length === 0) {
+                throw new Error('Missing required image or text input for multimodal embedding');
+            }
+
             const response = await this._callApi(EMBED_API, {
                 input: { contents }
             }, targetModel);
@@ -306,11 +354,11 @@ module.exports = {
             if (!embedding) throw new Error(response.message || 'No embedding returned by Qwen');
 
             if (response.usage) {
-                tokenLogger.log({ 
-                    method: 'agent.tensor.embedding', 
-                    model: targetModel, 
-                    provider: 'qwen', 
-                    inputTokens: response.usage.input_tokens || 0, 
+                tokenLogger.log({
+                    method: 'agent.tensor.embedding',
+                    model: targetModel,
+                    provider: 'qwen',
+                    inputTokens: response.usage.input_tokens || 0,
                     outputTokens: 0 // Embeddings usually have 0 output tokens
                 });
             }
@@ -318,9 +366,9 @@ module.exports = {
             return {
                 success: true,
                 embedding,
-                metadata: { 
-                    provider: 'qwen', 
-                    model: targetModel, 
+                metadata: {
+                    provider: 'qwen',
+                    model: targetModel,
                     request_id: response.request_id,
                     usage: response.usage ? {
                         inputTokens: response.usage.input_tokens,

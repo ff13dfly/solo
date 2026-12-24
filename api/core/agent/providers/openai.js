@@ -1,5 +1,6 @@
 const OpenAI = require('openai');
 const { createLogger } = require('../../../library/logger');
+const { collectImageInputs, extractJsonObject } = require('./qwen/helpers');
 const logger = createLogger('agent');
 
 /**
@@ -36,45 +37,51 @@ class OpenAIProvider {
      * Parses an image using an OpenAI-compatible vision model.
      * @param {object} options - { image, prompt, model }
      */
-    async parseImage({ image, prompt, model }) {
+    async parseImage({ image, images, prompt, schema, mimeType, model } = {}) {
         logger.info('[OpenAI] Parsing Image (Delegate)...');
         const targetModel = this._resolveModel(model, "gpt-4o"); // Placeholder default
-        
+
         try {
-            const base64Data = image.replace(/^data:image\/\w+;base64,/, "");
-            
+            const imageUris = collectImageInputs({ image, images, mimeType });
+            if (imageUris.length === 0) {
+                throw new Error('Missing required image input');
+            }
+
+            let effectivePrompt = (typeof prompt === 'string' && prompt.trim())
+                ? prompt.trim()
+                : "Describe this image";
+            if (schema && typeof schema === 'object') {
+                effectivePrompt = [
+                    effectivePrompt,
+                    '',
+                    'Extract structured information strictly according to this JSON schema:',
+                    JSON.stringify(schema, null, 2),
+                    'Return ONLY valid JSON without markdown explanation.',
+                ].join('\n');
+            }
+
+            const content = [
+                { type: "text", text: effectivePrompt },
+                ...imageUris.map((url) => ({
+                    type: "image_url",
+                    image_url: { url },
+                })),
+            ];
+
             const response = await this.client.chat.completions.create({
                 model: targetModel,
-                messages: [
-                    {
-                        role: "user",
-                        content: [
-                            { type: "text", text: prompt || "Describe this image" },
-                            {
-                                type: "image_url",
-                                image_url: {
-                                    url: `data:image/jpeg;base64,${base64Data}`,
-                                },
-                            },
-                        ],
-                    },
-                ],
+                messages: [{ role: "user", content }],
             });
 
             const text = response.choices[0].message.content;
 
-            // Try to extract JSON if requested
-            try {
-                const match = text.match(/\{[\s\S]*\}/);
-                if (match) {
-                    return {
-                        success: true,
-                        data: JSON.parse(match[0]),
-                        metadata: { provider: 'openai', model: targetModel }
-                    };
-                }
-            } catch (e) {
-                // Return as text if JSON parsing fails
+            const parsed = extractJsonObject(text);
+            if (parsed && !Array.isArray(parsed)) {
+                return {
+                    success: true,
+                    data: parsed,
+                    metadata: { provider: 'openai', model: targetModel }
+                };
             }
 
             return {

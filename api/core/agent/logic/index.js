@@ -86,6 +86,11 @@ async function runImageEditOrPs(params = {}, methodName = 'agent.image.ps', capa
  * @why Identifies errors that are likely transient (e.g., rate limits, TLS issues).
  */
 function isNetworkError(error) {
+    if (!error) return false;
+    if (error._isNetwork === true) return true;
+    const status = Number(error.status || error.statusCode);
+    if (status === 429 || (status >= 500 && status < 600)) return true;
+
     const networkPatterns = [
         'ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'ENOTFOUND',
         'socket disconnected', 'socket hang up', 'network',

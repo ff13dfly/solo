@@ -1,6 +1,7 @@
 const PromptBuilder = require('../../logic/prompt');
 const { createLogger } = require('../../../../library/logger');
 const { MODEL_CHAT, TEXT_API } = require('./constants');
+const { extractJsonObject, extractCompatContent, extractCompatUsage } = require('./helpers');
 const tokenLogger = require('../../lib/tokenLogger');
 
 const logger = createLogger('agent');
@@ -8,7 +9,7 @@ const logger = createLogger('agent');
 module.exports = {
     async chat({ text, history, model }) {
         logger.info('[Qwen] Chat...');
-        const targetModel = model || MODEL_CHAT;
+        const targetModel = this._resolveModel(model, this.defaultChatModel || MODEL_CHAT);
         const lang = this.config.language || 'zh';
         const messages = [];
 
@@ -41,7 +42,7 @@ module.exports = {
 
     async productInquiry({ text, productContext, lang, model }) {
         logger.info('[Qwen] Product Inquiry...');
-        const targetModel = model || MODEL_CHAT;
+        const targetModel = this._resolveModel(model, this.defaultChatModel || MODEL_CHAT);
         const targetLang = lang || this.config.language || 'zh';
         const fullPrompt = PromptBuilder.buildProductInquiry(text, productContext, this.config, targetLang);
 
@@ -64,28 +65,68 @@ module.exports = {
         }
     },
 
-    async parseText({ text, schema, model }) {
+    async parseText({ text, schema, model, think } = {}) {
         logger.info('[Qwen] Parsing Text...');
-        const targetModel = model || MODEL_CHAT;
-        try {
-            const response = await this._callApi(TEXT_API, {
-                input: {
-                    messages: [
-                        { role: 'system', content: 'You are a helpful assistant that outputs JSON.' },
-                        { role: 'user', content: text }
-                    ]
-                },
-                parameters: { result_format: 'message' }
-            }, targetModel);
+        const targetModel = this._resolveModel(model, this.defaultChatModel || MODEL_CHAT);
+        const hasSchema = schema !== undefined && schema !== null;
+        const userContent = hasSchema
+            ? [
+                'Analyze the following text and extract structured information according to this JSON schema:',
+                JSON.stringify(schema, null, 2),
+                '',
+                `Text: "${String(text ?? '')}"`,
+                '',
+                'Return ONLY valid JSON without markdown explanation.',
+            ].join('\n')
+            : String(text ?? '');
 
-            if (response.output?.choices) {
-                const content = response.output.choices[0].message.content;
-                let data = content;
-                try { if (schema) data = JSON.parse(content); } catch (e) { }
-                if (response.usage) tokenLogger.log({ method: 'agent.text.parse', model: targetModel, provider: 'qwen', inputTokens: response.usage.input_tokens || 0, outputTokens: response.usage.output_tokens || 0 });
-                return { success: true, data, metadata: { provider: 'qwen', model: targetModel } };
+        const payload = {
+            messages: [
+                {
+                    role: 'system',
+                    content: hasSchema
+                        ? 'You are a helpful assistant that outputs ONLY valid JSON.'
+                        : 'You are a helpful assistant that outputs JSON.',
+                },
+                { role: 'user', content: userContent },
+            ],
+        };
+        if (hasSchema) payload.temperature = 0;
+        if (typeof think === 'boolean') payload.enable_thinking = think;
+
+        try {
+            const response = await this._callCompatApi(payload, targetModel);
+            const content = extractCompatContent(response);
+            if (content === null) {
+                throw new Error(response?.error?.message || response?.message || 'No output from Qwen parseText');
             }
-            throw new Error('No output from Qwen parseText');
+
+            let data = content;
+            if (hasSchema) {
+                const parsed = extractJsonObject(content);
+                if (parsed !== null) data = parsed;
+            }
+
+            const usage = extractCompatUsage(response);
+            if (usage) {
+                tokenLogger.log({
+                    method: 'agent.text.parse',
+                    model: targetModel,
+                    provider: 'qwen',
+                    inputTokens: usage.inputTokens,
+                    outputTokens: usage.outputTokens,
+                });
+            }
+            return {
+                success: true,
+                data,
+                metadata: {
+                    provider: 'qwen',
+                    model: targetModel,
+                    request_id: response.id || response.request_id,
+                    usage,
+                },
+            };
         } catch (error) {
             if (error._isNetwork) { logger.warn('[Qwen] Text Network Error (Will retry):', error.message); throw error; }
             logger.error('[Qwen] Text Error:', error.message);
@@ -95,7 +136,7 @@ module.exports = {
 
     async translateText({ text, targetLang, sourceLang, context, model }) {
         logger.info(`[Qwen] Translating to ${targetLang}...`);
-        const targetModel = model || MODEL_CHAT;
+        const targetModel = this._resolveModel(model, this.defaultChatModel || MODEL_CHAT);
         const prompt = `Translate the following text to ${targetLang}.
 ${sourceLang ? `Source language: ${sourceLang}` : 'Auto-detect the source language.'}
 ${context ? `Context: ${context}` : ''}
@@ -135,7 +176,7 @@ Return ONLY the translated text, no explanation.`;
      */
     async decide({ instruction, context, choices, schema, model }) {
         logger.info('[Qwen] Decide...');
-        const targetModel = model || MODEL_CHAT;
+        const targetModel = this._resolveModel(model, this.defaultChatModel || MODEL_CHAT);
         const prompt = PromptBuilder.buildDecide({ instruction, context, choices, schema });
         try {
             const response = await this._callApi(TEXT_API, {
@@ -151,9 +192,8 @@ Return ONLY the translated text, no explanation.`;
             if (!response.output?.choices) throw new Error('No output from Qwen decide');
             const content = response.output.choices[0].message.content;
             if (response.usage) tokenLogger.log({ method: 'agent.decide', model: targetModel, provider: 'qwen', inputTokens: response.usage.input_tokens || 0, outputTokens: response.usage.output_tokens || 0 });
-            const cleaned = content.replace(/```json?\n?/g, '').replace(/```/g, '').trim();
-            const match = cleaned.match(/\{[\s\S]*\}/);
-            const data = JSON.parse(match ? match[0] : cleaned);
+            const data = extractJsonObject(content);
+            if (!data || Array.isArray(data)) throw new Error('No valid JSON object in Qwen decide output');
             return { success: true, data, metadata: { provider: 'qwen', model: targetModel } };
         } catch (error) {
             if (error._isNetwork) { logger.warn('[Qwen] Decide Network Error:', error.message); throw error; }

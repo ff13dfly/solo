@@ -2,6 +2,7 @@ const { GoogleGenerativeAI } = require("@google/generative-ai");
 const { createLogger } = require('../../../library/logger');
 const tokenLogger = require('../lib/tokenLogger');
 const { stripGeminiPrefix, resolveGeminiBaseUrl, runGeminiImageGeneration } = require('../lib/geminiImageClient');
+const { collectInlineImageInputs, extractJsonObject } = require('./qwen/helpers');
 const logger = createLogger('agent');
 
 /**
@@ -106,25 +107,39 @@ class GeminiProvider {
         }
     }
 
-    async parseImage({ image, prompt, model }) {
+    async parseImage({ image, images, prompt, schema, mimeType, model } = {}) {
         logger.info('[Gemini] Parsing Image...');
         const targetModel = this._resolveModel(model, "gemini-2.5-flash");
         try {
             // Use specified model or default to gemini-2.5-flash
             const genModel = this._getModel({ model: targetModel });
 
-            // image is expected to be base64 string
-            // Remove header if present (data:image/jpeg;base64,)
-            const base64Data = image.replace(/^data:image\/\w+;base64,/, "");
+            const inlineImages = collectInlineImageInputs({ image, images, mimeType });
+            if (inlineImages.length === 0) {
+                throw new Error('Missing required image input');
+            }
 
-            const imagePart = {
+            let effectivePrompt = (typeof prompt === 'string' && prompt.trim())
+                ? prompt.trim()
+                : "Describe this image";
+            if (schema && typeof schema === 'object') {
+                effectivePrompt = [
+                    effectivePrompt,
+                    '',
+                    'Extract structured information strictly according to this JSON schema:',
+                    JSON.stringify(schema, null, 2),
+                    'Return ONLY valid JSON without markdown explanation.',
+                ].join('\n');
+            }
+
+            const imageParts = inlineImages.map((img) => ({
                 inlineData: {
-                    data: base64Data,
-                    mimeType: "image/jpeg",
+                    data: img.data,
+                    mimeType: img.mimeType,
                 },
-            };
+            }));
 
-            const result = await genModel.generateContent([prompt || "Describe this image", imagePart]);
+            const result = await genModel.generateContent([effectivePrompt, ...imageParts]);
             const response = await result.response;
             const text = response.text();
 
@@ -145,19 +160,13 @@ class GeminiProvider {
                 });
             }
 
-            // Try to parse JSON if the prompt requested it
-            try {
-                // Find JSON-like structure
-                const match = text.match(/\{[\s\S]*\}/);
-                if (match) {
-                    return {
-                        success: true,
-                        data: JSON.parse(match[0]),
-                        metadata: { provider: 'gemini', model: targetModel, usage: usageData }
-                    };
-                }
-            } catch (e) {
-                // If not JSON, return text
+            const parsed = extractJsonObject(text);
+            if (parsed && !Array.isArray(parsed)) {
+                return {
+                    success: true,
+                    data: parsed,
+                    metadata: { provider: 'gemini', model: targetModel, usage: usageData }
+                };
             }
 
             return {

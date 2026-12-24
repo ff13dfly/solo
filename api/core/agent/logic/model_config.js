@@ -16,7 +16,7 @@ const HARDCODED_DEFAULTS = {
     // 图像
     'image.parse':              'gemini-2.5-flash',  // mode='product' 时也走此 key
     'image.generate':           null,                // null = 走 provider default (gemini-2.5-flash-image)
-    'image.classify':           'qwen-vl-plus',
+    'image.classify':           'qwen3-vl-plus',
     // Only QwenProvider implements processImage (DashScope background-generation). The
     // name just selects the provider (must start with 'qwen' — see providers/index.js
     // auto-detect); processImage ignores it and uses MODEL_BG_GEN internally. A gemini
@@ -26,7 +26,7 @@ const HARDCODED_DEFAULTS = {
     'image.edit':               null,           // null = 走 provider default (gemini-2.5-flash-image)
     // 音频 / 标签
     'audio.transcribe':         'gemini-2.5-flash',
-    'label.scan':               'qwen-vl-plus',
+    'label.scan':               'qwen3-vl-plus',
     'embedding':                'gemini-embedding-2',
     'agent.tensor.embedding':   'gemini-embedding-2',
     // 文本

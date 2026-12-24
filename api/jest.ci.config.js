@@ -148,6 +148,7 @@ module.exports = {
         '<rootDir>/core/agent/tests/focus.test.js',
         '<rootDir>/core/agent/tests/model-config.test.js',
         '<rootDir>/core/agent/tests/gemini-base-url.test.js',
+        '<rootDir>/core/agent/tests/qwen-multimodal-and-parse.test.js',
         '<rootDir>/router/tests/events.test.js',
         '<rootDir>/router/tests/trace.test.js',
         '<rootDir>/router/tests/ratelimit.test.js',

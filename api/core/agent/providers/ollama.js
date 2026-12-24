@@ -17,6 +17,7 @@
 const PromptBuilder = require('../logic/prompt');
 const tokenLogger = require('../lib/tokenLogger');
 const { createLogger } = require('../../../library/logger');
+const { stripThinkBlocks, collectInlineImageInputs } = require('./qwen/helpers');
 
 const MAX_OLLAMA_NUM_CTX = 32768;
 const MAX_OLLAMA_NUM_PREDICT = 8192;
@@ -70,8 +71,7 @@ function stripBase64DataUrl(input) {
  */
 function extractJsonObject(rawText) {
     if (typeof rawText !== 'string') return null;
-    const cleaned = rawText
-        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    const cleaned = stripThinkBlocks(rawText)
         .replace(/```(?:json)?\s*/gi, '')
         .replace(/```/g, '')
         .trim();
@@ -248,17 +248,24 @@ class OllamaProvider {
     }
 
     async parseImage(params = {}) {
-        const { image, images, prompt, scene = 'general', lang = 'zh', model, think } = params;
-        const imgList = [];
-        if (image) imgList.push(stripBase64DataUrl(image));
-        if (Array.isArray(images)) {
-            for (const img of images) {
-                if (img) imgList.push(stripBase64DataUrl(img));
-            }
+        const { image, images, prompt, schema, scene = 'general', lang = 'zh', mimeType, model, think } = params;
+        const inlineImages = collectInlineImageInputs({ image, images, mimeType });
+        const imgList = inlineImages.map((item) => item.data);
+        let effectivePrompt = (typeof prompt === 'string' && prompt.trim())
+            ? prompt.trim()
+            : (lang === 'en'
+                ? `Extract all visible text and structured details from this ${scene} image.`
+                : `请精准识别并提取该图片（场景：${scene}）中的全部文字与关键结构化信息。`);
+
+        if (schema && typeof schema === 'object') {
+            effectivePrompt = [
+                effectivePrompt,
+                '',
+                'Extract structured information strictly according to this JSON schema:',
+                JSON.stringify(schema, null, 2),
+                'Return ONLY valid JSON without markdown explanation.',
+            ].join('\n');
         }
-        const effectivePrompt = prompt || (lang === 'en'
-            ? `Extract all visible text and structured details from this ${scene} image.`
-            : `请精准识别并提取该图片（场景：${scene}）中的全部文字与关键结构化信息。`);
 
         const { targetModel, content, usage } = await this._callChat({
             method: 'agent.image.parse',
@@ -275,7 +282,7 @@ class OllamaProvider {
         return {
             success: true,
             text: content,
-            ...(maybeJson ? { data: maybeJson } : {}),
+            ...(maybeJson && !Array.isArray(maybeJson) ? { data: maybeJson } : {}),
             metadata: { provider: 'ollama', model: targetModel, usage },
         };
     }

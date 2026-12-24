@@ -47,6 +47,9 @@ module.exports = {
     bitexingApiKey: process.env.BITEXING_API_KEY,
     bitexingBaseUrl: process.env.BITEXING_BASE_URL || 'https://bitexingai.com/v1', // RESERVED: for dedicated instances
     qwenApiKey: process.env.DASHSCOPE_API_KEY,
+    qwenChatModel: process.env.QWEN_CHAT_MODEL || '',
+    qwenVlModel: process.env.QWEN_VL_MODEL || '',
+    qwenTimeoutMs: Number(process.env.QWEN_TIMEOUT_MS || 60000),
     removeBgApiKey: process.env.REMOVE_BG_API_KEY,
     // Native Ollama provider (local Apple Silicon / GPU node)
     ollamaBaseUrl: process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434',

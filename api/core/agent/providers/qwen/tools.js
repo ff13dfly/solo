@@ -8,7 +8,7 @@ const logger = createLogger('agent');
 module.exports = {
     async generateCases({ workflow, count, model }) {
         logger.info('[Qwen] Generating Test Cases...');
-        const targetModel = model || MODEL_CHAT;
+        const targetModel = this._resolveModel(model, this.defaultChatModel || MODEL_CHAT);
         const lang = this.config.language || 'zh';
         const prompt = PromptBuilder.buildCases(workflow, count, lang);
 
@@ -37,7 +37,7 @@ module.exports = {
 
     async suggestCategoryAttrs({ categoryPath, model }) {
         logger.info('[Qwen] Suggesting category attributes for:', categoryPath.join(' > '));
-        const targetModel = model || MODEL_CHAT;
+        const targetModel = this._resolveModel(model, this.defaultChatModel || MODEL_CHAT);
         const { system, user } = PromptBuilder.buildCategoryAttrSuggest(categoryPath);
 
         const response = await this._callApi(TEXT_API, {
