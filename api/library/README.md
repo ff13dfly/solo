@@ -29,6 +29,7 @@ Using a shared library in a microservices environment involves a deliberate stra
 | `contract.js` | Return-schema validator | Validates handler return payloads against `returns_schema` / `returns` declared in `introspection.js` using the shared `validate.js` dialect. |
 | `cors.js` | Env-driven CORS policy | `corsOptionsFromEnv()` — open in localhost dev by default, locked down in production via `CORS_ORIGINS=none` or an origin allowlist. |
 | `crypto.js` | Hashing & signing primitives | One implementation of SHA-256 / Ed25519 helpers — no per-service crypto. |
+| `entity-compact.js` | Cold archival & hot-window slimming | Internal sub-module backing `entity.compact()` (`ttlDays` monthly JSONL cold archive + `fsyncSync`, budgeted `sScan`/keyset cursor, and two-stage CAS payload slimming). |
 | `entity.js` | CRUD & Indexing Factory | Standardizes Redis key naming, anti-collision IDs, MULTI/EXEC, and WAL. Auto-enforces passport row isolation (`constraints.$owner`) when the service injects `requestContext(req)` — stamp on create, NOT_FOUND on cross-owner access, filtered lists. |
 | `env.js` | `.env` 文本解析（零依赖） | 给**自己读 .env 的脚本**用（运维脚本 / e2e harness）。输出与服务侧 `dotenv.parse()` **逐字节一致**（含剥引号）。带 CLI 供 shell 调用：`node api/library/env.js <file> <KEY>`。 |
 | `fieldmask.js` | Field-level visibility | Masks `sensitiveFields` consistently (orthogonal to row-level `constraints`). |
