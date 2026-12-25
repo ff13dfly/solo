@@ -367,8 +367,8 @@ for (const [srcRel, dstRel] of SCAFFOLD_MIRROR_PAIRS) {
     }
 }
 
-// ── 11. 生产代码 process.env.<VAR> 必须在 docs/reference/env-catalog.md 登记 ──
-// 防止新增隐式安全/运行时开关却无任何文档索引，导致联调与运维只能翻源码猜变量名。
+// ── 11. 生产代码 process.env.<VAR> ↔ docs/reference/env-catalog.md 双向同步 ──
+// 防止新增隐式安全/运行时开关却无任何文档索引，或删掉已废弃变量后在总表残留死条目。
 {
     const envCatalogPath = path.join(ROOT, 'docs/reference/env-catalog.md');
     if (!fs.existsSync(envCatalogPath)) {
@@ -378,12 +378,176 @@ for (const [srcRel, dstRel] of SCAFFOLD_MIRROR_PAIRS) {
         const documentedVars = new Set(
             [...catalogText.matchAll(/^\|\s*`([A-Z][A-Z0-9_]*)`\s*\|/gm)].map((m) => m[1]),
         );
-        const stripJsComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
+        // Zero-dependency JS lexical comment stripper handling single/double strings,
+        // template literals (with nested `${...}` expressions), and regex literals (`/['"`]/`).
+        const REGEX_PRECEDING_KEYWORDS = new Set([
+            'return', 'throw', 'case', 'typeof', 'void', 'delete', 'in', 'of', 'instanceof', 'yield', 'await', 'else',
+        ]);
+        const stripJsCommentsLexical = (s) => {
+            let out = '';
+            let i = 0;
+            const n = s.length;
+            let canStartRegex = true;
+            let lastWord = '';
+            const templateBraceStack = [];
+
+            const markExprEnd = () => { canStartRegex = false; lastWord = ''; };
+            const markOp = () => { canStartRegex = true; lastWord = ''; };
+
+            while (i < n) {
+                const ch = s[i];
+                const next = i + 1 < n ? s[i + 1] : '';
+
+                // Whitespace
+                if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+                    out += ch;
+                    i += 1;
+                    continue;
+                }
+                // Line comment
+                if (ch === '/' && next === '/') {
+                    i += 2;
+                    while (i < n && s[i] !== '\n') i += 1;
+                    continue;
+                }
+                // Block comment
+                if (ch === '/' && next === '*') {
+                    i += 2;
+                    while (i < n && !(s[i] === '*' && s[i + 1] === '/')) {
+                        if (s[i] === '\n') out += '\n';
+                        i += 1;
+                    }
+                    i += 2;
+                    out += ' ';
+                    continue;
+                }
+                // Single or double quoted string
+                if (ch === "'" || ch === '"') {
+                    const quote = ch;
+                    out += ch;
+                    i += 1;
+                    while (i < n) {
+                        const c = s[i];
+                        out += c;
+                        i += 1;
+                        if (c === '\\' && i < n) {
+                            out += s[i];
+                            i += 1;
+                        } else if (c === quote || c === '\n') {
+                            break;
+                        }
+                    }
+                    markExprEnd();
+                    continue;
+                }
+                // Template literal start or resume after `${ ... }`
+                if (ch === '`' || (ch === '}' && templateBraceStack.length > 0 && templateBraceStack[templateBraceStack.length - 1] === 0)) {
+                    if (ch === '}') templateBraceStack.pop();
+                    out += ch;
+                    i += 1;
+                    while (i < n) {
+                        const c = s[i];
+                        if (c === '\\' && i + 1 < n) {
+                            out += c + s[i + 1];
+                            i += 2;
+                            continue;
+                        }
+                        if (c === '$' && s[i + 1] === '{') {
+                            out += '${';
+                            i += 2;
+                            templateBraceStack.push(0);
+                            markOp();
+                            break;
+                        }
+                        out += c;
+                        i += 1;
+                        if (c === '`') {
+                            markExprEnd();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                // Regex literal
+                if (ch === '/' && (canStartRegex || REGEX_PRECEDING_KEYWORDS.has(lastWord))) {
+                    out += ch;
+                    i += 1;
+                    let inCharClass = false;
+                    while (i < n) {
+                        const c = s[i];
+                        out += c;
+                        i += 1;
+                        if (c === '\\' && i < n) {
+                            out += s[i];
+                            i += 1;
+                        } else if (c === '[') {
+                            inCharClass = true;
+                        } else if (c === ']') {
+                            inCharClass = false;
+                        } else if (c === '/' && !inCharClass) {
+                            while (i < n && /[a-z]/i.test(s[i])) {
+                                out += s[i];
+                                i += 1;
+                            }
+                            break;
+                        } else if (c === '\n') {
+                            break;
+                        }
+                    }
+                    markExprEnd();
+                    continue;
+                }
+                // Braces inside `${ ... }`
+                if (ch === '{') {
+                    if (templateBraceStack.length > 0) {
+                        templateBraceStack[templateBraceStack.length - 1] += 1;
+                    }
+                    out += ch;
+                    i += 1;
+                    markOp();
+                    continue;
+                }
+                if (ch === '}') {
+                    if (templateBraceStack.length > 0) {
+                        templateBraceStack[templateBraceStack.length - 1] -= 1;
+                    }
+                    out += ch;
+                    i += 1;
+                    markOp();
+                    continue;
+                }
+                // Identifiers / numbers
+                if (/[A-Za-z0-9_$]/.test(ch)) {
+                    let word = '';
+                    while (i < n && /[A-Za-z0-9_$]/.test(s[i])) {
+                        word += s[i];
+                        i += 1;
+                    }
+                    out += word;
+                    lastWord = word;
+                    canStartRegex = REGEX_PRECEDING_KEYWORDS.has(word);
+                    continue;
+                }
+                // Closing parens/brackets end an expression; other punctuators allow regex
+                out += ch;
+                i += 1;
+                if (ch === ')' || ch === ']') {
+                    markExprEnd();
+                } else {
+                    markOp();
+                }
+            }
+            return out;
+        };
         const foundVars = new Map();
+        const ENV_ACCESS_RE = /process\.env(?:\.([A-Z][A-Z0-9_]*)|\[\s*['"]([A-Z][A-Z0-9_]*)['"]\s*\])/g;
         const scanFile = (absPath) => {
-            const code = stripJsComments(fs.readFileSync(absPath, 'utf8'));
-            for (const m of code.matchAll(/process\.env\.([A-Z][A-Z0-9_]*)/g)) {
-                if (!foundVars.has(m[1])) foundVars.set(m[1], path.relative(ROOT, absPath));
+            const code = stripJsCommentsLexical(fs.readFileSync(absPath, 'utf8'));
+            for (const m of code.matchAll(ENV_ACCESS_RE)) {
+                const varName = m[1] || m[2];
+                if (varName && !foundVars.has(varName)) {
+                    foundVars.set(varName, path.relative(ROOT, absPath));
+                }
             }
         };
         const walkProd = (dir) => {
@@ -404,6 +568,11 @@ for (const [srcRel, dstRel] of SCAFFOLD_MIRROR_PAIRS) {
         for (const [varName, where] of foundVars) {
             if (!documentedVars.has(varName)) {
                 errors.push(`未登记的生产环境变量 "${varName}"（首次见于 ${where}）——请同步补充至 docs/reference/env-catalog.md`);
+            }
+        }
+        for (const docVar of documentedVars) {
+            if (!foundVars.has(docVar)) {
+                errors.push(`docs/reference/env-catalog.md 登记了生产代码中未出现的残留环境变量 "${docVar}"——请移除或核实`);
             }
         }
     }
