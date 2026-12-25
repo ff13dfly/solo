@@ -337,6 +337,78 @@ for (const [srcRel, dstRel] of SCAFFOLD_MIRROR_PAIRS) {
     }
 }
 
+// ── 10. api/library/*.js ↔ api/library/README.md 必须双向 100% 同步 ────────────
+// 防止新增共享原语漏登目录导致下游 AI 以为不存在而重复造轮子，或删模块后留死条目。
+{
+    const libDir = path.join(ROOT, 'api/library');
+    const libReadmePath = path.join(libDir, 'README.md');
+    const actualModules = new Set(
+        fs.readdirSync(libDir).filter((f) => f.endsWith('.js')),
+    );
+    const readmeSrc = fs.readFileSync(libReadmePath, 'utf8');
+    const catalogSection = readmeSrc.match(/## Library Catalog[\s\S]*?(?=\n## )/);
+    if (!catalogSection) {
+        errors.push('api/library/README.md 找不到 "## Library Catalog" 小节');
+    } else {
+        const documentedModules = new Set();
+        for (const m of catalogSection[0].matchAll(/^\|\s*`([a-z0-9-]+\.js)`\s*\|/gm)) {
+            documentedModules.add(m[1]);
+        }
+        for (const f of actualModules) {
+            if (!documentedModules.has(f)) {
+                errors.push(`api/library/${f} 未在 api/library/README.md 的 Library Catalog 表中登记`);
+            }
+        }
+        for (const f of documentedModules) {
+            if (!actualModules.has(f)) {
+                errors.push(`api/library/README.md 的 Library Catalog 登记了不存在的 "${f}"`);
+            }
+        }
+    }
+}
+
+// ── 11. 生产代码 process.env.<VAR> 必须在 docs/reference/env-catalog.md 登记 ──
+// 防止新增隐式安全/运行时开关却无任何文档索引，导致联调与运维只能翻源码猜变量名。
+{
+    const envCatalogPath = path.join(ROOT, 'docs/reference/env-catalog.md');
+    if (!fs.existsSync(envCatalogPath)) {
+        errors.push('docs/reference/env-catalog.md 缺失——生产环境变量总表不存在');
+    } else {
+        const catalogText = fs.readFileSync(envCatalogPath, 'utf8');
+        const documentedVars = new Set(
+            [...catalogText.matchAll(/^\|\s*`([A-Z][A-Z0-9_]*)`\s*\|/gm)].map((m) => m[1]),
+        );
+        const stripJsComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
+        const foundVars = new Map();
+        const scanFile = (absPath) => {
+            const code = stripJsComments(fs.readFileSync(absPath, 'utf8'));
+            for (const m of code.matchAll(/process\.env\.([A-Z][A-Z0-9_]*)/g)) {
+                if (!foundVars.has(m[1])) foundVars.set(m[1], path.relative(ROOT, absPath));
+            }
+        };
+        const walkProd = (dir) => {
+            if (!fs.existsSync(dir)) return;
+            for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (['node_modules', 'publish', 'dist', 'tests', 'collection', 'market'].includes(ent.name)) continue;
+                const full = path.join(dir, ent.name);
+                if (ent.isDirectory()) walkProd(full);
+                else if (ent.name.endsWith('.js') && !ent.name.endsWith('.test.js')) scanFile(full);
+            }
+        };
+        for (const sub of ['router', 'library', 'core', 'apps']) {
+            walkProd(path.join(ROOT, 'api', sub));
+        }
+        if (fs.existsSync(path.join(ROOT, 'api/monolith-entry.js'))) {
+            scanFile(path.join(ROOT, 'api/monolith-entry.js'));
+        }
+        for (const [varName, where] of foundVars) {
+            if (!documentedVars.has(varName)) {
+                errors.push(`未登记的生产环境变量 "${varName}"（首次见于 ${where}）——请同步补充至 docs/reference/env-catalog.md`);
+            }
+        }
+    }
+}
+
 // ── 报告 ──────────────────────────────────────────────────────────────
 if (errors.length) {
     console.error('❌ 文档漂移检查未通过：\n' + errors.map(e => `   • ${e}`).join('\n'));

@@ -107,21 +107,27 @@ autocheck 的 `owner-context` 规则（WARN）盯着这件事。
 
 ---
 
-## 3. 加一个实体：三处必须同步改
+## 3. 加一个实体：四处必须同步改
 
-每个新实体，改三处，**一处都不能漏**：
+每个新实体，改四处，**一处都不能漏**：
 
-1. **`logic/<entity>.js`** —— 工厂 `(redis, config) => ({ ...methods })`，一般用 `createEntity`：
+1. **`logic/<entity>.js`** —— 工厂 `(redis, config) => ({ ...methods })`，一般用 `createEntity`（必填 `serviceName` 与 `entityName`，参照 `api/sample/logic/item.js`）：
    ```js
-   const createEntity = require('../../library/entity');
-   const { normalizeString } = require('../../library/validate');
+   const createEntity = require('../../../library/entity');
+   const { normalizeString } = require('../../../library/validate');
    module.exports = (redis, config) => {
-     const entity = createEntity(redis, { prefix: 'WIDGET', serviceName: config.serviceName, idLength: 16 });
+     const entity = createEntity(redis, {
+       serviceName: config.serviceName,
+       entityName: 'widget',
+       idLength: 16,
+       softDelete: true,
+     });
      return {
        create: (p) => entity.create({ ...p, name: normalizeString(p.name) }),
-       get:    (p) => entity.get(p.id),
-       list:   (p) => entity.list(p),   // 原样透传，分页参数才传得进去；声明见 §6.5（不是可选的）
-       // ...
+       get:    (p) => entity.get(p),     // 传 { id } 对象（也兼容裸 id 字符串）
+       list:   (p) => entity.list(p),    // 原样透传，分页参数才传得进去；声明见 §6.5
+       update: (p) => entity.update(p),
+       delete: (p) => entity.delete(p),
      };
    };
    ```
@@ -198,10 +204,13 @@ category: createCategoryLogic(redis, { serviceName: config.serviceName }),
 - **身份**（`library/auth` 中间件已解好，`/jsonrpc` 里直接读，**别把整个 payload 当 req.user**）：
   | 字段 | 是什么 |
   |------|--------|
-  | `req.user` | UID **字符串**（如 `'uid-abc'`），public 方法时为 null |
+  | `req.user` | UID **字符串**（如 `'uid-abc'`），public 方法时为 `null` |
+  | `req.userName` | 控制字符清洗后的调用方显示名字符串（未知或匿名时为 `null`）；批量反查显示名调 `user.principal.resolve` |
+  | `req.principalType` | 身份分类白名单枚举：`'human' \| 'system' \| 'integrator' \| 'passport' \| 'guest'` |
   | `req.permit` | `'admin'` \| `'user'`（**字符串**）。判管理员：`const isAdmin = req.permit === 'admin'` |
   | `req.context` | `'task'` \| `null`。Router `_tasks` 异步回调派发时固定为 `'task'`（包括匿名 `flcb_` 回调触发的 `_tasks`），常规转发为 `null` |
-  | `req.constraints` | 数据级约束对象 |
+  | `req.constraints` | 数据级约束对象（含 `$owner` 行隔离） |
+  | `req.meta` | 路由追踪与履约归因元数据（`trace` / `depth` / `fulfillmentId`） |
 - **两层授权**：方法级 permit **Router 的 `checkAccess` 转发前已校验**——请求到你服务时这关已过，无需重复做方法级校验。但**数据级 `constraints` 必须你自己每步现场校验**；需要时加自己的管理员闸：
   ```js
   '{{PROJECT_NAME}}.widget.destroy': (p) => { if (!isAdmin) throw jsonrpc.UNAUTHORIZED(); return Methods.widget.destroy(p); },
@@ -292,63 +301,34 @@ autocheck 的 `pagination-safety` 规则会拦 `keys` / `sMembers` / `hGetAll` /
 
 ---
 
-## 6.6 ★ 按业务键找记录：二级索引是你的，墓碑判定也是你的
+## 6.6 ★ 按业务键寻址、幂等槽与分布式锁：优先用 `slot.js` / `lock.js`
 
-上一节说「别扫 keyspace，用索引」，但它给的替代品 `entity.list({limit, cursor})` 是**按 id
-的游标遍历**——它解决内存问题，不解决**按业务键寻址**。而后者几乎每个服务都要：
+`entity.js` 只按 **`id`** 寻址。遇到按自然业务键反查、唯一防重或并发互斥时，**先复用 `api/library/` 已交付的两个薄原语，别手搓裸 `SET NX`**：
 
-| 你要做的事 | Entity Factory 有吗 |
-|---|---|
-| `save({platform, slug})` 这种按业务键 upsert（身份槽） | ❌ 没有「按业务键 get-or-create」 |
-| 按 `requestId` 去重，重试不重复建（幂等槽） | ❌ 同上 |
-| 「这个平台下有哪些 slug」（枚举集合） | ❌ 走 `list` 就是全索引拉取再过滤 |
+| 你要做的事 | 标准原语 | 关键保障 |
+|---|---|---|
+| 按自然业务键唯一绑定到一条实体（如 `(shopId, sku)` → `id`、长期 `requestId` → `id`） | **`library/slot.js`（`createSlotIndex`）** | 自动按 `walContext` 的 `$owner` 隔离键空间；`slot.get()` / `slot.claim()` 内置 `entity.get` 活性核验与 Lua 原子自愈（软删 `DELETED` 悬空旧槽自动覆盖，不返回死记录）；支持 `slot.getMany()` 批量反查 |
+| 跨请求互斥临界区 / 短时防抖去重门 | **`library/lock.js`（`withLock` / `claimOnce`）** | 128-bit 随机归属令牌 + Lua Compare-And-Del/Extend，绝不误删他人锁 |
+| 自定义多成员枚举集合（如「某平台下有哪些 slug」） | 业务层自建 Redis SET/ZSET | 形态各异，框架不封装；**必须遵守下方三条契约** |
 
-**这三类你自己用裸 Redis 键写，是设计如此**——各服务的形状差得太远，收进框架只会把 30 种
-手写变成 30 种配置。但框架有两件事**不会**替你做，且两件都是**静默失败**：
+```js
+const { createSlotIndex } = require('../../../library/slot');
+const { withLock } = require('../../../library/lock');
 
-**(a) `get` 不过滤墓碑，`list` 过滤——存 id 的索引必然踩这个不对称。**
-
-`softDelete: true` 的实体，`delete` 只把 `status` 盖成 `'DELETED'`（`library/entity.js`
-的 `delete` → `update`）。于是：
-
-```
-entity.get({ id })      → 照常返回那条记录，status = 'DELETED'   ← 不过滤
-entity.list()           → 默认 status = ACTIVE，看不见它          ← 过滤
-```
-
-所以一个存了 id 的幂等槽，在重试时会把**已删记录**交回给调用方：
-
-```
-删掉工单 → 同 requestId 再 create → 命中槽 → get(id) → 拿到 status=DELETED 的对象
-  → 调用方看到一个长得很正常的记录，日志打「已创建」→ 这件事再也不会被做一遍
+const skuSlot = createSlotIndex(redis, {
+  serviceName: config.serviceName,
+  slotName: 'sku',
+  entity: productEntity,   // 传入后自动核验记录存活并自愈软删墓碑
+});
+// 占槽（冲突返回 { claimed: false, existingId, record }）、查槽、删记录时显式释放：
+// await skuSlot.claim(sku, id);  await skuSlot.get(sku);  await skuSlot.release(sku);
 ```
 
-🔴 **`.catch(() => null)` 挡不住**——它只覆盖**硬删**；软删的记录是**读得到**的。
-**任何存 id 的二级索引，必须自己判 `rec.status !== 'DELETED'`。**
+凡自己维护二级索引或删除清理，必须牢记三条底层契约（否则全部**静默出错**）：
 
-> 这个不对称**不能就地抹平**：`entity.restore()` 正是靠 `get` 读出 DELETED 记录再翻回
-> ACTIVE，让 `get` 默认过滤会当场废掉 restore。所以它是要绕开的契约，不是待修的 bug。
-
-**(b) 删记录不会碰你的键。** 没有任何 hook 会触发。create 时 `sAdd` / `zAdd` / `set` 了什么，
-就要在自己的 `delete` 里原样撤掉——**包括「最后一个成员没了，父项也该从枚举集合里退场」**
-这一步，它是最常被忘掉的那个（父项留下来变成一个「什么都没有」的空条目，只增不减）。
-
-**(c) 删了不等于不占——载荷原样留着，还会进备份包。**
-
-(a)(b) 讲的都是**索引与读取正确性**，这条讲**内存**：`softDelete: true` 的 `delete`
-只改 `status`，记录本身一个字节都没少。一个把 400KB html 软删进坟墓的服务，
-照着 (a)(b) 逐条检查会得到「全部合规」的结论——而它正在泄漏。
-
-实测（steward，2026-09-20）：某实体 148 条共 12.89MB，其中 **85 条已软删、占 10.39MB（81%）**，
-还有 56 条与迁移后的新轴逐字相同（md5 比对）——同一份 DOM 存了两份，旧的那份只是被打了个标记。
-硬删之后整库 44.64MB → 24.03MB。躺了近一个月没人知道，因为没有任何一处会告诉你。
-
-🔴 **实体带 ≥100KB 的载荷字段时，清理走 `entity.destroy()`**（硬删，连数据 key 和索引一起清）。
-它的头注写着 "Use with caution"，读起来像「正常别用」——但对这类实体，**它才是唯一正确的清理方式**。
-正当用途：被保留上限挤出的流水、已迁走的历史数据、明确不需要恢复的原料。
-
-> 门禁：`autocheck softDelete` 在「软删实体 + 参数 `maxLength ≥ 100000`」时 **WARN**。
-> 「该不该软删」本身是**建模决策**，判据见 `modeling.md` 的「要不要软删」一节。
+1. **`entity.get` 不过滤软删墓碑，`entity.list` 才过滤**：`softDelete: true` 时 `delete` 只把 `status` 改为 `'DELETED'`（为了给 `restore()` 留入口），`entity.get({ id })` 照常返回该对象。`slot.js` 已替你拦住；若你自己写二级索引存了 `id`，读回后**必须判 `rec && rec.status !== 'DELETED'`**。
+2. **删记录不会触发任何二级索引清理 hook**：`delete` / `destroy` 时记得同步调 `slot.release(key)` 或撤掉你 `sAdd`/`zAdd` 的枚举项（尤其是最后一个子项删空时把父枚举项一并撤掉）。
+3. **软删不释放内存**：带 `>=100KB` 大字段（HTML/快照/长日志）的实体，软删后字节仍在 Redis 和备份包里；淘汰清理必须调 **`entity.destroy()`** 硬删（或配 `retention` + `entity.compact()`）。
 
 ---
 

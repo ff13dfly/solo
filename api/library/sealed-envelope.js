@@ -1,11 +1,11 @@
 /**
  * api/library/sealed-envelope.js — Zero-Plaintext Credential Envelope (`solo.sealed/v1`)
  *
- * Implements end-to-end hybrid encryption for sensitive credentials (tax passwords,
- * ERP/store cookies, session tokens) transported across SOLO stacks and stored in Redis:
- *   - Execution nodes (Steward plugin / desktop Hand) generate an asymmetric RSA-OAEP keypair
+ * Implements end-to-end hybrid encryption for sensitive credentials (passwords,
+ * external cookies, session tokens) transported across SOLO stacks and stored in Redis:
+ *   - Execution nodes (browser extension / desktop worker) generate an asymmetric RSA-OAEP keypair
  *     and register ONLY the SPKI public key + SHA-256 fingerprint on the server.
- *   - Upstream callers (`Finance`, `Catalog`, operator portal) seal plaintext JSON/bytes locally
+ *   - Upstream callers (business services, operator portal) seal plaintext JSON/bytes locally
  *     using a fresh 256-bit AES-GCM DEK and wrap the DEK with the target node's RSA-OAEP-256 public key.
  *   - SOLO servers / Redis / fulfillment meta store ONLY the `solo.sealed/v1` envelope and
  *     NEVER possess the private key.

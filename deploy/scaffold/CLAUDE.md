@@ -35,10 +35,9 @@
   （已挂 PostToolUse 钩子自动跑；报错当场修，别往下堆）。
 - **方法命名** `{service}.{entity}.{action}`；外键 `{targetService}Id`；实体嵌套 ≤ 3 层。
 - **服务间禁止直接互调 HTTP**——一律走 Router（`relay.call` / `_tasks` / `_event`）。
-- **实体走 Entity Factory**（`api/library/entity.js`）：自带 CRUD + 索引 + MULTI/EXEC + WAL。
-  ⚠️ 它**只有 id 寻址**：按业务键找记录的二级索引（身份槽 / 幂等槽 / 枚举集合）是**你自己的**，
-  **墓碑判定也是你自己的**——`softDelete` 只改 `status`、不通知任何索引，而 `entity.get`
-  对软删记录照样返回。每建一个辅助键，当场回答「谁在什么时候删它」。
+- **实体走 Entity Factory**（`api/library/entity.js`）：自带按 `id` 的 CRUD + 索引 + MULTI/EXEC + WAL + `$owner` 隔离。
+  - **按业务键唯一槽位 / 幂等防重**：优先复用 `api/library/slot.js`（`createSlotIndex`，自带 `$owner` 隔离与软删悬空自愈）与 `api/library/lock.js`（`withLock` / `claimOnce`），别再手搓裸 `SET NX`；自定义多成员枚举集合仍须在 `delete` 时自行清理并在 `entity.get` 后核验 `status !== 'DELETED'`。
+- **文件统一进 `storage`（三档路径，禁自建平行文件表）**：`<=3.7MB` 调 `storage.asset.upload`；`3.7MB~128MB` 调 `storage.asset.presign` → HTTP PUT → `storage.asset.commit`（完整 CAS 去重与字节鉴权）；`>128MB` 或外部 CDN 才走自管字节 + `storage.asset.external` 指针登记。
 - **时间字段一律 epoch ms**，走 `api/library/clock.js` 的 `clock.now()`（可注入、测试可冻结）；
   确要存 ISO 就在 `handlers/entities.js` 上标 `format: 'iso'`，变成被声明的例外。
   读混合形态别手写兜底，用 `clock.toMs()` / `clock.toMsOr(v, 0)`。

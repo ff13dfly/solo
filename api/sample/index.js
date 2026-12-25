@@ -94,7 +94,7 @@ app.post('/auth/verify', (req, res) => authHandlers.handleVerify(req, res, confi
  * @attention All business methods must be prefixed with the service name (e.g., `sample.echo`).
  */
 app.post('/jsonrpc', authHandlers.middleware, async (req, res) => {
-    if (!Methods) return res.status(503).json({ error: 'Service not ready' });
+    if (!Methods) return jsonrpc.error(res, jsonrpc.SERVICE_NOT_READY(), req.body?.id, 503);
 
     // WAL context: inject user uid for audit logging.
     // requestContext(req) 同时把 Router 下发的 constraints.$owner（passport 外部会话的
@@ -107,8 +107,11 @@ app.post('/jsonrpc', authHandlers.middleware, async (req, res) => {
     const { jsonrpc: jsonrpc_version, method, params, id } = req.body;
 
     // ── Auth context ──────────────────────────────────────────────────────
-    // req.user  = payload.user  → uid 字符串（e.g. "abc123"）
-    // req.permit = payload.permit → 'admin' | 'user'
+    // req.user          = payload.user          → uid 字符串（e.g. "abc123"）
+    // req.userName      = payload.userName      → 清洗后的显示名字符串或 null
+    // req.principalType = payload.principalType → 'human' | 'system' | 'integrator' | 'passport' | 'guest'
+    // req.permit        = payload.permit        → 'admin' | 'user'
+    // req.context       = payload.context       → Router _tasks 异步派发时为 'task'，常规请求为 null
     //
     // ✅ 正确：用 req.permit 判断管理员身份
     // ❌ 错误：req.user?.permit?.allow_all（req.user 是字符串，无 permit 属性）

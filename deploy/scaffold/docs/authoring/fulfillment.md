@@ -13,6 +13,11 @@
 | 秒级内顺序调完 2～5 个 `ai:true` RPC、无需等待外部回调 | **orchestrator**（见 [`workflows.md`](./workflows.md)） | 内存顺序跑完即返，轻量直接 |
 | 跨分钟/跨天长周期、需等外部 RPA/Webhook 异步回调（`flcb_`）、需浏览器/账号物理车道互斥排队、或含**不可逆外部写操作**（开票/打款/上架） | **fulfillment**（本文件） | 自带乐观锁审计链、单次回调凭证、动作级不可逆锁 `once`、物理共享车道 `lane`、断点挂起 `suspend` 与有界自动续跑 `assistPolicy` |
 
+### 0.5 按需选用：基础层（覆盖 80% 流程） vs 高级收敛层（别一上来全堆满）
+
+- **基础层（普通异步审批 / Webhook / 内部长流程只用这 4 样）**：`transitions`（`event`/`from`/`to`/`condition`）+ 本栈 `actions: [{ type: "task" }]`（或 `token.issue` + `callback`）+ `stateTtls` 超时收割 + `concurrency.activeKey` 防重。
+- **高级收敛层（仅跨箱执行器、物理浏览器/账号排队、或不可逆外部写操作按需开启）**：`peer_rpc_with_callback`（含 `once: true` 单次锁）、`stateGuards.nonRepeatable`、`prepare` + `transientKeys`（瞬态密文零落盘）、`evidence`（反空表/脱敏假成功）、`concurrency.lane`（跨单物理车道排队）、`assistPolicy`（有界自动续跑）、`barrier_checkin`（子单扇入汇合）。
+
 ---
 
 ## 1. 头号设计铁律：拆细一级状态，严禁 `meta.phase` 自环套娃

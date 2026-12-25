@@ -3,8 +3,8 @@
  *
  * Symmetric to `api/library/relay.js` (which handles intra-box service-to-service
  * calls via the local Router), `peer-relay.js` is the official client for calling
- * a remote SOLO stack's Router (`/jsonrpc`) across boxes (e.g. Steward BC001 ->
- * Finance BC002, Catalog -> Pulse, or Agent -> Peer Agent on Mac mini).
+ * a remote SOLO stack's Router (`/jsonrpc`) across boxes (e.g. orchestration box ->
+ * worker box, business stack -> analytics stack, or headless node -> peer GPU node).
  *
  * Supported authentication modes:
  *   1. M2M API Key (`apiKey`): sends `Authorization: ApiKey <apiKey>`.

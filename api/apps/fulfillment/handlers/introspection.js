@@ -118,7 +118,7 @@ const methods = [
         name: 'fulfillment.instance.list',
         params: [
             { name: 'state',              type: 'string',  required: false, maxLength: 64, description: 'Filter by state' },
-            { name: 'sourceId',           type: 'string',  required: false, maxLength: 64, pattern: 'id', description: 'Filter by source order ID (exact match) — the client-side idempotency probe: look up whether an instance for this sourceId already exists before creating one (instance.create does NOT dedupe by sourceId)' },
+            { name: 'sourceId',           type: 'string',  required: false, maxLength: 64, pattern: 'id', description: 'Filter by source order ID (exact match) — useful for status lookups or client-side probes when not passing idempotent:true to instance.create' },
             { name: 'profileId',          type: 'string',  required: false, maxLength: 64, pattern: 'id', description: 'Filter by fulfillment profile ID' },
             { name: 'stateChangedBefore', type: 'number',  required: false, description: 'Filter instances whose stateChangedAt <= this epoch ms timestamp (for external sentinel stale/timeout sweeps)' },
             { name: 'limit',              type: 'number',  required: false, description: 'Page size' },

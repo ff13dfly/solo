@@ -26,30 +26,40 @@ Using a shared library in a microservices environment involves a deliberate stra
 | `clock.js` | Injectable Time Source | Drop-in replacement for `Date.now()`. Production behaves identically; tests with `CLOCK_TEST_MODE=true` can `freeze`/`fastForward`/`reset` time without touching system clock. Time-manipulation methods throw outside test mode (payment-system safety). |
 | `config.js` | Shared config resolution | Central place for env-driven config (ports, redis URL) so services don't each reinvent it. |
 | `constants.js` | System states & enums | Prevents semantic drift between Router, UI, and Logic. |
+| `contract.js` | Return-schema validator | Validates handler return payloads against `returns_schema` / `returns` declared in `introspection.js` using the shared `validate.js` dialect. |
+| `cors.js` | Env-driven CORS policy | `corsOptionsFromEnv()` — open in localhost dev by default, locked down in production via `CORS_ORIGINS=none` or an origin allowlist. |
 | `crypto.js` | Hashing & signing primitives | One implementation of SHA-256 / Ed25519 helpers — no per-service crypto. |
-| `env.js` | `.env` 文本解析（零依赖） | 给**自己读 .env 的脚本**用（运维脚本 / e2e harness）。输出与服务侧 `dotenv.parse()` **逐字节一致**——手写正则最常见的错是不剥引号，`KEY='abc'` 取成 `'abc'` 拿去认证就是 401，报错完全不指向引号。带 CLI 供 shell 调用：`node api/library/env.js <file> <KEY>`。 |
 | `entity.js` | CRUD & Indexing Factory | Standardizes Redis key naming, anti-collision IDs, MULTI/EXEC, and WAL. Auto-enforces passport row isolation (`constraints.$owner`) when the service injects `requestContext(req)` — stamp on create, NOT_FOUND on cross-owner access, filtered lists. |
+| `env.js` | `.env` 文本解析（零依赖） | 给**自己读 .env 的脚本**用（运维脚本 / e2e harness）。输出与服务侧 `dotenv.parse()` **逐字节一致**（含剥引号）。带 CLI 供 shell 调用：`node api/library/env.js <file> <KEY>`。 |
 | `fieldmask.js` | Field-level visibility | Masks `sensitiveFields` consistently (orthogonal to row-level `constraints`). |
 | `filestore.js` | Content-addressed (CAS) storage | SHA-256 addressed blobs — same content → same path, de-duplicated. |
 | `generator.js` | ID Generation | Guarantees entropy-safe Base58 identifiers. |
+| `guide.js` | Fleet-standard `guide` helper | `readGuide(serviceName, dir)` — serves the service's co-located `GUIDE.md` over JSON-RPC (`system.guide { service }`). |
+| `health.js` | HTTP health & Prometheus probes | Mounts `GET /health` (liveness), `GET /readyz` (Redis readiness), and `GET /metrics` (process + custom queue gauges). |
 | `indexer.js` | RediSearch index management | FT.*/JSON index lifecycle — single source of truth for index schemas. |
+| `injection-detect.js` | Prompt-injection heuristic scan | Lightweight pattern backstop for untrusted free-text inputs (`ingress` / `agent`) to flag instruction-override payloads for review. |
 | `jsonlogic.js` | JsonLogic evaluation | Shared rule engine for declarative conditions (e.g. fulfillment transitions). |
-| `jsonrpc.js` | Protocol & Error Catalog | Ensures every service responds with valid JSON-RPC 2.0. |
+| `jsonrpc.js` | Protocol & Error Catalog | Ensures every service responds with valid JSON-RPC 2.0 (`CODES` single source of truth). |
 | `lock.js` | Distributed lock & claimOnce | Redis mutual-exclusion lock (`withLock` / `acquireLock` / `extendLock` / `releaseLock`) with random owner token + Lua compare-and-del safety, plus `claimOnce` short-lived idempotent dedup gate. |
-| `logger.js` | Audit Trace Storage | Implements the standardized 3-level directory log partitioning + WAL. |
+| `logger.js` | Audit Trace Storage | Implements standardized hash-sharded / daily-indexed WAL & error-queue reporting. |
 | `optimistic.js` | Optimistic locking | Read-modify-write with version checks; auto-falls back to plain RMW when `duplicate()` is unavailable. |
 | `outbound.js` | SSRF-hardened HTTP client | Standalone worker-safe outbound HTTP/HTTPS client with socket-level DNS pinning, redirect re-validation, `trustedPeers` (`host=ip`), and opt-in HTTPS-only `trustedHttpsHosts` (RFC1918/CGNAT org endpoints, never loopback/metadata). |
-| `passport.js` | External-identity anchors | Account-less, anchor-bound device tokens for external users (see authority.md). |
-| `permit.js` | Permit helpers | `isAdmin` (`req.permit === 'admin'`), footprint precheck — the compressed-permit contract (§7). |
 | `pagination.js` | List paging normalization | `resolvePaging()` — folds the legacy `page`/`pageSize` dialect into the fleet-standard `limit`/`offset`/`cursor` that `entity.list()` reads. Use it in any `*.list` that must keep accepting both. |
-| `ports.js` | Service port resolution | `portFor()` with env override — keeps ports consistent with `services.json`. |
+| `passport.js` | External-identity anchors | Account-less, anchor-bound device tokens for external users (see authority.md). |
+| `peer-relay.js` | Cross-box SOLO JSON-RPC client | Official inter-stack Router client supporting `ApiKey`, Bot `Bearer` auto-refresh, and single-flight challenge-response login with `meta.hop` loop brake. |
+| `permit.js` | Permit helpers | `isAdmin` (`req.permit === 'admin'`), footprint precheck — the compressed-permit contract (§7). |
+| `ports.js` | Service port & bind resolution | `portFor()` / `urlFor()` / `bindAddr()` with env override — keeps ports consistent with `services.json`. |
 | `process.js` | Process / worker helpers | Shared worker lifecycle / message correlation utilities. |
-| `relay.js` | Bot-token lifecycle | The ONLY place that mints/rotates relay bot tokens (security.md §7.7) — services must not reimplement. |
+| `relay.js` | Intra-box bot-token lifecycle | The ONLY place that mints/rotates local Router relay bot tokens (security.md §7.7) — services must not reimplement. |
+| `risk.js` | Workflow footprint risk classifier | Classifies method sets into LOW (read-only) vs HIGH (write/unknown) risk to prevent confused-deputy approval bypasses. |
 | `router-auth.js` | `parseRouterToken` | Decodes + Ed25519-verifies the Router token (`user`, `userName`, `principalType`, `permit`, `context`, `constraints`, `meta`); the canonical §7 parser new services should reuse. |
+| `sealed-envelope.js` | Zero-plaintext credential envelope | Hybrid `RSA-OAEP-256 + AES-256-GCM` (`solo.sealed/v1`) sealing/opening so SOLO Redis/meta never stores raw external credentials. |
 | `search.js` | In-Memory Search & RediSearch Utils | `applySearch` pipeline (match→keyword→filter→sort→paginate) for small datasets; `escapeTag` for RediSearch TAG queries. Single source of truth — do not reimplement in microservices. |
 | `slot.js` | Scoped business-key slots | Thin `$owner`-aware unique natural-key slot index (`createSlotIndex`) with Lua compare-and-del/set soft-delete self-healing and batched `getMany` over `entity.multiGet`. |
+| `ssrf.js` | SSRF & private-IP classifier | Canonical hostname/IPv4/IPv6 (mapped, NAT64, 6to4, Teredo, ULA, CGNAT/ECS metadata, rebinding domain) denylist shared by `outbound`, `storage`, and `gateway`. |
 | `validate.js` | Param-string hygiene | `PATTERNS` registry + `checkString`/`hasControlChars`/`isBlank`/`normalizeString`. Backs the Router's param validator and per-service semantic checks (declare in the schema, enforce at the Router, implement here). |
-| `vector.js` | Vector search helpers | ⚠️ **未实现桩**（占位、零生产引用；见 `docs/planning/BACKLOG.md` §6）。设想：Embedding/KNN utilities over redis-stack。 |
+| `vector.js` | Vector search helpers | ⚠️ **未实现桩**（占位、零生产引用，保留文件以兼容下游测试套件；见 `docs/planning/BACKLOG.md` §6）。 |
+| `walarchiver.js` | Redis Stream → Disk WAL drainer | Consumer-group worker draining `WAL.STREAM` into daily-indexed on-disk WAL files with disk-watermark backpressure. |
 
 ## Entity Factory 的边界：它维护什么、不维护什么
 

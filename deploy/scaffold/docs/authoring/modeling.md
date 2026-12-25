@@ -19,8 +19,9 @@
 | 你的需求里出现 | 已经有了 | 别自己写 |
 |---|---|---|
 | 账号、登录、会话、谁能调什么 | **user** | 别建 `account` / `auth` 服务 |
-| 上传文件、存图片、附件 | **storage**（CAS，SHA-256 去重） | 别建 `file` / `upload` 服务 |
-| **大文件**（>~3.7MB：视频、压缩包、导出件） | **storage 的占位资产**（`storage.asset.external`）+ 字节你自己存 | 别建并行的存储服务，也别去改 storage —— 见下方 ★ |
+| 上传小文件、存图片、附件（`<= ~3.7MB`） | **storage**（`storage.asset.upload`，CAS SHA-256 去重） | 别建 `file` / `upload` 服务 |
+| **中大文件**（`3.7MB ~ 128MB`：压缩包、报表导出、高清图/文档） | **storage 直传票据**（`storage.asset.presign` → HTTP PUT → `storage.asset.commit`） | 别建平行存储服务，走预签名直传保留完整 CAS 去重与字节鉴权 —— 见下方 ★ |
+| **超大流媒体 / 外部 CDN 文件**（`> 128MB`、分片断点续传） | **storage 占位资产**（`storage.asset.external`）+ 字节自管 | 统一挂 `assetId` 指针 —— 见下方 ★ |
 | 发通知、站内信、消息要重试 | **notification**（已带退避重试 + 死信队列） | 别自己写重试循环 |
 | 发邮件 / 发短信（**出站**） | **gateway** | 别直接 `require('nodemailer')` |
 | 接第三方回调 / webhook（**入站**） | **ingress**（API key + 去重） | 别自己开 HTTP 口收 |
@@ -32,44 +33,17 @@
 | 数据要**从网页里取**、动作要**落回网页上**（人在浏览器里干活） | **`client/extension-kit/`**（传输/重试/持久化队列/图片规格化/会话，见 `client/README.md`） | 别自己写扩展的 RPC 与重试 |
 | 日程、待办，以及任何**业务实体**的增删改查 | **你自己的服务**（`api/apps/<你的服务>/`，用 Entity Factory） | 框架**没有业务层**，别在框架里找。曾有个 `planner`（日程/待办）随栈下发，那是历史遗留、已废弃，新项目不再带它 |
 
-### ★ 大文件：storage 收不下，但也不要自己另起一套
+### ★ 文件存储三档路径：别自建平行存储服务，也别去改 `[Solo]` 的 storage
 
-`storage.asset.upload` 收的是 **base64 字符串**，声明上限 5,242,880（原文件 **~3.7MB**），
-且要穿过 Router 的 10s 转发超时。视频、压缩包、数据库导出这类东西**塞不进这条路**。
+`storage.asset.upload` 走 JSON-RPC base64（声明上限 `5,242,880` ≈ **3.7MB** 原文件，受 Router 10s 转发窗口约束）。超过 3.7MB 时**严禁自建平行文件表或去改 `[Solo]` 只读区的 `storage`**，按体积选后两档标准原语即可：
 
-这时候很容易走上三条弯路，**三条都别走**：
+| 档位 | 原语链路 | 适用场景 | 框架保障 |
+|---|---|---|---|
+| **① `<= 3.7MB`** | `storage.asset.upload` | 普通图片、小附件、小 PDF | 完整 CAS SHA-256 去重、缩略图、签名 URL 字节鉴权 |
+| **② `3.7MB ~ 128MB`（首选）** | `storage.asset.presign` → 客户端/Worker 直接 `HTTP PUT` → `storage.asset.commit` | 报表压缩包、导出件、高清素材（绕开 JSON-RPC base64 膨胀与 Router 10s 超时） | **完整保留 CAS 秒传去重、`sizeVerified: true` 与字节级访问控制**（上限由 `STORAGE_MAX_DIRECT_BYTES` 控制，默认 128MB） |
+| **③ `> 128MB` / 分片流媒体 / 自有 CDN** | 外部服务存字节 → `storage.asset.external { url, filename, mimeType, size, visibility }` | 超大视频、断点续传、已托管在外部对象存储的文件 | 统一返回标准 `assetId`（业务表仍只存 `assetId`）；但 **storage 只存指针不代理字节**（`sizeVerified: false`、无去重/缩略图、字节鉴权与死链清理由外部自行负责，删文件时同步调 `storage.asset.delete`） |
 
-1. ❌ **自己写一套存储服务** —— 要重新实现 CAS、去重、缩略图、visibility、驱动抽象，
-   还要自己配一套对象存储凭证；而且业务实体从此有两种文件引用方式。
-2. ❌ **去改 storage** —— 它是 `[Solo]` 只读区（派生项目里只有编译后的 bundle，
-   没有源码），改了也会被下次 `upgrade.sh` 覆盖。
-3. ❌ **想办法把上限调大** —— 上限不是瓶颈，路径才是：base64 膨胀 33%、Router 10s 超时、
-   payload 在内存里存三份。调大只是把墙往后挪一点。
-
-✅ **正确做法：字节你自己存，指针登记到 storage**
-
-```
-你的服务保存文件 → 对外给一个 http(s) URL
-   ↓
-storage.asset.external { url, filename, mimeType, size, visibility }
-   ↓
-拿到 assetId —— 业务实体照旧用 assetIds 挂引用，下游取数写法完全不变
-```
-
-**分片、断点续传、进度、CDN 全部由你决定**——框架刻意不做这套，因为各家需求形态差太远
-（视频 / 数据库导出 / 设计稿完全不是一回事）。框架只保证那个**引用身份**是统一的。
-
-⚠️ 换来的代价，用之前先看清（完整对照表见 `system.guide storage` 的「配方一之二」）：
-
-- **storage 只给指针，不返回字节**——客户端拿到 URL 后直接去你的服务取，storage 不代理转发。
-- **字节面的访问控制归你**——`visibility` 只挡「谁能拿到这个指针」，URL 发出去之后
-  storage 不在字节路径上，管不了。
-- **`size` 是你申报的，`sizeVerified:false`**——别拿它计费或做配额。
-- **无 sha256 去重、无缩略图**——两次登记同一个文件 = 两个资产。
-- **指针会悬空**——你删了自己那份文件，storage 的记录还在、`resolve` 照样返回死链。
-  删文件时记得一并 `storage.asset.delete`。
-
-> 扫完还剩下的名词，才是你**真正要建模的东西**。多数项目扫完会发现只剩下 1–3 个真业务服务。
+> 扫完上表还剩下的名词，才是你**真正要建模的东西**。多数项目扫完会发现只剩下 1–3 个真业务服务。
 
 ---
 
@@ -193,30 +167,16 @@ toMsOr(v)        // 时间差/新鲜度：解析不了给 null，再显式判空
 
 ### ★ 要不要软删：先看载荷，不只看「要不要能恢复」
 
-`softDelete: true` 的实体，`delete` **只把 `status` 盖成 `'DELETED'`，载荷一字不动**。
-对 `html` / `content` / `sample` 这类上限几百 KB 的字段，「删除」的真实含义是
-**从 list 里消失，然后继续按原样付内存、继续进备份包**。
+`softDelete: true` 的实体，`delete` **只把 `status` 盖成 `'DELETED'`，载荷一字不动**。对 `html` / `content` / `sample` 这类几百 KB 的字段，软删意味着从 `list` 里消失，但继续原样占 Redis 内存与备份包（生产中曾出现 81% 内存被软删大载荷占满却零报错的案例）。
 
-实测（steward，2026-09-20）：一条轴 148 条共 12.89MB，其中 85 条已软删、占 10.39MB（81%），
-硬删后整库 44.64MB → 24.03MB。躺了近一个月没人知道——因为不报错、不告警，list 里也看不见。
-
-所以建模时这是个**要显式回答的问题**，而且要**分开问两遍**：
+建模时把下面两个问题**分开回答**：
 
 | 问题 | 答「是」 | 答「否」 |
 |---|---|---|
-| 删掉以后**有人要恢复**吗？（回收站、误删撤销、审计留痕） | `softDelete: true` | `softDelete: false`，`delete` 直接清 key |
-| 这条记录带 **≥100KB 的载荷字段**吗？ | 清理走 `entity.destroy()` 硬删 | `delete` 即可 |
+| 删掉以后**有人要恢复**吗？（回收站、误删撤销） | `softDelete: true` | `softDelete: false`，`delete` 直接清 key |
+| 这条记录带 **≥100KB 的载荷字段**吗？ | 清理/淘汰必须走 `entity.destroy()` 硬删（或配 `retention` + `entity.compact()`） | `delete` 即可 |
 
-两个都答「是」也成立——那就是「平时软删可恢复，到期 / 被上限挤出时 `destroy` 硬删」。
-保留上限、流水、已迁走的历史数据都走这条路。
-
-⚠️ 别指望「仔细点」避开：反馈里那个项目的作者**想明白过这件事**（修剪逻辑里用的就是
-`destroy`，注释还写着「留一条软删记录只是继续占着那 150KB」），但十几行外的迁移脚本
-照样调了软删。**没有共同原语时，踩过的坑不会传播**。
-
-> 门禁：`autocheck softDelete`。软删实体的方法参数里出现 `maxLength ≥ 100000` ⇒ **WARN**，
-> 提示确认清理路径（真要可恢复就保持现状、注释一句即可）。
-> 索引侧的两个静默坑（墓碑不对称、二级索引要自己撤）见 `service.md` §6.6。
+> 门禁：`autocheck softDelete`（软删实体参数 `maxLength ≥ 100000` 时 WARN 提醒确认清理路径）。二级索引与软删墓碑交互见 `service.md` §6.6。
 
 ---
 
