@@ -13,6 +13,21 @@ SOLO 各发布版本的变更记录。**消费者升级前读这个。**
 
 ---
 
+## [v1.4.7] — 2026-12-25
+
+### 🟢 生产依赖 CVE 全量清零（`api/` 后端生产告警 `10 → 0` + `portal/{operator,system}` 前端 `axios` 等升级）与框架威胁模型基线落盘（`THREAT-MODEL.md`）
+
+- **`api/` & `api/router/` 生产依赖安全补丁（`api/package.json`、`api/router/package.json`、`api/package-lock.json`、`package-lock.json`）**：
+  - 升级直接与传递生产依赖至安全版本：`proxy-addr@2.0.8`（修复 CRITICAL 代理 IP 解析漏洞）、`body-parser@2.4.0`（HIGH）、`axios@1.23.0` + `follow-redirects@1.16.3`（HIGH）、`http-proxy-middleware@3.0.11`（HIGH）、`sharp@0.35.6`（HIGH）、`nodemailer@10.6.11`（5 项 MODERATE），并同步收口 `qs` / `semver`；OSV 依赖扫描下 `api/` 生产依赖安全通告数由 **10 降至 0**。
+- **`portal/{operator,system}` 前端生产依赖安全补丁（`portal/operator/package.json`、`portal/system/package.json` 及各自 `package-lock.json`）**：
+  - 升级 `axios@1.23.0`、`follow-redirects@1.16.3`、`form-data` 与 `lodash@4.18.1` / `lodash-es`，全仓 OSV 通告数由 **288 降至 187**（剩余均为开发/构建期工具链或纯 SPA 不可达 SSR 通告）。
+- **框架威胁模型基线（`THREAT-MODEL.md`）**：
+  - 新增 `threat-model-format: 1` 规范化威胁模型，完整覆盖 S1–S8 信任边界与攻击面（经 `plan-units.cjs` 校验对齐全仓 99 个单元 / 841 个文件，零未匹配规则），作为后续安全审计与差分深审基线。
+
+下游 action：无。全部改动向后兼容；消费项目执行 `bash ../solo/deploy/scaffold/upgrade.sh .` 即可一键升至 `v1.4.7` 获取补齐生产依赖安全补丁的新版 `solo.v1.4.7.js` 与前端发布包。
+
+---
+
 ## [v1.4.6] — 2026-12-25
 
 ### 🟢 跨服务主体元数据与批量解析（`req.userName` / `req.principalType` / `user.principal.resolve`）、标准分布式锁（`library/lock`）与唯一槽位索引（`library/slot`）、出站受信任内网 HTTPS 白名单（`trustedHttpsHosts`）、`core/agent` 千问统一兼容端点与多图/Schema 契约补齐及三域 `run-2` 安全深审收口（`../feedback/done/2026-12-22-catalog-bypass-audit-solo-primitives.md`、`../feedback/done/2026-12-24-qwen-provider-parse-image-text-bug.md`）
