@@ -190,8 +190,8 @@ module.exports = {
         '<rootDir>/library/tests/outbound-trusted-hosts.test.js',
         '<rootDir>/library/tests/lock.test.js',
         '<rootDir>/library/tests/slot.test.js',
-        // v1.3.6–v1.3.7 增量能力与对抗性安全深审纯内存回归套件（2026-11-30）
-        '<rootDir>/apps/fulfillment/tests/peer-dispatch-enhancements.test.js',
+        // v1.3.4–v1.4.6 增量能力与对抗性安全深审纯内存回归套件
+        '<rootDir>/tests/unit/security-run2-v134.test.js',
         '<rootDir>/apps/fulfillment/tests/delayed-actions.test.js',
         '<rootDir>/apps/fulfillment/tests/v18-convergence.test.js',
         '<rootDir>/apps/fulfillment/tests/security-audit-v18-run2.test.js',

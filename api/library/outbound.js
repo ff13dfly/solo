@@ -12,7 +12,7 @@
  *      Delegates to `library/ssrf.js` (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`,
  *      `192.168.0.0/16`, `169.254.0.0/16`, `100.64.0.0/10`, `0.0.0.0/8`, IPv6 loopback/ULA/link-local/mapped).
  *   3. Explicit Trusted Peer Allowlist (`trustedPeers` / `SOLO_OUTBOUND_TRUSTED_PEERS`):
- *      Allows specific `(hostPattern, ip)` pairs (e.g. Tailscale peer boxes `*.w3os.net=100.68.103.124`)
+ *      Allows specific `(hostPattern, ip)` pairs (e.g. Tailscale/VPN peer boxes `*.internal.example.com=100.64.0.10`)
  *      without opening the entire `100.64.0.0/10` or RFC1918 range.
  *   4. Socket-Level DNS Pinning:
  *      Resolves DNS once via `assertPublicHost` and injects a custom `lookup` hook into
@@ -78,9 +78,8 @@ function isPrivateOrReservedIp(ip, { allowLoopback = false } = {}) {
 /**
  * Parse trusted peer entries from array or comma-separated env string.
  * Supported formats:
- *   - Array of `{ host: '*.w3os.net', ip: '100.68.103.124' }` or `'*.w3os.net=100.68.103.124'` or `'100.68.103.124'`
- *   - Env string: `SOLO_OUTBOUND_TRUSTED_PEERS="*.w3os.net=100.68.103.124,100.71.109.85"`
- *   - Legacy Steward env: `STEWARD_OUTBOUND_ALLOW_TAILNET_IPS="100.68.103.124,100.71.109.85"` (matches `*.w3os.net` or direct IP)
+ *   - Array of `{ host: '*.internal.example.com', ip: '100.64.0.10' }` or `'*.internal.example.com=100.64.0.10'` or `'100.64.0.10'`
+ *   - Env string: `SOLO_OUTBOUND_TRUSTED_PEERS="*.internal.example.com=100.64.0.10,100.64.0.11"`
  */
 function parseTrustedPeers(trustedPeersOpt) {
     if (trustedPeersOpt === false) return [];
@@ -129,16 +128,6 @@ function parseTrustedPeers(trustedPeersOpt) {
         }
     }
 
-    const legacyTailnet = String(process.env.STEWARD_OUTBOUND_ALLOW_TAILNET_IPS || '').trim();
-    if (legacyTailnet) {
-        for (const raw of legacyTailnet.split(',')) {
-            const ip = raw.trim();
-            if (!ip) continue;
-            addEntry('*.w3os.net', ip);
-            addEntry(ip, ip);
-        }
-    }
-
     return entries;
 }
 
@@ -147,7 +136,7 @@ function matchHostPattern(hostname, pattern) {
     const p = normalizeHostname(pattern);
     if (!p || p === '*') return true;
     if (p.startsWith('*.')) {
-        const suffix = p.slice(1); // '.w3os.net'
+        const suffix = p.slice(1); // '.internal.example.com'
         return h.endsWith(suffix) && h.length > suffix.length;
     }
     return h === p;
@@ -163,7 +152,7 @@ function isTrustedPeer(hostname, ip, trustedPeersOpt) {
 
 /**
  * Parse opt-in trusted HTTPS hostname patterns (`trustedHttpsHosts` / `SOLO_OUTBOUND_TRUSTED_HTTPS_HOSTS`).
- * Only accepts concrete FQDNs (`meli.w3os.net`) or scoped domain wildcards with >= 2 labels (`*.w3os.net`).
+ * Only accepts concrete FQDNs (`peer.internal.example.com`) or scoped domain wildcards with >= 2 labels (`*.internal.example.com`).
  * Rejects bare IPs, `*`, single-label TLD wildcards (`*.com`), and forbidden/rebinding hostnames.
  */
 function parseTrustedHttpsHosts(trustedHttpsHostsOpt) {

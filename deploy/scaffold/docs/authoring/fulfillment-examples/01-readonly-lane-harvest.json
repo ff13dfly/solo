@@ -51,8 +51,8 @@
       "actions": [
         {
           "kind": "peer_rpc_with_callback",
-          "peer": "steward",
-          "method": "steward.bridge.dispatch",
+          "peer": "worker",
+          "method": "worker.job.dispatch",
           "params": {
             "playbook": "erp_daily_export",
             "shopCode": { "var": "instance.meta.shopCode" },
@@ -78,8 +78,8 @@
       "actions": [
         {
           "kind": "peer_rpc_with_callback",
-          "peer": "steward",
-          "method": "steward.bridge.dispatch",
+          "peer": "worker",
+          "method": "worker.job.dispatch",
           "params": {
             "playbook": "erp_daily_export",
             "shopCode": { "var": "instance.meta.shopCode" },

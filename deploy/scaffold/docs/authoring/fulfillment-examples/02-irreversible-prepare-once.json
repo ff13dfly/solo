@@ -59,8 +59,8 @@
       "actions": [
         {
           "kind": "peer_rpc_with_callback",
-          "peer": "steward",
-          "method": "steward.bridge.dispatch",
+          "peer": "worker",
+          "method": "worker.job.dispatch",
           "paramsFromMeta": "sealedDispatchPayload",
           "once": true,
           "onceKey": "external_irreversible_submit",
@@ -84,8 +84,8 @@
       "actions": [
         {
           "kind": "peer_rpc_with_callback",
-          "peer": "steward",
-          "method": "steward.bridge.dispatch",
+          "peer": "worker",
+          "method": "worker.job.dispatch",
           "params": {
             "playbook": "external_readonly_verify",
             "orderNo": { "var": "instance.sourceId" }
@@ -103,8 +103,8 @@
       "actions": [
         {
           "kind": "peer_rpc_with_callback",
-          "peer": "steward",
-          "method": "steward.bridge.dispatch",
+          "peer": "worker",
+          "method": "worker.job.dispatch",
           "params": {
             "playbook": "external_readonly_verify",
             "orderNo": { "var": "instance.sourceId" }

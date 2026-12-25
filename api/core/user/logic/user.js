@@ -805,8 +805,8 @@ module.exports = (redisClient, config) => {
 
     /**
      * sessionStatus
-     * @why Read-only, desensitized session health query for internal monitoring / host
-     *      diagnostics (`hive.host.list`, `bence-probe`). Reads only the `USER:SESSIONS:{uid}`
+     * @why Read-only, desensitized session health query for internal monitoring and node
+     *      session diagnostics. Reads only the `USER:SESSIONS:{uid}`
      *      index and pipelined Redis `TTL` — O(K) with zero global SCAN and zero token disclosure.
      */
     async sessionStatus(params = {}, callerCtx = {}) {

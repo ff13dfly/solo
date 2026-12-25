@@ -312,6 +312,31 @@ if (!fs.existsSync(SKILL)) {
     walkFrontend(path.join(ROOT, 'client'));
 }
 
+// ── 9. 主仓与脚手架镜像文件必须字节一致（防 deploy/scaffold 双份维护静默漂移） ────
+const SCAFFOLD_MIRROR_PAIRS = [
+    ['deploy/bot-permits.js', 'deploy/scaffold/bot-permits.js'],
+    ['deploy/precheck.sh', 'deploy/scaffold/precheck.sh'],
+    ['deploy/seed-bots.js', 'deploy/scaffold/seed-bots.js'],
+    ['deploy/wal-rotate.sh', 'deploy/scaffold/wal-rotate.sh'],
+    ['e2e/lib/client.js', 'deploy/scaffold/e2e/lib/client.js'],
+    ['e2e/lib/context.js', 'deploy/scaffold/e2e/lib/context.js'],
+    ['e2e/lib/crypto.js', 'deploy/scaffold/e2e/lib/crypto.js'],
+    ['e2e/lib/redis.js', 'deploy/scaffold/e2e/lib/redis.js'],
+    ['e2e/lib/verify.js', 'deploy/scaffold/e2e/lib/verify.js'],
+    ['e2e/lib/wal.js', 'deploy/scaffold/e2e/lib/wal.js'],
+];
+for (const [srcRel, dstRel] of SCAFFOLD_MIRROR_PAIRS) {
+    const srcAbs = path.join(ROOT, srcRel);
+    const dstAbs = path.join(ROOT, dstRel);
+    if (!fs.existsSync(srcAbs) || !fs.existsSync(dstAbs)) {
+        errors.push(`脚手架镜像对缺失：${srcRel} ↔ ${dstRel}`);
+        continue;
+    }
+    if (!fs.readFileSync(srcAbs).equals(fs.readFileSync(dstAbs))) {
+        errors.push(`脚手架漂移：${dstRel} 与主仓 ${srcRel} 内容不一致（请执行 cp ${srcRel} ${dstRel} 同步）`);
+    }
+}
+
 // ── 报告 ──────────────────────────────────────────────────────────────
 if (errors.length) {
     console.error('❌ 文档漂移检查未通过：\n' + errors.map(e => `   • ${e}`).join('\n'));

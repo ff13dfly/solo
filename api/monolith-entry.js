@@ -76,6 +76,7 @@ if (!mode) {
   else if (mode === 'notification') require('./core/notification/index.js');
   else if (mode === 'nexus') require('./core/nexus/index.js');
   else if (mode === 'ingress') require('./core/ingress/index.js');
+  else if (mode === 'mcp') require('./core/mcp/index.js');
   else if (mode === 'approval') require('./apps/approval/index.js');
   else {
     console.error(`Unknown service mode: ${mode}`);

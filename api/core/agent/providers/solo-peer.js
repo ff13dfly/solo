@@ -1,9 +1,9 @@
 /**
  * Cross-Box SOLO Peer Agent Provider (`api/core/agent/providers/solo-peer.js`)
  *
- * Allows a headless Linux SOLO node without a local GPU (e.g. `BC001` / `BC002`)
+ * Allows a headless SOLO node without a local GPU
  * to delegate `agent.*` inference calls to another SOLO stack that hosts local
- * multimodal compute (e.g. `catalog-mini` Mac mini M4 running Ollama `qwen3.5:9b`)
+ * multimodal compute (e.g. a dedicated GPU/Apple Silicon node running Ollama)
  * via the standard SOLO Router `/jsonrpc` protocol (`library/peer-relay.js`).
  *
  * Model routing syntax:
