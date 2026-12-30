@@ -398,7 +398,7 @@ function createLogic(redisClient, options = {}) {
                     op: 'webhook.send',
                     stamp: clock.now(),
                     url: safeUrl,
-                    type: type || (target === 'solo' ? 'solo_bridge' : (target === 'dingtalk' ? 'dingtalk' : 'notification')),
+                    type: type || (target === 'solo' ? 'solo_bridge' : (target && target !== 'webhook' ? target : 'notification')),
                     status: result.status,
                     messageId: result.messageId
                 });

@@ -92,6 +92,26 @@ describe('logger.redactSensitive', () => {
         const text = redactUrlsInText(`POST failed for ${dtUrl} (err)`);
         expect(text).not.toContain('abcdef1234567890');
         expect(text).toContain('access_token=abcd***7890');
+
+        // Feishu / Lark path-embedded hook token redaction (including percent-encoded, double-slash, tab-split, hash)
+        const fsTok = 'fs_secret_hook_token_8899';
+        const fsUrl = `https://open.feishu.cn/open-apis/bot/v2/hook/${fsTok}`;
+        expect(redactUrl(fsUrl)).toBe('https://open.feishu.cn/open-apis/bot/v2/hook/fs_s***8899');
+        expect(redactUrlsInText(`Feishu failed: ${fsUrl}`)).not.toContain(fsTok);
+        expect(JSON.stringify(redactSensitive({ url: fsUrl }))).not.toContain(fsTok);
+
+        for (const evasive of [
+            `https://open.feishu.cn/open-apis/bot/v2/%68ook/${fsTok}`,
+            `https://open.feishu.cn/%6fpen-apis/bot/v2/hook/${fsTok}`,
+            `https://open.feishu.cn/open-apis/bot/v2/hook%2F${fsTok}`,
+            `https://open.feishu.cn/open-apis//bot/v2/hook/${fsTok}`,
+            `open.feishu.cn/open-apis/bot/v2/hook/\t${fsTok}`,
+            `https://example.com/cb#/open-apis/bot/v2/hook/${fsTok}`,
+        ]) {
+            expect(redactUrl(evasive)).not.toContain(fsTok);
+        }
+        expect(redactUrlsInText(`Err: https://open.feishu.cn/open-apis/bot/v2/hook/\t${fsTok}`)).not.toContain(fsTok);
+        expect(redactUrlsInText('Err: https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=\tLIVE_WC_KEY_99887766')).not.toContain('LIVE_WC_KEY_99887766');
     });
 
     test('run-2 hardening: redacts whitespace/tab-prefixed URLs, truncated )/] tails, malformed @ userinfo, and Error/stack in logger.error', async () => {

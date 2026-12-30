@@ -49,7 +49,9 @@ const SENSITIVE_KEY_EXACT_RE = /^(pwd|pass|otp|pin|cvv|salt|hash|proof|token|cha
 const SENSITIVE_KEY_SUBSTR_RE = /(password|passwd|passphrase|secret|private_?key|signing_?key|sign_?key|api_?key|access_?token|refresh_?token|callback_?token|device_?token|session_?token|auth_?token|bearer_?token|bot_?token|client_?secret|webhook_?secret|sealed_?inputs?|ciphertext|enc_?key|authorization|cookie|credential)/i;
 const SENSITIVE_KEY_CAMEL_RE = /(?:Pass|Pwd|Token|Secret|Salt|Hash|Otp|Pin|Cvv|Proof|Signature)$/;
 const SENSITIVE_QUERY_PARAM_RE = /^(access_?token|token|sign|signature|secret|key|api_?key|auth|auth_?token|password|passwd|pwd|credential|session_?token|bearer|webhook_?secret|client_?secret)$/i;
-const SENSITIVE_QUERY_ASSIGN_RE = /([?&][\r\n\t]*(?:access_?token|token|sign|signature|secret|key|api_?key|auth|auth_?token|password|passwd|pwd|credential|session_?token|bearer|webhook_?secret|client_?secret)=)([^&\s"'<>#]+)/gi;
+const SENSITIVE_QUERY_ASSIGN_RE = /([?&][\r\n\t]*(?:access_?token|token|sign|signature|secret|key|api_?key|auth|auth_?token|password|passwd|pwd|credential|session_?token|bearer|webhook_?secret|client_?secret)=[\r\n\t]*)([^&\s"'<>#]+)/gi;
+const SENSITIVE_PATH_HOOK_RE = /(\/+open-apis\/+bot\/+v2\/+hook\/+[\r\n\t]*)([^/?#\s"'<>)\]]+)/gi;
+const DECODED_FEISHU_HOOK_RE = /^(\/open-apis\/bot\/v2\/hook\/)([^/?#]+)(.*)$/i;
 const HTTP_URL_PREFIX_RE = /^https?:\/\//i;
 const CTRL_CHARS_RE = /[\x00-\x1f\x7f]/g;
 const BLOB_KEY_RE = /(data_?url|base64|file_?bytes|raw_?bytes)$/i;
@@ -74,6 +76,7 @@ function isSensitiveQueryParam(k) {
 
 function maskQueryValue(val) {
     const s = String(val || '');
+    if (s.includes('***')) return s;
     if (s.length <= 8) return '***';
     return `${s.slice(0, 4)}***${s.slice(-4)}`;
 }
@@ -83,6 +86,28 @@ function maskQueryValue(val) {
  * access_token / sign / secret / key / token / api_key). URLs without userinfo or sensitive
  * query parameters are returned verbatim so benign webhook targets remain unchanged.
  */
+function redactFeishuHookPath(pathname) {
+    if (typeof pathname !== 'string' || !pathname) return { pathname, redacted: false };
+    let decoded = pathname;
+    try { decoded = decodeURIComponent(pathname); } catch (_) { /* keep raw */ }
+    const normalized = decoded.replace(/\/+/g, '/');
+    const m = normalized.match(DECODED_FEISHU_HOOK_RE);
+    if (m) {
+        return {
+            pathname: `${m[1]}${maskQueryValue(m[2])}${m[3] || ''}`,
+            redacted: true,
+        };
+    }
+    if (SENSITIVE_PATH_HOOK_RE.test(pathname)) {
+        SENSITIVE_PATH_HOOK_RE.lastIndex = 0;
+        return {
+            pathname: pathname.replace(SENSITIVE_PATH_HOOK_RE, (_, prefix, tok) => `${prefix}${maskQueryValue(tok)}`),
+            redacted: true,
+        };
+    }
+    return { pathname, redacted: false };
+}
+
 function redactUrl(raw) {
     if (typeof raw !== 'string') return raw;
     // Strip ASCII C0 controls / tabs / newlines and trim before scheme check to stay in sync
@@ -90,13 +115,23 @@ function redactUrl(raw) {
     const cleaned = raw.replace(CTRL_CHARS_RE, '').trim();
     if (!HTTP_URL_PREFIX_RE.test(cleaned)) {
         // Defensive fallback for scheme-less or malformed URLs carrying credentials
-        if (SENSITIVE_QUERY_ASSIGN_RE.test(raw)) {
+        let fallback = cleaned;
+        let changed = false;
+        let decodedFallback = fallback;
+        try { decodedFallback = decodeURIComponent(fallback); } catch (_) { /* keep raw */ }
+        if (SENSITIVE_PATH_HOOK_RE.test(decodedFallback)) {
+            SENSITIVE_PATH_HOOK_RE.lastIndex = 0;
+            fallback = decodedFallback.replace(SENSITIVE_PATH_HOOK_RE, (_, prefix, tok) => `${prefix}${maskQueryValue(tok)}`);
+            changed = true;
+        }
+        if (SENSITIVE_QUERY_ASSIGN_RE.test(fallback)) {
             SENSITIVE_QUERY_ASSIGN_RE.lastIndex = 0;
-            return raw
+            fallback = fallback
                 .replace(/\/\/[^/\s]+@/, '//***@')
                 .replace(SENSITIVE_QUERY_ASSIGN_RE, (_, prefix, val) => `${prefix}${maskQueryValue(val)}`);
+            changed = true;
         }
-        return raw;
+        return changed ? fallback : raw;
     }
     let parsed;
     try {
@@ -105,11 +140,19 @@ function redactUrl(raw) {
         const qIdx = cleaned.indexOf('?');
         const hIdx = cleaned.indexOf('#');
         const cutIdx = (qIdx >= 0 && hIdx >= 0) ? Math.min(qIdx, hIdx) : Math.max(qIdx, hIdx);
-        const base = cutIdx >= 0 ? cleaned.slice(0, cutIdx) : cleaned;
-        return base.replace(/\/\/[^/]+@/, '//***@') + (qIdx >= 0 ? '?***' : '');
+        let base = cutIdx >= 0 ? cleaned.slice(0, cutIdx) : cleaned;
+        let decodedBase = base;
+        try { decodedBase = decodeURIComponent(base); } catch (_) { /* keep raw */ }
+        base = decodedBase
+            .replace(/\/\/[^/]+@/, '//***@')
+            .replace(SENSITIVE_PATH_HOOK_RE, (_, prefix, tok) => `${prefix}${maskQueryValue(tok)}`);
+        return base + (qIdx >= 0 ? '?***' : '');
     }
 
     const hasUserinfo = parsed.username !== '' || parsed.password !== '';
+    const pathRes = redactFeishuHookPath(parsed.pathname);
+    const hasSensitivePath = pathRes.redacted;
+    const safePathname = pathRes.pathname;
     let hasSensitiveQuery = false;
     const rawSearch = parsed.search ? parsed.search.slice(1) : '';
     const queryParts = [];
@@ -133,30 +176,41 @@ function redactUrl(raw) {
     }
 
     const rawHash = parsed.hash || '';
-    const safeHash = rawHash ? rawHash.replace(SENSITIVE_QUERY_ASSIGN_RE, (_, prefix, val) => `${prefix}${maskQueryValue(val)}`) : '';
+    let safeHash = rawHash;
+    if (safeHash) {
+        safeHash = safeHash
+            .replace(SENSITIVE_PATH_HOOK_RE, (_, prefix, tok) => `${prefix}${maskQueryValue(tok)}`)
+            .replace(SENSITIVE_QUERY_ASSIGN_RE, (_, prefix, val) => `${prefix}${maskQueryValue(val)}`);
+    }
     const hashChanged = safeHash !== rawHash;
     const hadControlsOrSpace = cleaned !== raw;
 
-    if (!hasUserinfo && !hasSensitiveQuery && !hashChanged && !hadControlsOrSpace) return raw;
+    if (!hasUserinfo && !hasSensitivePath && !hasSensitiveQuery && !hashChanged && !hadControlsOrSpace) return raw;
 
     const auth = hasUserinfo ? '***@' : '';
     const searchStr = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
-    return `${parsed.protocol}//${auth}${parsed.host}${parsed.pathname}${searchStr}${safeHash}`;
+    return `${parsed.protocol}//${auth}${parsed.host}${safePathname}${searchStr}${safeHash}`;
 }
 
 /**
- * Redact any inline HTTP(S) URLs and standalone sensitive query assignments inside free-form
+ * Redact any inline HTTP(S) URLs and standalone sensitive query/path credentials inside free-form
  * error/log text. Handles both complete URLs and truncated tails (e.g. after `)` / `]` / `\t`).
  */
 function redactUrlsInText(text) {
     if (typeof text !== 'string') return text;
     let out = text;
-    if (/https?:\/\//i.test(out)) {
-        out = out.replace(/https?:\/\/[^\s"'<>)\]]+/gi, (match) => redactUrl(match));
+    // Run standalone sensitive path/query passes FIRST so tab/newline-split values
+    // (e.g. `?key=\tLIVE_KEY` or `/hook/\tLIVE_TOK`) are masked before URL boundary splitting.
+    if (SENSITIVE_PATH_HOOK_RE.test(out)) {
+        SENSITIVE_PATH_HOOK_RE.lastIndex = 0;
+        out = out.replace(SENSITIVE_PATH_HOOK_RE, (_, prefix, tok) => `${prefix}${maskQueryValue(tok)}`);
     }
     if (SENSITIVE_QUERY_ASSIGN_RE.test(out)) {
         SENSITIVE_QUERY_ASSIGN_RE.lastIndex = 0;
         out = out.replace(SENSITIVE_QUERY_ASSIGN_RE, (_, prefix, val) => `${prefix}${maskQueryValue(val)}`);
+    }
+    if (/https?:\/\//i.test(out)) {
+        out = out.replace(/https?:\/\/[^\s"'<>)\]]+/gi, (match) => redactUrl(match));
     }
     return out;
 }
@@ -638,4 +692,5 @@ module.exports = {
     redactSensitive,
     redactUrl,
     redactUrlsInText,
+    isSensitiveQueryParam,
 };

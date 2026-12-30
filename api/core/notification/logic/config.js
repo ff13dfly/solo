@@ -1,11 +1,17 @@
 const crypto = require('crypto');
 const { URL } = require('url');
 const jsonrpc = require('../handlers/jsonrpc');
-const { redactUrl } = require('../../../library/logger');
+const { redactUrl, isSensitiveQueryParam } = require('../../../library/logger');
 
 const SECRET_MASK = '********';
+const ALLOWED_WEBHOOK_TARGETS = new Set(['webhook', 'solo', 'dingtalk', 'wecom', 'feishu']);
 const DINGTALK_HOST = 'oapi.dingtalk.com';
 const DINGTALK_PATH = '/robot/send';
+const WECOM_HOST = 'qyapi.weixin.qq.com';
+const WECOM_PATH = '/cgi-bin/webhook/send';
+const FEISHU_HOSTS = new Set(['open.feishu.cn', 'open.larksuite.com']);
+const FEISHU_PATH_RE = /^\/open-apis\/bot\/v2\/hook\/([A-Za-z0-9_-]{8,128})$/;
+const FEISHU_MASKED_PATH_RE = /\/open-apis\/bot\/v2\/hook\/[^/?#]*\*\*\*[^/?#]*/i;
 const IPV4_LOOPBACK_RE = /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 const URL_FORBIDDEN_CHARS_RE = /[\r\n\t\x00-\x1f\x7f]/;
 
@@ -33,11 +39,15 @@ function urlFingerprint(rawUrl) {
     return crypto.createHash('sha256').update(String(rawUrl || '')).digest('hex').slice(0, 12);
 }
 
-function hasMaskedSensitiveQuery(rawUrl) {
+function hasMaskedCredentialInUrl(rawUrl) {
     try {
         const parsed = new URL(rawUrl);
+        if (parsed.username.includes('***') || parsed.password.includes('***')) return true;
+        let decodedPath = parsed.pathname;
+        try { decodedPath = decodeURIComponent(parsed.pathname); } catch (_) { /* keep raw */ }
+        if (FEISHU_MASKED_PATH_RE.test(decodedPath.replace(/\/+/g, '/'))) return true;
         for (const [k, v] of parsed.searchParams.entries()) {
-            if (/^(access_?token|token|sign|signature|secret|key|api_?key|auth|auth_?token|password|passwd|pwd|credential|session_?token|bearer|webhook_?secret|client_?secret)$/i.test(k) && v.includes('***')) {
+            if (isSensitiveQueryParam(k) && v.includes('***')) {
                 return true;
             }
         }
@@ -73,6 +83,22 @@ function redactRuleForDisplay(rule) {
     return { ...rule, params: redactParamsForDisplay(rule.params) };
 }
 
+function validateCommonBotFields(label, params) {
+    if (params.secret !== undefined && typeof params.secret !== 'string') {
+        throw jsonrpc.INVALID_PARAMS(`${label} webhook rule params.secret must be a string`);
+    }
+    for (const field of ['atMobiles', 'atUserIds']) {
+        if (params[field] !== undefined) {
+            if (!Array.isArray(params[field]) || params[field].some((v) => typeof v !== 'string')) {
+                throw jsonrpc.INVALID_PARAMS(`${label} webhook rule params.${field} must be an array of strings`);
+            }
+        }
+    }
+    if (params.isAtAll !== undefined && typeof params.isAtAll !== 'boolean') {
+        throw jsonrpc.INVALID_PARAMS(`${label} webhook rule params.isAtAll must be a boolean`);
+    }
+}
+
 function validateDingtalkParams(params) {
     let parsed;
     try {
@@ -97,19 +123,63 @@ function validateDingtalkParams(params) {
     if (tokens[0].includes('***')) {
         throw jsonrpc.INVALID_PARAMS('dingtalk webhook rule access_token appears redacted; supply the full webhook URL');
     }
-    if (params.secret !== undefined && typeof params.secret !== 'string') {
-        throw jsonrpc.INVALID_PARAMS('dingtalk webhook rule params.secret must be a string');
+    validateCommonBotFields('dingtalk', params);
+}
+
+function validateWecomParams(params) {
+    let parsed;
+    try {
+        parsed = new URL(params.url);
+    } catch (_) {
+        throw jsonrpc.INVALID_PARAMS('wecom webhook rule requires a valid URL');
     }
-    for (const field of ['atMobiles', 'atUserIds']) {
-        if (params[field] !== undefined) {
-            if (!Array.isArray(params[field]) || params[field].some((v) => typeof v !== 'string')) {
-                throw jsonrpc.INVALID_PARAMS(`dingtalk webhook rule params.${field} must be an array of strings`);
-            }
+    if (parsed.username !== '' || parsed.password !== '') {
+        throw jsonrpc.INVALID_PARAMS('wecom webhook rule URL must not include userinfo');
+    }
+    const allowLoopback = process.env.WEBHOOK_ALLOW_LOOPBACK === '1' && isLoopbackHost(parsed.hostname);
+    if (!allowLoopback) {
+        const rawHost = parsed.hostname.toLowerCase();
+        if (parsed.protocol !== 'https:' || rawHost !== WECOM_HOST || parsed.port !== '' || parsed.pathname !== WECOM_PATH) {
+            throw jsonrpc.INVALID_PARAMS('wecom webhook rule url must be https://qyapi.weixin.qq.com/cgi-bin/webhook/send');
         }
     }
-    if (params.isAtAll !== undefined && typeof params.isAtAll !== 'boolean') {
-        throw jsonrpc.INVALID_PARAMS('dingtalk webhook rule params.isAtAll must be a boolean');
+    const keys = parsed.searchParams.getAll('key');
+    if (keys.length !== 1 || !keys[0] || !keys[0].trim()) {
+        throw jsonrpc.INVALID_PARAMS('wecom webhook rule url requires exactly one non-empty key query parameter');
     }
+    if (keys[0].includes('***')) {
+        throw jsonrpc.INVALID_PARAMS('wecom webhook rule key appears redacted; supply the full webhook URL');
+    }
+    validateCommonBotFields('wecom', params);
+}
+
+function validateFeishuParams(params) {
+    let parsed;
+    try {
+        parsed = new URL(params.url);
+    } catch (_) {
+        throw jsonrpc.INVALID_PARAMS('feishu webhook rule requires a valid URL');
+    }
+    if (parsed.username !== '' || parsed.password !== '') {
+        throw jsonrpc.INVALID_PARAMS('feishu webhook rule URL must not include userinfo');
+    }
+    const allowLoopback = process.env.WEBHOOK_ALLOW_LOOPBACK === '1' && isLoopbackHost(parsed.hostname);
+    if (!allowLoopback) {
+        const rawHost = parsed.hostname.toLowerCase();
+        if (parsed.protocol !== 'https:' || !FEISHU_HOSTS.has(rawHost) || parsed.port !== '') {
+            throw jsonrpc.INVALID_PARAMS('feishu webhook rule url must be https://open.feishu.cn/open-apis/bot/v2/hook/<token> (or open.larksuite.com)');
+        }
+        if (parsed.search !== '' || parsed.hash !== '') {
+            throw jsonrpc.INVALID_PARAMS('feishu webhook rule url must not include query or fragment');
+        }
+    }
+    if (FEISHU_MASKED_PATH_RE.test(parsed.pathname)) {
+        throw jsonrpc.INVALID_PARAMS('feishu webhook rule token appears redacted; supply the full webhook URL');
+    }
+    if (!FEISHU_PATH_RE.test(parsed.pathname)) {
+        throw jsonrpc.INVALID_PARAMS('feishu webhook rule path must match /open-apis/bot/v2/hook/<token>');
+    }
+    validateCommonBotFields('feishu', params);
 }
 
 module.exports = (redis, config) => {
@@ -133,7 +203,7 @@ module.exports = (redis, config) => {
             const needsRestore = (
                 nextParams.secret === SECRET_MASK
                 || (nextParams.secret === undefined && hasSecretFlag)
-                || (typeof nextParams.url === 'string' && hasMaskedSensitiveQuery(nextParams.url))
+                || (typeof nextParams.url === 'string' && hasMaskedCredentialInUrl(nextParams.url))
             );
 
             // Match an existing rule with the same (type, channel, target, redacted url) —
@@ -159,13 +229,32 @@ module.exports = (redis, config) => {
                     const fpMatches = candidates.filter((idx) => urlFingerprint(existingRules[idx].params.url) === incomingFp);
                     if (fpMatches.length === 1) {
                         matchedIdx = fpMatches[0];
-                    } else if (fpMatches.length > 1 && needsRestore) {
-                        throw jsonrpc.INVALID_PARAMS('ambiguous redacted webhook rule match; supply the full URL and secret');
+                    } else if (fpMatches.length > 1) {
+                        // Multiple rules may legitimately share the exact same bot (url + secret) with different atUserIds
+                        const firstCred = existingRules[fpMatches[0]].params;
+                        const allIdenticalCreds = fpMatches.every((idx) => (
+                            existingRules[idx].params.url === firstCred.url
+                            && (existingRules[idx].params.secret || '') === (firstCred.secret || '')
+                        ));
+                        if (allIdenticalCreds) {
+                            matchedIdx = fpMatches[0];
+                        } else if (needsRestore) {
+                            throw jsonrpc.INVALID_PARAMS('ambiguous redacted webhook rule match; supply the full URL and secret');
+                        }
                     }
                 } else if (candidates.length === 1) {
                     matchedIdx = candidates[0];
-                } else if (candidates.length > 1 && needsRestore) {
-                    throw jsonrpc.INVALID_PARAMS('ambiguous redacted webhook rule match (missing urlFingerprint); supply the full URL and secret');
+                } else if (candidates.length > 1) {
+                    const firstCred = existingRules[candidates[0]].params;
+                    const allIdenticalCreds = candidates.every((idx) => (
+                        existingRules[idx].params.url === firstCred.url
+                        && (existingRules[idx].params.secret || '') === (firstCred.secret || '')
+                    ));
+                    if (allIdenticalCreds) {
+                        matchedIdx = candidates[0];
+                    } else if (needsRestore) {
+                        throw jsonrpc.INVALID_PARAMS('ambiguous redacted webhook rule match (missing urlFingerprint); supply the full URL and secret');
+                    }
                 }
             }
 
@@ -181,6 +270,8 @@ module.exports = (redis, config) => {
                 ) {
                     nextParams.secret = existingParams.secret;
                 }
+            } else if (hasSecretFlag && nextParams.secret === undefined) {
+                throw jsonrpc.INVALID_PARAMS('webhook rule hasSecret=true without secret requires a matching existing rule');
             }
 
             if (nextParams.secret === SECRET_MASK) {
@@ -210,11 +301,19 @@ module.exports = (redis, config) => {
                 if (typeof rawUrl !== 'string' || rawUrl !== rawUrl.trim() || URL_FORBIDDEN_CHARS_RE.test(rawUrl) || !/^https?:\/\//.test(rawUrl)) {
                     throw jsonrpc.INVALID_PARAMS('webhook rule requires a clean params.url (http/https, no whitespace or control characters)');
                 }
-                if (hasMaskedSensitiveQuery(rawUrl)) {
+                if (hasMaskedCredentialInUrl(rawUrl)) {
                     throw jsonrpc.INVALID_PARAMS('webhook rule params.url contains a redacted credential; supply the full URL');
                 }
-                if (r.params.target === 'dingtalk') {
+                const targetMode = r.params.target || 'webhook';
+                if (typeof targetMode !== 'string' || !ALLOWED_WEBHOOK_TARGETS.has(targetMode)) {
+                    throw jsonrpc.INVALID_PARAMS(`webhook rule params.target invalid: ${String(targetMode)} (expected webhook, solo, dingtalk, wecom, or feishu)`);
+                }
+                if (targetMode === 'dingtalk') {
                     validateDingtalkParams(r.params);
+                } else if (targetMode === 'wecom') {
+                    validateWecomParams(r.params);
+                } else if (targetMode === 'feishu') {
+                    validateFeishuParams(r.params);
                 }
             }
         }

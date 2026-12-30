@@ -268,6 +268,120 @@ describe('notification.config — DingTalk validation, redaction, and safe round
             rules: [{ type: 'alert', channel: 'webhook', params: { url: 'https://hook.example.com/cb?token=ab***cd' } }],
         })).rejects.toMatchObject({ code: -32602 });
     });
+
+    test('WeCom and Feishu rules: config.get redacts key/path token + secret, round-trip config.set restores cleanly, and e2e worker classifies retry vs DLQ', async () => {
+        const redis = makeFakeRedis();
+        const cfg = createConfig(redis, notifConfig);
+        const message = createMessage(redis, notifConfig);
+        const deadletter = createDeadletter(redis, notifConfig);
+        const capturedCalls = [];
+        const relay = {
+            async call(method, params) {
+                capturedCalls.push({ method, params });
+                try {
+                    return await webhook.send(params);
+                } catch (err) {
+                    const relayErr = new Error(err.message);
+                    relayErr.code = 'RPC_FAILED';
+                    relayErr.rpcCode = typeof err.code === 'number' ? err.code : -32603;
+                    throw relayErr;
+                }
+            },
+        };
+        const worker = createWorker(redis, notifConfig, { relay });
+
+        const wcKey = 'wc_e2e_secret_key_12345678';
+        const wcUrl = `http://127.0.0.1:${port}/cgi-bin/webhook/send?key=${wcKey}`;
+        const fsTok = 'fs-e2e-hook-token-abcdef123456';
+        const fsSec = 'FS_E2E_SIGN_SECRET_7890';
+        const fsUrl = `http://127.0.0.1:${port}/open-apis/bot/v2/hook/${fsTok}`;
+
+        await cfg.set({
+            targetId: 'multi-chatops',
+            rules: [
+                { type: 'tax.restricted', channel: 'webhook', params: { target: 'wecom', url: wcUrl, atUserIds: ['u_wc'] } },
+                { type: 'tax.restricted', channel: 'webhook', params: { target: 'feishu', url: fsUrl, secret: fsSec, atUserIds: ['ou_fs'] } },
+            ],
+        });
+
+        // 1. config.get redacts WeCom key AND Feishu path token + secret
+        const got = await cfg.get({ targetId: 'multi-chatops' });
+        const gotStr = JSON.stringify(got);
+        expect(gotStr).not.toContain(wcKey);
+        expect(gotStr).not.toContain(fsTok);
+        expect(gotStr).not.toContain(fsSec);
+        expect(got.rules[0].params.url).toContain('key=wc_e***5678');
+        expect(got.rules[1].params.url).toContain('/open-apis/bot/v2/hook/fs-e***3456');
+        expect(got.rules[1].params.secret).toBe(createConfig.SECRET_MASK);
+
+        // 2. Round-trip config.set preserves both full URLs and Feishu secret
+        const edited = JSON.parse(JSON.stringify(got.rules));
+        edited[1].params.atUserIds = ['ou_fs', 'ou_fs_2'];
+        await cfg.set({ targetId: 'multi-chatops', rules: edited });
+        const stored = JSON.parse(await redis.get(notifConfig.redis.configPrefix + 'multi-chatops'));
+        expect(stored.rules[0].params.url).toBe(wcUrl);
+        expect(stored.rules[1].params.url).toBe(fsUrl);
+        expect(stored.rules[1].params.secret).toBe(fsSec);
+
+        // 3. Rejects unmatched redacted Feishu path token, masked userinfo, masked isSensitiveKey param, invalid target, and orphan hasSecret=true
+        for (const badRule of [
+            { type: 'alert', channel: 'webhook', params: { target: 'feishu', url: `http://127.0.0.1:${port}/open-apis/bot/v2/hook/fs-e***3456` } },
+            { type: 'alert', channel: 'webhook', params: { url: 'https://***@hook.example.com/cb' } },
+            { type: 'alert', channel: 'webhook', params: { url: 'https://hook.example.com/cb?bot_token=LIVE***7890' } },
+            { type: 'alert', channel: 'webhook', params: { target: 'Feishu', url: 'https://evil.example.com/hook' } },
+            { type: 'alert', channel: 'webhook', params: { url: 'https://hook.example.com/new', hasSecret: true } },
+        ]) {
+            await expect(cfg.set({ targetId: 'fresh-invalid', rules: [badRule] }))
+                .rejects.toMatchObject({ code: -32602 });
+        }
+
+        // Duplicate identical-bot rules under same (type, channel, target) survive config.get → config.set round-trip
+        await cfg.set({
+            targetId: 'dup-same-bot',
+            rules: [
+                { type: 'alert', channel: 'webhook', params: { target: 'feishu', url: fsUrl, secret: fsSec, atUserIds: ['ou_1'] } },
+                { type: 'alert', channel: 'webhook', params: { target: 'feishu', url: fsUrl, secret: fsSec, atUserIds: ['ou_2'] } },
+            ],
+        });
+        const dupGot = await cfg.get({ targetId: 'dup-same-bot' });
+        await cfg.set({ targetId: 'dup-same-bot', rules: dupGot.rules });
+        const dupStored = JSON.parse(await redis.get(notifConfig.redis.configPrefix + 'dup-same-bot'));
+        expect(dupStored.rules).toHaveLength(2);
+        expect(dupStored.rules[0].params.url).toBe(fsUrl);
+        expect(dupStored.rules[1].params.secret).toBe(fsSec);
+
+        // 4. Send fans out to both WeCom and Feishu: WeCom 45009 → retry; Feishu 19021 → permanent DLQ (redacted list, working requeue)
+        const sent = await message.send({
+            targetId: 'multi-chatops',
+            type: 'tax.restricted',
+            ref: 'multi-ref-1',
+            payload: { title: '多群告警', text: '主体受限' },
+        });
+        expect(sent.queued).toBe(2);
+
+        const wcTask = JSON.parse(redis._lists.get(notifConfig.redis.queuePending).shift());
+        const fsTask = JSON.parse(redis._lists.get(notifConfig.redis.queuePending).shift());
+
+        responses.push({ status: 200, body: { errcode: 45009, errmsg: 'freq limit' } });
+        await worker.processOne(wcTask);
+        expect(redis._zsets.get(notifConfig.redis.queueRetry)?.size).toBe(1);
+        expect(redis._lists.get(notifConfig.redis.queueDead)?.length || 0).toBe(0);
+
+        responses.push({ status: 200, body: { code: 19021, msg: 'sign match fail' } });
+        await worker.processOne(fsTask);
+        const dlq = await deadletter.list({});
+        expect(dlq.total).toBe(1);
+        expect(dlq.items[0].permanent).toBe(true);
+        expect(JSON.stringify(dlq)).not.toContain(fsTok);
+        expect(JSON.stringify(dlq)).not.toContain(fsSec);
+
+        // Requeue Feishu task and deliver successfully
+        await deadletter.requeue({ messageId: sent.id });
+        const requeuedFs = JSON.parse(redis._lists.get(notifConfig.redis.queuePending).shift());
+        responses.push({ status: 200, body: { code: 0, msg: 'success' } });
+        await worker.processOne(requeuedFs);
+        expect(redis._lists.get(notifConfig.redis.queueDead)?.length || 0).toBe(0);
+    });
 });
 
 describe('notification end-to-end DingTalk delivery, retry/DLQ classification, and deadletter redaction', () => {

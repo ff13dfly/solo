@@ -27,6 +27,16 @@ const {
     buildDingtalkBody,
     parseDingtalkResponse,
 } = require('./webhook-dingtalk');
+const {
+    validateWecomTarget,
+    buildWecomBody,
+    parseWecomResponse,
+} = require('./webhook-wecom');
+const {
+    validateFeishuTarget,
+    buildFeishuBody,
+    parseFeishuResponse,
+} = require('./webhook-feishu');
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MIN_TIMEOUT_MS = 100;
@@ -109,7 +119,7 @@ function send({ url, payload, type, targetId, secret, timeoutMs, target: targetM
         try {
             target = new URL(url);
         } catch (_) {
-            const safePrefix = String(url).split(/[?#]/)[0].replace(/\/\/[^/]+@/, '//***@').slice(0, 64);
+            const safePrefix = redactUrl(String(url)).split(/[?#]/)[0].slice(0, 64);
             return reject(clientError(`webhook.send: invalid url "${safePrefix}"`));
         }
         if (target.protocol !== 'http:' && target.protocol !== 'https:') {
@@ -117,8 +127,8 @@ function send({ url, payload, type, targetId, secret, timeoutMs, target: targetM
         }
 
         const mode = targetMode || 'webhook';
-        if (mode !== 'webhook' && mode !== 'solo' && mode !== 'dingtalk') {
-            return reject(clientError(`webhook.send: unsupported target "${mode}" (expected 'webhook', 'solo', or 'dingtalk')`));
+        if (mode !== 'webhook' && mode !== 'solo' && mode !== 'dingtalk' && mode !== 'wecom' && mode !== 'feishu') {
+            return reject(clientError(`webhook.send: unsupported target "${mode}" (expected 'webhook', 'solo', 'dingtalk', 'wecom', or 'feishu')`));
         }
 
         const effTimeoutMs = clampTimeoutMs(timeoutMs);
@@ -137,6 +147,36 @@ function send({ url, payload, type, targetId, secret, timeoutMs, target: targetM
                 const dingtalkPayload = buildDingtalkBody({ payload, type, atMobiles, atUserIds, isAtAll });
                 body = JSON.stringify(dingtalkPayload);
                 requestPath = buildDingtalkSignedPath(target, secret, sentAt);
+            } catch (err) {
+                return reject(err);
+            }
+            headers = {
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(body),
+            };
+        } else if (mode === 'wecom') {
+            try {
+                validateWecomTarget(target, {
+                    allowLoopback: ALLOW_LOOPBACK,
+                    isLoopbackHost,
+                });
+                const wecomPayload = buildWecomBody({ payload, type, atMobiles, atUserIds, isAtAll });
+                body = JSON.stringify(wecomPayload);
+            } catch (err) {
+                return reject(err);
+            }
+            headers = {
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(body),
+            };
+        } else if (mode === 'feishu') {
+            try {
+                validateFeishuTarget(target, {
+                    allowLoopback: ALLOW_LOOPBACK,
+                    isLoopbackHost,
+                });
+                const feishuPayload = buildFeishuBody({ payload, type, secret, sentAt, atUserIds, isAtAll });
+                body = JSON.stringify(feishuPayload);
             } catch (err) {
                 return reject(err);
             }
@@ -260,6 +300,22 @@ function send({ url, payload, type, targetId, secret, timeoutMs, target: targetM
                     try {
                         const rawBody = Buffer.concat(chunks).toString('utf8');
                         return resolve(parseDingtalkResponse(res.statusCode, rawBody, sentAt));
+                    } catch (err) {
+                        return reject(err);
+                    }
+                }
+                if (mode === 'wecom') {
+                    try {
+                        const rawBody = Buffer.concat(chunks).toString('utf8');
+                        return resolve(parseWecomResponse(res.statusCode, rawBody, sentAt));
+                    } catch (err) {
+                        return reject(err);
+                    }
+                }
+                if (mode === 'feishu') {
+                    try {
+                        const rawBody = Buffer.concat(chunks).toString('utf8');
+                        return resolve(parseFeishuResponse(res.statusCode, rawBody, sentAt));
                     } catch (err) {
                         return reject(err);
                     }

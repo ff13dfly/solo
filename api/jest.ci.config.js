@@ -38,6 +38,7 @@ module.exports = {
         '<rootDir>/core/user/tests/bot-suspend.test.js',
         '<rootDir>/core/gateway/tests/webhook.test.js',
         '<rootDir>/core/gateway/tests/webhook-dingtalk.test.js',
+        '<rootDir>/core/gateway/tests/webhook-wecom-feishu.test.js',
         '<rootDir>/core/gateway/tests/sms-provider.test.js',
         '<rootDir>/core/gateway/tests/send-validation.test.js',
         '<rootDir>/core/gateway/tests/delivery.test.js',

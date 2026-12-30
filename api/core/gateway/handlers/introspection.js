@@ -180,7 +180,7 @@ module.exports = [
         ai: true
     },
 
-    // --- Outbound Webhook Send (+ Cross-Box SOLO Bridge + DingTalk Robot modes) ---
+    // --- Outbound Webhook Send (+ Cross-Box SOLO Bridge + Chat-Ops Robots: DingTalk / WeCom / Feishu) ---
     {
         name: 'gateway.webhook.send',
         params: ['url', 'payload', 'type', 'targetId', 'secret', 'timeoutMs', 'idempotencyKey', 'target', 'meta', 'atMobiles', 'atUserIds', 'isAtAll'],
@@ -188,8 +188,8 @@ module.exports = [
         returns_schema: [
             { name: 'success',      type: 'boolean', required: true },
             { name: 'status',       type: 'number',  required: true },  // upstream HTTP status (2xx, or 422 when held in peer review)
-            { name: 'provider',     type: 'string',  required: true },  // 'webhook' | 'solo' | 'dingtalk'
-            { name: 'messageId',    type: 'string',  required: true },  // `wh-<sentAt>` (webhook) | `request_id` (solo) | `dt-<sentAt>` (dingtalk)
+            { name: 'provider',     type: 'string',  required: true },  // 'webhook' | 'solo' | 'dingtalk' | 'wecom' | 'feishu'
+            { name: 'messageId',    type: 'string',  required: true },  // `wh-` | `request_id` | `dt-` | `wc-` | `fs-`
             { name: 'deliveryId',   type: 'string' },                   // ledger row (best-effort)
             { name: 'deduplicated', type: 'boolean' },                  // idempotencyKey replay
             { name: 'requestId',    type: 'string' },                   // solo mode: peer ingress request_id
@@ -199,7 +199,7 @@ module.exports = [
             { name: 'violations',   type: 'array' },                    // solo mode: 422 violations list
             { name: 'error',        type: 'string' },                   // solo mode: 422 hold summary
         ],
-        description: 'POST a JSON payload to an external endpoint (target="webhook", optional HMAC-SHA256 X-Solo-Signature), a peer SOLO stack Router /jsonrpc ingress.ingest (target="solo", Authorization: ApiKey <secret>, end-to-end dedup + meta.hop loop brake), or a DingTalk custom group robot (target="dingtalk", https://oapi.dingtalk.com/robot/send?access_token=... with HMAC-SHA256 timestamp/sign query signing, markdown/text/link/actionCard + generic payload degradation, and errcode classification).',
+        description: 'POST a JSON payload to an external endpoint (target="webhook", optional HMAC-SHA256 X-Solo-Signature), a peer SOLO stack Router /jsonrpc ingress.ingest (target="solo"), or a chat-ops group robot: target="dingtalk" (oapi.dingtalk.com query HMAC signing), target="wecom" (qyapi.weixin.qq.com key auth), or target="feishu" (open.feishu.cn / open.larksuite.com body HMAC signing) with automatic payload adaptation and business errcode classification.',
         ai: false
     },
 
