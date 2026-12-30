@@ -19,13 +19,29 @@ const dns = require('dns');
 const crypto = require('crypto');
 const { URL } = require('url');
 const clock = require('../../../library/clock');
+const { redactUrl, redactUrlsInText } = require('../../../library/logger');
 const { isInternalOrReservedHost: sharedIsInternalOrReservedHost } = require('../../../library/ssrf');
+const {
+    validateDingtalkTarget,
+    buildSignedPath: buildDingtalkSignedPath,
+    buildDingtalkBody,
+    parseDingtalkResponse,
+} = require('./webhook-dingtalk');
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+const MIN_TIMEOUT_MS = 100;
+const MAX_TIMEOUT_MS = 60_000;
 const MAX_RESPONSE_BYTES = 64 * 1024;
 const MAX_SOLO_HOPS = 3;
 const PATTERNS_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const IPV4_LOOPBACK_RE = /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+const URL_FORBIDDEN_CHARS_RE = /[\r\n\t\x00-\x1f\x7f]/;
+
+function clampTimeoutMs(val) {
+    if (val === undefined || val === null) return DEFAULT_TIMEOUT_MS;
+    if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return DEFAULT_TIMEOUT_MS;
+    return Math.min(Math.max(Math.trunc(val), MIN_TIMEOUT_MS), MAX_TIMEOUT_MS);
+}
 
 function clientError(message, httpStatus = 400, code = -32602) {
     const err = new Error(message);
@@ -84,29 +100,51 @@ function mapSoloIngressErrorStatus(errorMsg) {
     return 400;
 }
 
-function send({ url, payload, type, targetId, secret, timeoutMs, target: targetMode, meta, idempotencyKey }) {
+function send({ url, payload, type, targetId, secret, timeoutMs, target: targetMode, meta, idempotencyKey, atMobiles, atUserIds, isAtAll }) {
     return new Promise((resolve, reject) => {
+        if (typeof url !== 'string' || url.length === 0 || url !== url.trim() || URL_FORBIDDEN_CHARS_RE.test(url)) {
+            return reject(clientError('webhook.send: invalid url (must be a clean URL without surrounding whitespace or control characters)'));
+        }
         let target;
         try {
             target = new URL(url);
         } catch (_) {
-            return reject(clientError(`webhook.send: invalid url "${url}"`));
+            const safePrefix = String(url).split(/[?#]/)[0].replace(/\/\/[^/]+@/, '//***@').slice(0, 64);
+            return reject(clientError(`webhook.send: invalid url "${safePrefix}"`));
         }
         if (target.protocol !== 'http:' && target.protocol !== 'https:') {
             return reject(clientError(`webhook.send: unsupported protocol "${target.protocol}"`));
         }
 
         const mode = targetMode || 'webhook';
-        if (mode !== 'webhook' && mode !== 'solo') {
-            return reject(clientError(`webhook.send: unsupported target "${mode}" (expected 'webhook' or 'solo')`));
+        if (mode !== 'webhook' && mode !== 'solo' && mode !== 'dingtalk') {
+            return reject(clientError(`webhook.send: unsupported target "${mode}" (expected 'webhook', 'solo', or 'dingtalk')`));
         }
 
+        const effTimeoutMs = clampTimeoutMs(timeoutMs);
         const sentAt = clock.now();
         let body;
         let headers;
+        let requestPath = target.pathname + (target.search || '');
         let requestId = null;
 
-        if (mode === 'solo') {
+        if (mode === 'dingtalk') {
+            try {
+                validateDingtalkTarget(target, {
+                    allowLoopback: ALLOW_LOOPBACK,
+                    isLoopbackHost,
+                });
+                const dingtalkPayload = buildDingtalkBody({ payload, type, atMobiles, atUserIds, isAtAll });
+                body = JSON.stringify(dingtalkPayload);
+                requestPath = buildDingtalkSignedPath(target, secret, sentAt);
+            } catch (err) {
+                return reject(err);
+            }
+            headers = {
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(body),
+            };
+        } else if (mode === 'solo') {
             if (target.pathname !== '/jsonrpc') {
                 return reject(clientError(`webhook.send (solo): target url path must be '/jsonrpc', got '${target.pathname}'`));
             }
@@ -164,7 +202,7 @@ function send({ url, payload, type, targetId, secret, timeoutMs, target: targetM
                 'X-Solo-Timestamp': String(sentAt),
             };
         } else {
-            if (!ALLOW_LOOPBACK && isInternalOrReservedHost(target.hostname)) {
+            if (isInternalOrReservedHost(target.hostname) && !(ALLOW_LOOPBACK && isLoopbackHost(target.hostname))) {
                 return reject(clientError('webhook.send: loopback targets are not allowed (internal calls go via the Router)'));
             }
             body = JSON.stringify({ type: type || 'notification', targetId: targetId || null, payload: payload || {}, sent_at: sentAt });
@@ -184,7 +222,7 @@ function send({ url, payload, type, targetId, secret, timeoutMs, target: targetM
             dns.lookup(hostname, options, (err, address, family) => {
                 if (err) return callback(err);
                 const checkIp = (ip) => {
-                    if (ALLOW_LOOPBACK) return true;
+                    if (ALLOW_LOOPBACK && isLoopbackHost(ip)) return true;
                     if (mode === 'solo' && isLoopbackHost(ip)) return true;
                     return !isInternalOrReservedHost(ip);
                 };
@@ -205,9 +243,9 @@ function send({ url, payload, type, targetId, secret, timeoutMs, target: targetM
         const req = client.request({
             hostname: target.hostname,
             port: target.port || (target.protocol === 'https:' ? 443 : 80),
-            path: target.pathname + (target.search || ''),
+            path: requestPath,
             method: 'POST',
-            timeout: timeoutMs || DEFAULT_TIMEOUT_MS,
+            timeout: effTimeoutMs,
             headers,
             lookup: safeLookup,
         }, (res) => {
@@ -218,6 +256,14 @@ function send({ url, payload, type, targetId, secret, timeoutMs, target: targetM
                 if (size <= MAX_RESPONSE_BYTES) chunks.push(c);   // SAFE: bounded
             });
             res.on('end', () => {
+                if (mode === 'dingtalk') {
+                    try {
+                        const rawBody = Buffer.concat(chunks).toString('utf8');
+                        return resolve(parseDingtalkResponse(res.statusCode, rawBody, sentAt));
+                    } catch (err) {
+                        return reject(err);
+                    }
+                }
                 if (mode === 'solo') {
                     if (res.statusCode < 200 || res.statusCode >= 300) {
                         const err = new Error(`solo bridge target responded ${res.statusCode}`);
@@ -291,11 +337,23 @@ function send({ url, payload, type, targetId, secret, timeoutMs, target: targetM
                 }
             });
         });
-        req.on('timeout', () => req.destroy(new Error(`webhook.send: timed out after ${timeoutMs || DEFAULT_TIMEOUT_MS}ms`)));
-        req.on('error', (e) => reject(e));
+        req.on('timeout', () => req.destroy(new Error(`webhook.send: timed out after ${effTimeoutMs}ms`)));
+        req.on('error', (e) => {
+            if (e) {
+                if (typeof e.message === 'string') {
+                    const safeMsg = redactUrlsInText(e.message);
+                    if (safeMsg !== e.message) e.message = safeMsg;
+                }
+                if (typeof e.stack === 'string') {
+                    const safeStack = redactUrlsInText(e.stack);
+                    if (safeStack !== e.stack) e.stack = safeStack;
+                }
+            }
+            reject(e);
+        });
         req.write(body);
         req.end();
     });
 }
 
-module.exports = { send, isInternalOrReservedHost, isLoopbackHost };
+module.exports = { send, isInternalOrReservedHost, isLoopbackHost, normalizeHostname };

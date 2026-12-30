@@ -1,9 +1,10 @@
-const { createLogger } = require('../../../library/logger');
+const crypto = require('crypto');
+const { createLogger, redactUrlsInText } = require('../../../library/logger');
 const logger = createLogger('notification-worker');
 
 // Permanent JSON-RPC failures — retrying cannot fix a method that doesn't exist,
-// invalid params, a missing target, or a permission denial. Straight to DLQ.
-const PERMANENT_RPC_CODES = new Set([-32600, -32601, -32602, -32002, -32003]);
+// invalid params, a missing target, or an auth/permission denial. Straight to DLQ.
+const PERMANENT_RPC_CODES = new Set([-32600, -32601, -32602, -32001, -32002, -32003, -32005]);
 
 // DLQ hard cap: Redis list with no bound = unbounded poison accumulation.
 // Oldest entries are trimmed away first (audit copy of the message stays in
@@ -106,6 +107,13 @@ module.exports = (redis, config, { relay, message = null } = {}) => {
      *      keying on messageId alone would silently swallow the second one.
      */
     function idempotencyKeyFor(messageId, channel, params, address) {
+        if (channel === 'webhook' && params && typeof params.url === 'string' && params.url) {
+            // Hash webhook URL so embedded credentials (e.g. DingTalk access_token) never leak
+            // into gateway idempotency keys, logs, or delivery ledger rows while still scoping
+            // distinct robots on the same host independently.
+            const urlHash = crypto.createHash('sha256').update(params.url).digest('hex').slice(0, 16);
+            return `notification:${messageId}:webhook:wh:${urlHash}`;
+        }
         const target = address.to || address.phone || params.url || 'inbox';
         return `notification:${messageId}:${channel}:${Array.isArray(target) ? target.join(',') : target}`;
     }
@@ -175,10 +183,14 @@ module.exports = (redis, config, { relay, message = null } = {}) => {
             logger.info('deliver.ok', { messageId, channel, gatewayId: result?.id || result?.messageId });
             return { ok: true };
         } catch (err) {
+            const safeMsg = redactUrlsInText(String(err && err.message || err));
             if (isPermanent(err)) {
-                return { ok: false, permanent: true, reason: `permanent: ${err.rpcCode || err.httpStatus} ${err.message}` };
+                return { ok: false, permanent: true, reason: `permanent: ${err.rpcCode || err.httpStatus} ${safeMsg}` };
             }
-            return { ok: false, reason: err.code || err.message };
+            const transientReason = (err && err.code && safeMsg && err.code !== safeMsg)
+                ? `${err.code}: ${safeMsg}`
+                : (safeMsg || (err && err.code) || 'delivery_failed');
+            return { ok: false, reason: transientReason };
         }
     }
 

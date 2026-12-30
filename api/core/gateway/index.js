@@ -194,7 +194,7 @@ app.post('/jsonrpc', async (req, res) => {
             logger.error(`Error:`, err, { request: params });
         }
         
-            jsonrpc.error(res, err.code ? err : jsonrpc.INTERNAL_ERROR(err.message), id);
+            jsonrpc.error(res, typeof err.code === 'number' ? err : jsonrpc.INTERNAL_ERROR(err.message), id);
         }
     });
 });

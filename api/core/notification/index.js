@@ -129,7 +129,7 @@ app.post('/jsonrpc', authHandlers.middleware, async (req, res) => {
             jsonrpc.success(res, result, id);
         } catch (err) {
             logger.error(`Error processing ${method}:`, err, { request: params });
-            jsonrpc.error(res, err.code ? err : jsonrpc.INTERNAL_ERROR(err.message), id);
+            jsonrpc.error(res, typeof err.code === 'number' ? err : jsonrpc.INTERNAL_ERROR(err.message), id);
         }
     });
 });

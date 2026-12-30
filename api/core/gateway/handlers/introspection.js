@@ -180,16 +180,16 @@ module.exports = [
         ai: true
     },
 
-    // --- Outbound Webhook Send (+ Cross-Box SOLO Bridge mode) ---
+    // --- Outbound Webhook Send (+ Cross-Box SOLO Bridge + DingTalk Robot modes) ---
     {
         name: 'gateway.webhook.send',
-        params: ['url', 'payload', 'type', 'targetId', 'secret', 'timeoutMs', 'idempotencyKey', 'target', 'meta'],
+        params: ['url', 'payload', 'type', 'targetId', 'secret', 'timeoutMs', 'idempotencyKey', 'target', 'meta', 'atMobiles', 'atUserIds', 'isAtAll'],
         returns: ['success', 'status', 'provider', 'messageId'],
         returns_schema: [
             { name: 'success',      type: 'boolean', required: true },
             { name: 'status',       type: 'number',  required: true },  // upstream HTTP status (2xx, or 422 when held in peer review)
-            { name: 'provider',     type: 'string',  required: true },  // 'webhook' | 'solo'
-            { name: 'messageId',    type: 'string',  required: true },  // `wh-<sentAt>` (webhook) or `request_id` (solo)
+            { name: 'provider',     type: 'string',  required: true },  // 'webhook' | 'solo' | 'dingtalk'
+            { name: 'messageId',    type: 'string',  required: true },  // `wh-<sentAt>` (webhook) | `request_id` (solo) | `dt-<sentAt>` (dingtalk)
             { name: 'deliveryId',   type: 'string' },                   // ledger row (best-effort)
             { name: 'deduplicated', type: 'boolean' },                  // idempotencyKey replay
             { name: 'requestId',    type: 'string' },                   // solo mode: peer ingress request_id
@@ -199,7 +199,7 @@ module.exports = [
             { name: 'violations',   type: 'array' },                    // solo mode: 422 violations list
             { name: 'error',        type: 'string' },                   // solo mode: 422 hold summary
         ],
-        description: 'POST a JSON payload to an external endpoint (target="webhook", optional HMAC-SHA256 X-Solo-Signature) or to a peer SOLO stack Router /jsonrpc ingress.ingest (target="solo", Authorization: ApiKey <secret>, end-to-end dedup + meta.hop loop brake).',
+        description: 'POST a JSON payload to an external endpoint (target="webhook", optional HMAC-SHA256 X-Solo-Signature), a peer SOLO stack Router /jsonrpc ingress.ingest (target="solo", Authorization: ApiKey <secret>, end-to-end dedup + meta.hop loop brake), or a DingTalk custom group robot (target="dingtalk", https://oapi.dingtalk.com/robot/send?access_token=... with HMAC-SHA256 timestamp/sign query signing, markdown/text/link/actionCard + generic payload degradation, and errcode classification).',
         ai: false
     },
 

@@ -4,8 +4,9 @@ const smsProvider = require('./sms');
 const webhookProvider = require('./webhook');
 const { createSmtpEntity, getTransporter } = require('./smtp');
 const { createImapEntity, testImapConnection, pollImapAccount } = require('./imap');
+const crypto = require('crypto');
 const EntityFactory = require('../../../library/entity');
-const { insert } = require('../../../library/logger');
+const { insert, redactUrl } = require('../../../library/logger');
 const clock = require('../../../library/clock');
 const jsonrpc = require('../../../library/jsonrpc');
 const { createDeliveryLedger } = require('./delivery');
@@ -365,13 +366,18 @@ function createLogic(redisClient, options = {}) {
         // --- OUTBOUND WEBHOOK (machine targets — third-party endpoints) ---
         webhook: {
             send: async (params) => {
-                const { url, payload, type, targetId, secret, timeoutMs, target, meta } = params;
+                const { url, payload, type, targetId, secret, timeoutMs, target, meta, atMobiles, atUserIds, isAtAll } = params;
                 if (!url) throw jsonrpc.MISSING_PARAM('url');
                 const idemKey = params.idempotencyKey || params.idempotency_key;
-                logger.info(`webhook.send → ${url}${target === 'solo' ? ' (target=solo)' : ''}`);
+                const safeUrl = redactUrl(url);
+                const targetScope = safeUrl !== url
+                    ? `${safeUrl}#${crypto.createHash('sha256').update(String(url)).digest('hex').slice(0, 12)}`
+                    : safeUrl;
+                logger.info(`webhook.send → ${safeUrl}${target ? ` (target=${target})` : ''}`);
                 const result = await ledger.run({
                     channel: 'webhook',
-                    target: url,
+                    target: safeUrl,
+                    targetScope,
                     idempotencyKey: idemKey,
                     send: () => webhookProvider.send({
                         url,
@@ -383,13 +389,16 @@ function createLogic(redisClient, options = {}) {
                         target,
                         meta,
                         idempotencyKey: idemKey,
+                        atMobiles,
+                        atUserIds,
+                        isAtAll,
                     }),
                 });
-                insert(`webhook:${url}`, {
+                insert(`webhook:${safeUrl}`, {
                     op: 'webhook.send',
                     stamp: clock.now(),
-                    url,
-                    type: type || (target === 'solo' ? 'solo_bridge' : 'notification'),
+                    url: safeUrl,
+                    type: type || (target === 'solo' ? 'solo_bridge' : (target === 'dingtalk' ? 'dingtalk' : 'notification')),
                     status: result.status,
                     messageId: result.messageId
                 });

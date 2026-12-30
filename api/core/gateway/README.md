@@ -15,7 +15,7 @@
 |------|---------------|------|
 | **email** | `smtp`（nodemailer，支持 `gateway.smtp.*` 多账号）· `api`（**Resend 兼容 body**）· `mock` | api 通道的 body 形状登记在 `logic/email.js` 的 `API_PROVIDERS`（当前只有 `resend`）。**SendGrid（`personalizations`）/ SES（自有 Action + SigV4）body 形状不同，只改 `EMAIL_API_URL` 不通**，需在 `API_PROVIDERS` 加适配器并设 `EMAIL_API_PROVIDER`。 |
 | **sms** | `aliyun`（Dysmsapi，V3 `ACS3-HMAC-SHA256` 签名，见 `logic/providers/aliyun-sign.js`）· `twilio`（Content Template API）· `mock` | 只能套**提供商侧已审批**的模版码。Twilio 的 `ContentVariables` 是位置键 `{"1":…}`，由模版实体的 `variableOrder` 声明命名→位置映射。 |
-| **webhook** | 出站 HTTP POST（可选 HMAC-SHA256 签名 + SSRF 闸 + 有界超时） | 机器目标，`url` 来自调用方配置，绝不取自用户资料。 |
+| **webhook** | 出站 HTTP POST（`target='webhook'` 可选 HMAC-SHA256 签名 / `target='solo'` 跨箱 SOLO Bridge / `target='dingtalk'` 钉钉群机器人加签 Webhook + 业务 errcode 分级 + URL/凭据全链路脱敏 + SSRF 闸 + 有界超时） | 机器目标，`url` 来自调用方配置，绝不取自用户资料。 |
 
 > ⚠️ **`provider:'mock'` = 什么都没真发出去**（无凭证时的静默降级）。判断真投递看 `result.provider !== 'mock'`，别只看 `success:true`。
 > 剩余缺口（投递台账 / 回执回流 / 幂等键 / 事件 / 配额 / 附件）见 [`docs/planning/gateway-gaps.md`](../../../docs/planning/gateway-gaps.md)。
@@ -36,7 +36,8 @@ api/core/gateway/
 │   ├── email.js        # 邮件通道（smtp / api：API_PROVIDERS body 适配器 / mock）
 │   ├── sms.js          # 短信通道（aliyun / twilio / mock）
 │   ├── smtp.js         # SMTP 账号实体 + 密码加密 + transporter 缓存
-│   ├── webhook.js      # 出站 webhook（HMAC 签名 + SSRF 闸）
+│   ├── webhook.js      # 出站 webhook（HMAC 签名 + SOLO Bridge + 钉钉机器人分发 + SSRF 闸）
+│   ├── webhook-dingtalk.js # 钉钉群自定义机器人（加签 Webhook）协议适配器
 │   ├── rmbg.js         # 抠图（职责越界，见 gateway-gaps G19）
 │   └── providers/
 │       └── aliyun-sign.js  # 阿里云 V3 ACS3-HMAC-SHA256 请求签名

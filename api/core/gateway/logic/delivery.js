@@ -30,6 +30,7 @@
 const EntityFactory = require('../../../library/entity');
 const clock = require('../../../library/clock');
 const jsonrpc = require('../../../library/jsonrpc');
+const { redactUrlsInText } = require('../../../library/logger');
 
 const IDEM_PREFIX = 'GATEWAY:IDEM:';
 const IDEM_TTL_SEC = 24 * 60 * 60;      // a retry window wider than any worker backoff
@@ -133,13 +134,14 @@ function createDeliveryLedger(redis, { logger, relay } = {}) {
 
     /**
      * Wrap one send. Handles claim → send → ledger row → idempotency settle → `_event`.
-     * @param spec {channel, target, templateId?, subject?, idempotencyKey?, send: () => Promise<result>}
+     * @param spec {channel, target, targetScope?, templateId?, subject?, idempotencyKey?, send: () => Promise<result>}
      */
     async function run(spec) {
-        const { channel, target, templateId, subject, idempotencyKey, send } = spec;
+        const { channel, target, targetScope, templateId, subject, idempotencyKey, send } = spec;
         const targetStr = String(target ?? '');
+        const scopeStr = String(targetScope ?? targetStr);
 
-        const gate = await claim(idempotencyKey, { channel, target: targetStr });
+        const gate = await claim(idempotencyKey, { channel, target: scopeStr });
         if (!gate.ok) return gate.replay;
         const effectiveKey = gate.effectiveKey;
 
@@ -148,7 +150,7 @@ function createDeliveryLedger(redis, { logger, relay } = {}) {
             result = await send();
         } catch (err) {
             await release(effectiveKey);
-            const errText = String(err && err.message || err).slice(0, 500);
+            const errText = redactUrlsInText(String(err && err.message || err)).slice(0, 500);
             const failId = await record({
                 channel, target, templateId, subject, idempotencyKey,
                 provider: null,
@@ -191,7 +193,7 @@ function createDeliveryLedger(redis, { logger, relay } = {}) {
             error: result.error || null,
         });
 
-        await settle(effectiveKey, { ...result, ...(deliveryId ? { deliveryId } : {}) }, { channel, target: targetStr });
+        await settle(effectiveKey, { ...result, ...(deliveryId ? { deliveryId } : {}) }, { channel, target: scopeStr });
 
         return {
             ...result,

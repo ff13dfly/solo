@@ -1,5 +1,19 @@
 const jsonrpc = require('../handlers/jsonrpc');
 const { resolvePaging } = require('../../../library/pagination');
+const { redactUrlsInText } = require('../../../library/logger');
+const { redactParamsForDisplay } = require('./config');
+
+function redactDeadletterItem(item) {
+    if (!item || typeof item !== 'object') return item;
+    const out = { ...item };
+    if (out.params && typeof out.params === 'object') {
+        out.params = redactParamsForDisplay(out.params);
+    }
+    if (typeof out.lastError === 'string') {
+        out.lastError = redactUrlsInText(out.lastError);
+    }
+    return out;
+}
 
 module.exports = (redis, config) => {
     const R = config.redis;
@@ -10,7 +24,7 @@ module.exports = (redis, config) => {
         const total = await redis.lLen(R.queueDead);
         const raw = await redis.lRange(R.queueDead, offset, offset + limit - 1);
         const items = raw.map(s => {
-            try { return JSON.parse(s); } catch { return { raw: s }; }
+            try { return redactDeadletterItem(JSON.parse(s)); } catch { return { raw: '[CORRUPT_DLQ_ENTRY]' }; }
         });
         return { items, total };
     }

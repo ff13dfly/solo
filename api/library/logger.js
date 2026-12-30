@@ -48,6 +48,10 @@ let _currentIndexDir = null;
 const SENSITIVE_KEY_EXACT_RE = /^(pwd|pass|otp|pin|cvv|salt|hash|proof|token|challenge|response|signature|encpriv)$/i;
 const SENSITIVE_KEY_SUBSTR_RE = /(password|passwd|passphrase|secret|private_?key|signing_?key|sign_?key|api_?key|access_?token|refresh_?token|callback_?token|device_?token|session_?token|auth_?token|bearer_?token|bot_?token|client_?secret|webhook_?secret|sealed_?inputs?|ciphertext|enc_?key|authorization|cookie|credential)/i;
 const SENSITIVE_KEY_CAMEL_RE = /(?:Pass|Pwd|Token|Secret|Salt|Hash|Otp|Pin|Cvv|Proof|Signature)$/;
+const SENSITIVE_QUERY_PARAM_RE = /^(access_?token|token|sign|signature|secret|key|api_?key|auth|auth_?token|password|passwd|pwd|credential|session_?token|bearer|webhook_?secret|client_?secret)$/i;
+const SENSITIVE_QUERY_ASSIGN_RE = /([?&][\r\n\t]*(?:access_?token|token|sign|signature|secret|key|api_?key|auth|auth_?token|password|passwd|pwd|credential|session_?token|bearer|webhook_?secret|client_?secret)=)([^&\s"'<>#]+)/gi;
+const HTTP_URL_PREFIX_RE = /^https?:\/\//i;
+const CTRL_CHARS_RE = /[\x00-\x1f\x7f]/g;
 const BLOB_KEY_RE = /(data_?url|base64|file_?bytes|raw_?bytes)$/i;
 const DATA_URL_BASE64_RE = /^data:[^;]{1,128};base64,/i;
 const MAX_STRING_LOG_LENGTH = 4096;
@@ -61,6 +65,100 @@ function isSensitiveKey(k) {
         SENSITIVE_KEY_SUBSTR_RE.test(key) ||
         SENSITIVE_KEY_CAMEL_RE.test(key)
     );
+}
+
+function isSensitiveQueryParam(k) {
+    const key = String(k || '');
+    return SENSITIVE_QUERY_PARAM_RE.test(key) || isSensitiveKey(key);
+}
+
+function maskQueryValue(val) {
+    const s = String(val || '');
+    if (s.length <= 8) return '***';
+    return `${s.slice(0, 4)}***${s.slice(-4)}`;
+}
+
+/**
+ * Redact credentials embedded in HTTP(S) URLs (userinfo + sensitive query params such as
+ * access_token / sign / secret / key / token / api_key). URLs without userinfo or sensitive
+ * query parameters are returned verbatim so benign webhook targets remain unchanged.
+ */
+function redactUrl(raw) {
+    if (typeof raw !== 'string') return raw;
+    // Strip ASCII C0 controls / tabs / newlines and trim before scheme check to stay in sync
+    // with WHATWG `new URL()` preprocessing (prevents `" https://..."` / `"ht\ttps://..."` bypasses).
+    const cleaned = raw.replace(CTRL_CHARS_RE, '').trim();
+    if (!HTTP_URL_PREFIX_RE.test(cleaned)) {
+        // Defensive fallback for scheme-less or malformed URLs carrying credentials
+        if (SENSITIVE_QUERY_ASSIGN_RE.test(raw)) {
+            SENSITIVE_QUERY_ASSIGN_RE.lastIndex = 0;
+            return raw
+                .replace(/\/\/[^/\s]+@/, '//***@')
+                .replace(SENSITIVE_QUERY_ASSIGN_RE, (_, prefix, val) => `${prefix}${maskQueryValue(val)}`);
+        }
+        return raw;
+    }
+    let parsed;
+    try {
+        parsed = new URL(cleaned);
+    } catch (_) {
+        const qIdx = cleaned.indexOf('?');
+        const hIdx = cleaned.indexOf('#');
+        const cutIdx = (qIdx >= 0 && hIdx >= 0) ? Math.min(qIdx, hIdx) : Math.max(qIdx, hIdx);
+        const base = cutIdx >= 0 ? cleaned.slice(0, cutIdx) : cleaned;
+        return base.replace(/\/\/[^/]+@/, '//***@') + (qIdx >= 0 ? '?***' : '');
+    }
+
+    const hasUserinfo = parsed.username !== '' || parsed.password !== '';
+    let hasSensitiveQuery = false;
+    const rawSearch = parsed.search ? parsed.search.slice(1) : '';
+    const queryParts = [];
+    if (rawSearch) {
+        for (const seg of rawSearch.split('&')) {
+            if (seg === '') { queryParts.push(''); continue; }
+            const eq = seg.indexOf('=');
+            const rawKey = eq >= 0 ? seg.slice(0, eq) : seg;
+            const rawVal = eq >= 0 ? seg.slice(eq + 1) : '';
+            let decodedKey = rawKey;
+            let decodedVal = rawVal;
+            try { decodedKey = decodeURIComponent(rawKey.replace(/\+/g, ' ')); } catch (_) { /* keep raw */ }
+            try { decodedVal = decodeURIComponent(rawVal.replace(/\+/g, ' ')); } catch (_) { /* keep raw */ }
+            if (isSensitiveQueryParam(decodedKey)) {
+                hasSensitiveQuery = true;
+                queryParts.push(`${rawKey}=${maskQueryValue(decodedVal)}`);
+            } else {
+                queryParts.push(seg);
+            }
+        }
+    }
+
+    const rawHash = parsed.hash || '';
+    const safeHash = rawHash ? rawHash.replace(SENSITIVE_QUERY_ASSIGN_RE, (_, prefix, val) => `${prefix}${maskQueryValue(val)}`) : '';
+    const hashChanged = safeHash !== rawHash;
+    const hadControlsOrSpace = cleaned !== raw;
+
+    if (!hasUserinfo && !hasSensitiveQuery && !hashChanged && !hadControlsOrSpace) return raw;
+
+    const auth = hasUserinfo ? '***@' : '';
+    const searchStr = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
+    return `${parsed.protocol}//${auth}${parsed.host}${parsed.pathname}${searchStr}${safeHash}`;
+}
+
+/**
+ * Redact any inline HTTP(S) URLs and standalone sensitive query assignments inside free-form
+ * error/log text. Handles both complete URLs and truncated tails (e.g. after `)` / `]` / `\t`).
+ */
+function redactUrlsInText(text) {
+    if (typeof text !== 'string') return text;
+    let out = text;
+    if (/https?:\/\//i.test(out)) {
+        out = out.replace(/https?:\/\/[^\s"'<>)\]]+/gi, (match) => redactUrl(match));
+    }
+    if (SENSITIVE_QUERY_ASSIGN_RE.test(out)) {
+        SENSITIVE_QUERY_ASSIGN_RE.lastIndex = 0;
+        out = out.replace(SENSITIVE_QUERY_ASSIGN_RE, (_, prefix, val) => `${prefix}${maskQueryValue(val)}`);
+    }
+    return out;
 }
 
 function truncateStringValue(v, key = '') {
@@ -78,7 +176,11 @@ function truncateStringValue(v, key = '') {
 }
 
 function redactSensitive(value, depth = 0, parentKey = '') {
-    if (typeof value === 'string') return truncateStringValue(value, parentKey);
+    if (typeof value === 'string') {
+        const trimmed = value.replace(CTRL_CHARS_RE, '').trim();
+        let safeStr = HTTP_URL_PREFIX_RE.test(trimmed) ? redactUrl(value) : redactUrlsInText(value);
+        return truncateStringValue(safeStr, parentKey);
+    }
     if (value === null || typeof value !== 'object') return value;
     if (depth > MAX_REDACT_DEPTH) return '[MAX_DEPTH]';
     if (Array.isArray(value)) return value.map((v) => redactSensitive(v, depth + 1, parentKey));
@@ -462,7 +564,18 @@ function createLogger(serviceName) {
             console.warn(chalk.gray(getStamp()), chalk.yellow(prefix), ...args);
         },
         error: (...args) => {
-            const safeArgs = args.map((a) => (a instanceof Error || a === null || typeof a !== 'object') ? a : redactSensitive(a));
+            const safeArgs = args.map((a) => {
+                if (a instanceof Error) {
+                    const scrubbed = new Error(redactUrlsInText(a.message || ''));
+                    scrubbed.name = a.name;
+                    if (a.code !== undefined) scrubbed.code = a.code;
+                    if (typeof a.stack === 'string') scrubbed.stack = redactUrlsInText(a.stack);
+                    return scrubbed;
+                }
+                if (typeof a === 'string') return redactUrlsInText(a);
+                if (a === null || typeof a !== 'object') return a;
+                return redactSensitive(a);
+            });
             console.error(chalk.gray(getStamp()), chalk.red(prefix), ...safeArgs);
 
             // Auto-report to Redis
@@ -479,7 +592,7 @@ function createLogger(serviceName) {
                     if (code !== null && code !== -32603) return;
 
                     const objects = args.filter(a => typeof a === 'object' && a !== null);
-                    const messages = args.filter(a => typeof a !== 'object' || a === null);
+                    const messages = args.filter(a => typeof a !== 'object' || a === null).map((m) => (typeof m === 'string' ? redactUrlsInText(m) : m));
 
                     const requestContext = objects.find(o => o.request || o.method || o.params);
                     const method = requestContext?.method || (typeof args[0] === 'string' && args[0].includes('processing') ? args[0].split('processing ')[1].split(':')[0].trim() : undefined);
@@ -488,8 +601,8 @@ function createLogger(serviceName) {
                     const payload = {
                         service: serviceName,
                         code: errorObj?.code || 'INTERNAL_ERROR',
-                        error: errorObj?.message || messages.join(' '),
-                        stack: errorObj?.stack,
+                        error: redactUrlsInText(String(errorObj?.message || messages.join(' '))),
+                        stack: typeof errorObj?.stack === 'string' ? redactUrlsInText(errorObj.stack) : undefined,
                         method,
                         params: redactSensitive(params),
                         stamp: getStamp()
@@ -522,5 +635,7 @@ module.exports = {
     query,
     snapshot,
     createLogger,
-    redactSensitive
+    redactSensitive,
+    redactUrl,
+    redactUrlsInText,
 };
