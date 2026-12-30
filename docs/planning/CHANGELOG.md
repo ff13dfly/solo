@@ -13,6 +13,26 @@ SOLO 各发布版本的变更记录。**消费者升级前读这个。**
 
 ---
 
+## [v1.4.8] — 2026-12-30
+
+### 🟢 `gateway` + `notification` 原生钉钉群机器人（加签 Webhook）与全链路凭据脱敏加固（`../feedback/done/2026-12-30-gateway-dingtalk-webhook-bot.md`），及架构收敛与模块化重构（Batches 1–3）
+
+- **钉钉群自定义机器人原生投递（`api/core/gateway/logic/{webhook,webhook-dingtalk,delivery,index}.js`、`api/core/gateway/handlers/introspection.js`、`api/core/gateway/index.js`）**：
+  - 零新增 RPC 方法、零 Router/Permit 变更，在 `gateway.webhook.send` 扩展 `target: 'dingtalk'` 模式（独立平铺模块 `webhook-dingtalk.js`，全量覆盖 `autocheck` 静态扫描）：严格 fail-closed 校验 `https://oapi.dingtalk.com/robot/send`（拒绝非 443 端口、尾随点域名、userinfo、控制字符、缺失或重复 `access_token`）、复用 `safeLookup` SSRF 校验并收窄 `WEBHOOK_ALLOW_LOOPBACK=1` 仅放行 loopback IP；
+  - 支持 HMAC-SHA256 `timestamp`/`sign` query 加签（覆盖旧参数防重复拼接）、`markdown`/`text`/`link`/`actionCard` 协议、快捷 `{ title, text }` 与通用 `{ subject, content }` / 任意 JSON 自动降级，以及规则级与消息级 `atMobiles`/`atUserIds`/`isAtAll` 去重合并与单条显式覆盖；
+  - 完整解析 HTTP 200 钉钉业务响应并双维度映射 `httpStatus` + 标准 JSON-RPC `code`（`300001`→`401/-32001`、`310000`→`403/-32003`、参数错→`400/-32602` 永久直进 DLQ；`130101`→`429/-32029`、HTTP `408`→`-32007`、`-1`/5xx/非 JSON/3xx→`502` 指数退避重试），修复 `gateway/index.js` & `notification/index.js` 非数字 `err.code` 透传泄漏并钳位 `timeoutMs` 有界范围。
+- **Webhook 全链路凭据零泄露与 `notification` 闭环加固（`api/library/logger.js`、`api/core/notification/logic/{worker,config,deadletter}.js`）**：
+  - `library/logger.js` 新增 `redactUrl` / `redactUrlsInText` 并集成进 `redactSensitive` 与 `logger.error`（涵盖 `stderr`、`ERROR:QUEUE`、`Error.message`/`Error.stack`、WHATWG 空白/控制字符预处理及 `)`/`]`/`\t` 截断尾随兜底）；`gateway.webhook.send` 的日志、投递台账、`EVENT:GATEWAY:DELIVERY` 与 WAL 全量脱敏并通过 `targetScope` 哈希防短 token 多群 fan-out 碰撞；
+  - `notification` `worker.js` 补齐 `PERMANENT_RPC_CODES`（`-32001`/`-32005`）、保留瞬态诊断文案、将 webhook `idempotencyKey` 改为 URL SHA-256 短哈希；`config.get` 与 `deadletter.list` 视图层脱敏 `url` token 与 `secret`（附 `hasSecret` 与 `urlFingerprint` 消歧），`config.set` 支持安全 read-modify-write 还原且 fail-closed 拦截模糊匹配/伪造掩码，同时保持 `deadletter.requeue` 无损重投；完成 `run-2` 对抗性安全深审并清零全部 5 项 P1 与 3 项 P2。
+- **架构收敛、文档护栏与模块化重构（`api/jest.ci.config.js`、`api/monolith-entry.js`、`deploy/check-doc-drift.js`、`deploy/scaffold/*`、`docs/reference/env-catalog.md`、`api/library/{entity,entity-compact,outbound,README}.*`、`api/apps/fulfillment/logic/{instance*,lint*}.js`）**：
+  - 修复 CI 测试白名单与 `monolith-entry.js` 缺失 `mcp` 模式，同步 `deploy/scaffold/e2e/lib/{wal,verify}.js` 镜像并去除核心库/脚手架中的下游硬编码泄漏；
+  - 修复 5 处文档与代码漂移，精简 AI 脚手架上下文（`solo-service/SKILL.md` 19.7KB → 7.5KB），补全 `api/library/README.md` 与 `docs/reference/env-catalog.md`（175 生产环境变量），在 `check-doc-drift.js` 新增 Check `#9`（脚手架镜像一致）、`#10`（library 双向登记）与 `#11`（词法去注释 env 双向守门）；
+  - 平铺模块化拆分 `entity.js`（提取 `entity-compact.js`）、`fulfillment/logic/lint.js`（拆为 `lint-rules.js` / `lint-policies.js`）与 `fulfillment/logic/instance.js`（3,537 → 1,106 行，拆为 `instance-{helpers,peer,suspend,delayed}.js`），保持 100% `autocheck` 静态覆盖与行为等价。
+
+下游 action：无。全部改动向后兼容；消费项目执行 `bash ../solo/deploy/scaffold/upgrade.sh .` 即可一键升至 `v1.4.8` 获取新版 `solo.v1.4.8.js`、`api/library/*` 与前端发布包；业务方接入钉钉群机器人只需在 `notification.config.set` 中配置 `channel: 'webhook'` + `params.target: 'dingtalk'`。
+
+---
+
 ## [v1.4.7] — 2026-12-25
 
 ### 🟢 生产依赖 CVE 全量清零（`api/` 后端生产告警 `10 → 0` + `portal/{operator,system}` 前端 `axios` 等升级）与框架威胁模型基线落盘（`THREAT-MODEL.md`）
