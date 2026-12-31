@@ -44,6 +44,17 @@ function createInstrumentedRedis() {
             return 'OK';
         },
         async get(key) { return store.has(key) ? store.get(key) : null; },
+        // Minimal Lua shim for library/lock.js (owner-checked release / extend) so reindex() runs
+        // through the REAL withLock() branch — the v1.4.9 arg-order bug hid behind an eval-less mock.
+        evalCalls: [],
+        async eval(script, { keys = [], arguments: args = [] } = {}) {
+            client.evalCalls.push(script);
+            const k = keys[0];
+            if (!store.has(k) || store.get(k) !== String(args[0])) return 0;
+            if (/PEXPIRE/.test(script)) return 1;
+            if (/DEL/.test(script)) { store.delete(k); return 1; }
+            throw new Error('Unexpected Lua script');
+        },
         async del(key) {
             store.delete(key);
             sets.delete(key);
@@ -530,5 +541,59 @@ describe('fulfillment.instance.list secondary indexes & lightweight projection',
         const activeReindexed = await logic.instance.list({ profileId: 'inv_prof', activeOnly: true }, ADMIN_REQ);
         expect(activeReindexed.total).toBe(0);
         expect(redis.stats.mGetCalls).toBe(0);
+    });
+});
+
+// ── v1.4.9 hotfix: withLock(redis, key, ttlMs, fn, opts) argument order ─────────────────
+// docs/feedback/2026-12-31-v149-withlock-arg-order-bug.md — on any real Redis (eval present)
+// reindex() threw INVALID_LOCK_FN 100% of the time.
+describe('reindex() distributed lock (real withLock branch)', () => {
+    const LOCK_KEY = `${config.redis.indexPrefix || 'FULFILLMENT:IDX:'}LOCK:REINDEX`;
+
+    test('runs under the lock, releases it afterwards, and is repeatable', async () => {
+        await logic.profile.create(makeInvoiceProfile());
+        const first = await logic.instance.reindex({}, ADMIN_REQ);
+        expect(first).toMatchObject({ scanned: expect.any(Number) });
+        expect(redis._raw.store.has(LOCK_KEY)).toBe(false);                 // released
+        expect(redis.evalCalls.some((s) => /DEL/.test(s))).toBe(true);     // via owner-checked Lua release
+        await expect(logic.instance.reindex({}, ADMIN_REQ)).resolves.toBeTruthy();
+    });
+
+    test('a concurrent run is CONFLICT (-32009), never a raw LOCK_BUSY / INVALID_LOCK_FN', async () => {
+        await redis.set(LOCK_KEY, 'held-by-another-node');
+        await expect(logic.instance.reindex({}, ADMIN_REQ)).rejects.toMatchObject({ code: -32009 });
+        expect(redis._raw.store.get(LOCK_KEY)).toBe('held-by-another-node');   // foreign lock untouched
+    });
+
+    test('eval-less clients keep the in-process single-flight fallback', async () => {
+        delete redis.eval;
+        await expect(logic.instance.reindex({}, ADMIN_REQ)).resolves.toBeTruthy();
+    });
+
+    test('REBUILDING marker is renewed for the whole (lock-extended) rebuild and removed at the end', async () => {
+        clock.reset(); // real timers drive the renewal interval
+        const fastCfg = { ...config, rebuildMarkerTtlSec: 1 }; // renew every ~333ms
+        const slowLogic = createLogic(redis, fastCfg);
+        await slowLogic.profile.create(makeInvoiceProfile());
+        const inst = { id: 'FL-SLOW-0001', sourceId: 's', profileId: 'inv_prof', state: 'PROCESSING', createdAt: 1, stateChangedAt: 1, meta: {}, history: [] };
+        await redis.set(`${config.redis.instancePrefix}${inst.id}`, JSON.stringify(inst));
+        await redis.sAdd(config.redis.instanceIndex, inst.id);
+
+        const markerKey = `${config.redis.indexPrefix || 'FULFILLMENT:IDX:'}REBUILDING`;
+        const markerSets = [];
+        const realSet = redis.set.bind(redis);
+        redis.set = async (key, val, opts) => {
+            if (key === markerKey) markerSets.push(opts && opts.EX);
+            return realSet(key, val, opts);
+        };
+        const realMGet = redis.mGet.bind(redis);
+        redis.mGet = async (keys) => { await new Promise((r) => setTimeout(r, 900)); return realMGet(keys); };
+
+        await slowLogic.instance.reindex({}, ADMIN_REQ);
+        expect(markerSets.length).toBeGreaterThanOrEqual(2);     // initial set + at least one renewal
+        expect(markerSets.every((ex) => ex === 1)).toBe(true);   // still TTL-bounded (crash safety)
+        expect(redis._raw.store.has(markerKey)).toBe(false);     // removed, not resurrected
+        await new Promise((r) => setTimeout(r, 450));            // no late renewal after finish
+        expect(redis._raw.store.has(markerKey)).toBe(false);
     });
 });

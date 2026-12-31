@@ -41,6 +41,17 @@ function createInstrumentedRedis() {
             return 'OK';
         },
         async get(key) { return store.has(key) ? store.get(key) : null; },
+        // Minimal Lua shim for library/lock.js (owner-checked release / extend) so migrateFieldIndexes()
+        // runs through the REAL withLock() branch — the v1.4.9 arg-order bug hid behind an eval-less mock.
+        evalCalls: [],
+        async eval(script, { keys = [], arguments: args = [] } = {}) {
+            client.evalCalls.push(script);
+            const k = keys[0];
+            if (!store.has(k) || store.get(k) !== String(args[0])) return 0;
+            if (/PEXPIRE/.test(script)) return 1;
+            if (/DEL/.test(script)) { store.delete(k); return 1; }
+            throw new Error('Unexpected Lua script');
+        },
         async exists(key) { return store.has(key) ? 1 : 0; },
         async del(key) {
             store.delete(key);
@@ -403,5 +414,35 @@ describe('entity.list({ where }) secondary index fast path & write-path sync', (
         // Even before migrateFieldIndexes(), rel3 MUST find r2Row (because rel2 pruned stale IDX:READY)!
         const foundRel2 = await rel3.list({ where: { companyId: 'CO_REL2' } });
         expect(foundRel2.items.map((x) => x.id)).toEqual([r2Row.id]);
+    });
+});
+
+// ── v1.4.9 hotfix: withLock(redis, key, ttlMs, fn, opts) argument order ─────────────────
+// docs/feedback/2026-12-31-v149-withlock-arg-order-bug.md — on any real Redis (eval present)
+// migrateFieldIndexes() threw INVALID_LOCK_FN 100% of the time.
+describe('migrateFieldIndexes() distributed lock (real withLock branch)', () => {
+    const LOCK_KEY = 'FIN:LOCKED:IDX:LOCK:MIGRATE';
+    const make = () => createEntity(redis, { serviceName: 'fin', entityName: 'locked', idLength: 8, indexFields: ['companyId'] });
+
+    test('runs under the lock, releases it afterwards, and is repeatable', async () => {
+        const entity = make();
+        await entity.create({ companyId: 'C1' });
+        const res = await entity.migrateFieldIndexes();
+        expect(res.fields).toEqual(['companyId']);
+        expect(redis._raw.store.has(LOCK_KEY)).toBe(false);
+        expect(redis.evalCalls.some((s) => /DEL/.test(s))).toBe(true);
+        await expect(entity.migrateFieldIndexes()).resolves.toMatchObject({ fields: ['companyId'] });
+    });
+
+    test('a concurrent run is CONFLICT (-32009), never a raw LOCK_BUSY / INVALID_LOCK_FN', async () => {
+        const entity = make();
+        await redis.set(LOCK_KEY, 'held-by-another-node');
+        await expect(entity.migrateFieldIndexes()).rejects.toMatchObject({ code: -32009 });
+        expect(redis._raw.store.get(LOCK_KEY)).toBe('held-by-another-node');
+    });
+
+    test('eval-less clients keep the in-process single-flight fallback', async () => {
+        delete redis.eval;
+        await expect(make().migrateFieldIndexes()).resolves.toMatchObject({ fields: ['companyId'] });
     });
 });

@@ -234,6 +234,9 @@ async function acquireLock(redis, key, ttlMs, opts = {}) {
  * @param {number} [opts.retries=0]
  * @param {number} [opts.retryDelayMs=50]
  * @param {number} [opts.maxRetryDelayMs=1000]
+ * @param {boolean} [opts.autoExtend=false] - Renew the lease every ttlMs/3 while `fn` runs, so a
+ *        long maintenance job (index rebuild, backfill) never outlives its lock and lets a second
+ *        runner in. The timer is unref'd and always cleared before release.
  */
 async function withLock(redis, key, ttlMs, fn, opts = {}) {
     if (typeof fn !== 'function') {
@@ -254,6 +257,16 @@ async function withLock(redis, key, ttlMs, fn, opts = {}) {
         throw err;
     }
 
+    let heartbeat = null;
+    if (opts.autoExtend === true) {
+        // Renew well before expiry; floor of 25ms keeps tiny test TTLs (< 300ms) renewing in time.
+        const everyMs = Math.max(25, Math.floor(lease.ttlMs / 3));
+        heartbeat = setInterval(() => {
+            lease.extend(lease.ttlMs).catch(() => false);
+        }, everyMs);
+        if (heartbeat && typeof heartbeat.unref === 'function') heartbeat.unref();
+    }
+
     try {
         const result = await fn({
             key: lease.key,
@@ -263,6 +276,7 @@ async function withLock(redis, key, ttlMs, fn, opts = {}) {
         });
         return onBusy === 'skip' ? { acquired: true, result } : result;
     } finally {
+        if (heartbeat) clearInterval(heartbeat);
         await lease.release().catch(() => false);
     }
 }

@@ -660,7 +660,16 @@ function createInstanceIndexManager({ redis, config, loadProfile, logger }) {
 
     async function runWithReindexLock(fn) {
         if (typeof redis.eval === 'function') {
-            return withLock(redis, reindexLockKey(), fn, { ttlMs: REINDEX_LOCK_TTL_MS, waitMs: 0 });
+            // withLock(redis, key, ttlMs, fn, opts): no waiting (retries: 0) — a concurrent run is a
+            // CONFLICT, not a queue; autoExtend keeps the lease alive across long rebuilds.
+            try {
+                return await withLock(redis, reindexLockKey(), REINDEX_LOCK_TTL_MS, () => fn(), { retries: 0, autoExtend: true });
+            } catch (err) {
+                if (err && err.code === 'LOCK_BUSY') {
+                    throw jsonrpc.CONFLICT('fulfillment.instance.reindex is already in progress');
+                }
+                throw err;
+            }
         }
         if (localReindexInFlight) {
             throw jsonrpc.CONFLICT('fulfillment.instance.reindex is already in progress');
@@ -696,9 +705,22 @@ function createInstanceIndexManager({ redis, config, loadProfile, logger }) {
         return runWithReindexLock(async () => {
             const startedAt = clock.now();
             const rebKey = profileId ? profileRebuildingKey(profileId) : globalRebuildingKey();
+            // Marker TTL stays finite (crash safety), but is renewed for as long as this rebuild
+            // holds the (auto-extended) lock — otherwise a rebuild > TTL would let live readers
+            // leave the full-scan fallback and read half-rebuilt ZSETs.
+            const markerTtlSec = Number.isInteger(config.rebuildMarkerTtlSec) && config.rebuildMarkerTtlSec > 0
+                ? config.rebuildMarkerTtlSec
+                : REBUILD_MARKER_TTL_SEC;
 
             // 1. Mark rebuilding & clear target META_FIELDS BEFORE wiping so live readers fall back cleanly
-            await redis.set(rebKey, '1', { EX: REBUILD_MARKER_TTL_SEC });
+            await redis.set(rebKey, '1', { EX: markerTtlSec });
+            let markerStopped = false;
+            let markerRefresh = null;
+            const markerTimer = setInterval(() => {
+                if (markerStopped) return;
+                markerRefresh = redis.set(rebKey, '1', { EX: markerTtlSec }).catch(() => {});
+            }, Math.max(25, Math.floor((markerTtlSec * 1000) / 3)));
+            if (markerTimer && typeof markerTimer.unref === 'function') markerTimer.unref();
 
             try {
                 const profileCache = new Map();
@@ -850,6 +872,11 @@ function createInstanceIndexManager({ redis, config, loadProfile, logger }) {
                     durationMs,
                 };
             } finally {
+                // Stop renewing and wait out any in-flight renewal so it cannot resurrect the
+                // marker after we delete it.
+                markerStopped = true;
+                clearInterval(markerTimer);
+                if (markerRefresh) await markerRefresh;
                 await redis.del(rebKey).catch(() => {});
             }
         });

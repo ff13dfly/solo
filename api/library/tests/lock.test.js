@@ -164,6 +164,27 @@ describe('library/lock.js', () => {
         expect(retried).toEqual({ acquired: true, result: 'ok' });
     });
 
+    test('withLock autoExtend keeps the lease alive past ttlMs while fn runs, then stops and releases', async () => {
+        const redis = makeFakeRedis();
+        let heldAtEnd = null;
+        const res = await withLock(redis, 'long:1', 150, async () => {
+            await new Promise((r) => setTimeout(r, 400)); // > 2.5 × ttl
+            heldAtEnd = await redis.get('long:1');        // would be null without renewal
+            return 'done';
+        }, { autoExtend: true });
+        expect(res).toBe('done');
+        expect(heldAtEnd).toMatch(/^[0-9a-f]{32}$/);
+        expect(await redis.get('long:1')).toBeNull();     // released, heartbeat cleared
+
+        // Without autoExtend the same job outlives its lease (documents why reindex needs it).
+        let heldWithout = 'unset';
+        await withLock(redis, 'long:2', 150, async () => {
+            await new Promise((r) => setTimeout(r, 400));
+            heldWithout = await redis.get('long:2');
+        });
+        expect(heldWithout).toBeNull();
+    });
+
     test('fail-closed: Redis errors propagate instead of silently granting lock', async () => {
         const brokenRedis = {
             set: async () => { throw new Error('ECONNREFUSED'); },

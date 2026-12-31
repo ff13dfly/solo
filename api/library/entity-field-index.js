@@ -478,7 +478,16 @@ function createEntityFieldIndex({
 
     async function runWithMigrateLock(fn) {
         if (typeof redis.eval === 'function') {
-            return withLock(redis, migrateLockKey(), fn, { ttlMs: MIGRATE_LOCK_TTL_MS, waitMs: 0 });
+            // withLock(redis, key, ttlMs, fn, opts): no waiting (retries: 0) — a concurrent run is a
+            // CONFLICT, not a queue; autoExtend keeps the lease alive across long backfills.
+            try {
+                return await withLock(redis, migrateLockKey(), MIGRATE_LOCK_TTL_MS, () => fn(), { retries: 0, autoExtend: true });
+            } catch (err) {
+                if (err && err.code === 'LOCK_BUSY') {
+                    throw jsonrpc.CONFLICT('migrateFieldIndexes() is already in progress');
+                }
+                throw err;
+            }
         }
         if (localMigrateInFlight) {
             throw jsonrpc.CONFLICT('migrateFieldIndexes() is already in progress');
