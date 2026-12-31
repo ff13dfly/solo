@@ -20,6 +20,7 @@ Using a shared library in a microservices environment involves a deliberate stra
 
 | Module | Responsibility | Why it's shared |
 | :--- | :--- | :--- |
+| `abort.js` | Opt-in read cancellation | `throwIfAborted(signal)` for long read-only loops: `entity.list/listAll/multiGet({ signal })`, `fulfillment.instance.list` and `storage.asset.list` stop between chunks once the caller's `req.signal` fires. Never wired into writes/maintenance (those run to completion). |
 | `auth.js` | Service-side auth middleware | Parses the signed `X-Router-Token` into `req.user` / `req.userName` / `req.principalType` / `req.permit` / `req.constraints` (see CLAUDE.md §7). |
 | `bootstrap.js` | Service boot helpers | Redis connect + seeds default categories **and indexes them into `{SERVICE}:CONFIG:CATEGORY_IDX`** so `category.list` can find them. |
 | `category.js` | Federated Categories | Coordinates shared namespaces via the Router (reserve) + local CRUD. |

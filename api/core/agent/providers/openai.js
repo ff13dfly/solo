@@ -120,7 +120,7 @@ class OpenAIProvider {
         try {
             const prompt = `
                 Analyze the following text and extract information according to this schema:
-                ${JSON.stringify(schema, null, 2)}
+                ${JSON.stringify(schema ?? {}, null, 2)}
                 
                 Text: "${text}"
                 

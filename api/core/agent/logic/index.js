@@ -132,8 +132,17 @@ const methods = {
         image: {
             parse: async (params = {}) => {
                 return withRetryableError(async () => {
+                    // Validate the provider-agnostic contract once, up front: a missing image is a
+                    // caller error (-32602, not retried), not a provider INTERNAL_ERROR (-32603,
+                    // which Router _tasks treat as transient and replay).
+                    const hasImage = (typeof params.image === 'string' && params.image.trim() !== '')
+                        || (Array.isArray(params.images) && params.images.length > 0);
+                    if (!hasImage) throw jsonrpc.MISSING_PARAM('image');
                     const { provider, model } = await resolveProviderAndModel('image.parse', params.model);
                     if (params.mode === 'product') {
+                        if (!provider || typeof provider.extractProductInfo !== 'function') {
+                            throw jsonrpc.INVALID_PARAMS("mode 'product' is not supported by the selected AI provider");
+                        }
                         return await provider.extractProductInfo({ ...params, model });
                     }
                     return await provider.parseImage({ ...params, model });

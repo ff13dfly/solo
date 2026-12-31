@@ -17,6 +17,7 @@ const jsonrpc = require('../../../library/jsonrpc');
 const rules = require('./rules');
 const { createLogger } = require('../../../library/logger');
 const { walContext } = require('../../../library/entity');
+const { throwIfAborted } = require('../../../library/abort');
 const { optimisticUpdate } = require('../../../library/optimistic');
 const { collectConditionMetaKeys } = require('./lint');
 const { createLaneManager, isV18TerminalState } = require('./lanes');
@@ -1057,6 +1058,9 @@ module.exports = (redis, config, relay = null) => {
             const parsedMetaFields = validateProjectionMetaFields(metaFields);
             const wantActiveOnly = activeOnly === true;
             const wantHistory = includeHistory !== false;
+            // Pure read: stop between chunks once the caller (Router forward timeout) is gone.
+            const signal = (req && req.signal) || null;
+            throwIfAborted(signal);
 
             const owner = resolveOwner(req);
             if (owner && !owner.field) {
@@ -1082,6 +1086,7 @@ module.exports = (redis, config, relay = null) => {
                 hasPostFilters,
                 limit: safeLimit,
                 offset: safeOffset,
+                signal,
             });
 
             const projOpts = { includeHistory: wantHistory, metaFields: parsedMetaFields };
@@ -1091,7 +1096,7 @@ module.exports = (redis, config, relay = null) => {
             }
 
             if (plan.mode === 'direct_paged') {
-                const rawItems = await indexManager.readInstancesChunked(plan.ids);
+                const rawItems = await indexManager.readInstancesChunked(plan.ids, { signal });
                 return {
                     items: rawItems.map((inst) => projectInstance(inst, projOpts)),
                     total: plan.total,
@@ -1108,7 +1113,7 @@ module.exports = (redis, config, relay = null) => {
             }
             if (!candidateIds || candidateIds.length === 0) return { items: [], total: 0 };
 
-            let items = await indexManager.readInstancesChunked(candidateIds);
+            let items = await indexManager.readInstancesChunked(candidateIds, { signal });
             if (hasOwnerScope) items = items.filter((i) => matchesOwner(owner, i));
             if (state && (plan.mode === 'legacy_scan' || plan.needsStateFilter)) {
                 items = items.filter((i) => i.state === state);

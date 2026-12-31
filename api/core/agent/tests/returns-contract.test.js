@@ -77,6 +77,33 @@ describe('agent.* — actual return satisfies declared returns_schema (mock prov
         expect(typeof res.metadata).toBe('object');
     });
 
+    test('agent.image.parse rejects a missing image as -32602 before touching any provider', async () => {
+        const ProviderFactory = require('../providers');
+        const orig = ProviderFactory.getProvider;
+        let touched = false;
+        ProviderFactory.getProvider = () => { touched = true; return {}; };
+        try {
+            await expect(Methods.agent.image.parse({ prompt: 'no image' })).rejects.toMatchObject({ code: -32602 });
+            await expect(Methods.agent.image.parse({ image: '   ', images: [] })).rejects.toMatchObject({ code: -32602 });
+            expect(touched).toBe(false);
+        } finally {
+            ProviderFactory.getProvider = orig;
+        }
+    });
+
+    test("agent.image.parse mode:'product' on a provider without extractProductInfo is -32602, not a TypeError", async () => {
+        const ProviderFactory = require('../providers');
+        const orig = ProviderFactory.getProvider;
+        ProviderFactory.getProvider = () => ({ parseImage: async () => ({ success: true, metadata: {} }) });
+        try {
+            const onePxB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+            await expect(Methods.agent.image.parse({ image: onePxB64, mode: 'product' }))
+                .rejects.toMatchObject({ code: -32602 });
+        } finally {
+            ProviderFactory.getProvider = orig;
+        }
+    });
+
     test('agent.decide → escalates (still contract-valid) when a provider cannot decide', async () => {
         // Force a provider with no decide() so logic/decide.js degrades to escalation().
         // This exercises the escalation() return path: { decision:'defer', confidence, reason,

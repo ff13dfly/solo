@@ -7,6 +7,7 @@ const { optimisticUpdate, optimisticJsonUpdate } = require('./optimistic');
 const clock = require('./clock');
 const { createEntityCompactor } = require('./entity-compact');
 const { createEntityFieldIndex } = require('./entity-field-index');
+const { throwIfAborted } = require('./abort');
 
 const STATUS_ACTIVE = STATUS.ACTIVE;
 const STATUS_DELETED = STATUS.DELETED;
@@ -216,8 +217,11 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
         const results = await redis.mGet(chunkKeys);
         return results.map(r => (r ? JSON.parse(r) : null));
     };
-    const readManyData = async (keys, chunkSize = DEFAULT_READ_CHUNK_SIZE) => {
+    // `signal` (optional): caller-supplied AbortSignal — READ paths only (see library/abort.js).
+    // Write/maintenance callers never pass it, so they keep run-to-completion semantics.
+    const readManyData = async (keys, chunkSize = DEFAULT_READ_CHUNK_SIZE, signal = null) => {
         if (!Array.isArray(keys) || keys.length === 0) return [];
+        throwIfAborted(signal);
         const step = Math.max(1, Math.floor(Number(chunkSize)) || DEFAULT_READ_CHUNK_SIZE);
         if (keys.length <= step) return readChunkData(keys);
         const out = [];
@@ -225,7 +229,10 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
             const chunk = keys.slice(i, i + step);
             const parsed = await readChunkData(chunk);
             for (let j = 0; j < parsed.length; j += 1) out.push(parsed[j]);
-            if (i + step < keys.length) await yieldEventLoop();
+            if (i + step < keys.length) {
+                await yieldEventLoop();
+                throwIfAborted(signal);
+            }
         }
         return out;
     };
@@ -919,7 +926,10 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
          *                                 an error (reports, finance). Default: return the page
          *                                 with `truncated: true` (see multiGet).
          */
-        async list({ status = STATUS_ACTIVE, limit = 50, offset = 0, includeDeleted = false, batchSize, filter, keyword, where, cursor, onTruncate } = {}) {
+        async list({ status = STATUS_ACTIVE, limit = 50, offset = 0, includeDeleted = false, batchSize, filter, keyword, where, cursor, onTruncate, signal } = {}) {
+            // `signal`: optional caller AbortSignal (e.g. req.signal) — stops between chunks once the
+            // client is gone. Read-only, so abandoning midway leaves no partial state.
+            throwIfAborted(signal);
             const parsedWhere = fieldIndex.validateWhere(where);
 
             // 行隔离在最外层合入：keyword / where 分支往下复合的是 finalFilter（而不是原始 filter），
@@ -948,7 +958,7 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                 const cursorFilter = wherePred
                     ? (finalFilter ? (item) => finalFilter(item) && wherePred(item) : wherePred)
                     : finalFilter;
-                return this._listByCursor({ cursor, limit, status, includeDeleted, filter: cursorFilter });
+                return this._listByCursor({ cursor, limit, status, includeDeleted, filter: cursorFilter, signal });
             }
 
             // Parse batchSize once upfront so `where` and legacy branches share identical semantics
@@ -967,13 +977,14 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                     hasExtraFilter,
                     limit,
                     offset,
+                    signal,
                 });
 
                 if (plan.mode === 'empty') {
                     return { items: [], total: 0, truncated: false };
                 }
                 if (plan.mode === 'direct_paged') {
-                    const rawItems = await readManyData(plan.ids.map(getDataKey));
+                    const rawItems = await readManyData(plan.ids.map(getDataKey), undefined, signal);
                     const items = rawItems.filter(Boolean);
                     const truncated = items.length < plan.total;
                     if (truncated && onTruncate === 'throw') {
@@ -990,7 +1001,7 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                         ? (finalFilter ? (item) => finalFilter(item) && unindexedPred(item) : unindexedPred)
                         : finalFilter;
                     if (!hasValidBatch) {
-                        return this.multiGet({ ids: plan.ids, status, limit, offset, includeDeleted, filter: combinedFilter, onTruncate });
+                        return this.multiGet({ ids: plan.ids, status, limit, offset, includeDeleted, filter: combinedFilter, onTruncate, signal });
                     }
                     // Preserve batchSize's "return all matches" contract while still using narrowed candidate IDs
                     const step = Math.min(parsedBatch, DEFAULT_READ_CHUNK_SIZE);
@@ -1004,7 +1015,10 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                             if (combinedFilter && !combinedFilter(item)) continue;
                             matched.push(item);
                         }
-                        if (i + step < plan.ids.length) await yieldEventLoop();
+                        if (i + step < plan.ids.length) {
+                            await yieldEventLoop();
+                            throwIfAborted(signal);
+                        }
                     }
                     matched.sort((a, b) => toSortableMs(b.createdAt) - toSortableMs(a.createdAt));
                     return { items: matched, total: matched.length, truncated: false };
@@ -1054,14 +1068,17 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                         matched.push(item);
                     }
                     // chunk + results go out of scope here → GC; yield to prevent event-loop starvation
-                    if (i + step < ids.length) await yieldEventLoop();
+                    if (i + step < ids.length) {
+                        await yieldEventLoop();
+                        throwIfAborted(signal);
+                    }
                 }
                 // Same newest-first default as the multiGet path (see below).
                 matched.sort((a, b) => toSortableMs(b.createdAt) - toSortableMs(a.createdAt));
                 return { items: matched, total: matched.length, truncated: false };
             }
 
-            return this.multiGet({ ids, status, limit, offset, includeDeleted, filter: finalFilter, onTruncate });
+            return this.multiGet({ ids, status, limit, offset, includeDeleted, filter: finalFilter, onTruncate, signal });
         },
 
         /**
@@ -1080,12 +1097,13 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
          *      (Upstreamed from finance's insight listAll wrapper.)
          * @returns {Promise<{items: Array, total: number, truncated: false}>} newest-first.
          */
-        async listAll({ status = STATUS_ACTIVE, includeDeleted = false, filter, keyword, where, pageSize = 1000 } = {}) {
+        async listAll({ status = STATUS_ACTIVE, includeDeleted = false, filter, keyword, where, pageSize = 1000, signal } = {}) {
             const walk = async () => {
                 const out = [];
                 let cursor = null;
                 do {
-                    const { items, nextCursor } = await this.list({ cursor, limit: pageSize, status, includeDeleted, filter, keyword, where });
+                    throwIfAborted(signal);
+                    const { items, nextCursor } = await this.list({ cursor, limit: pageSize, status, includeDeleted, filter, keyword, where, signal });
                     out.push(...items);
                     cursor = nextCursor;
                 } while (cursor !== null);
@@ -1105,8 +1123,9 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
         /**
          * Retrieve multiple entities by ID list.
          */
-        async multiGet({ ids, status = STATUS_ACTIVE, limit, offset, includeDeleted = false, filter, onTruncate }) {
+        async multiGet({ ids, status = STATUS_ACTIVE, limit, offset, includeDeleted = false, filter, onTruncate, signal }) {
             if (!ids || !Array.isArray(ids) || ids.length === 0) return { items: [], total: 0, truncated: false };
+            throwIfAborted(signal);
             // 行隔离：multiGet 也被服务直接调用（不只经 list），这里再合一次。经 list 进来时
             // filter 已含 owner 谓词，重复合入是纯谓词、幂等无害。
             filter = ownerFilter(filter);
@@ -1125,7 +1144,10 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                 }
                 // Unmatched rows in this chunk go out of scope for GC; yield between chunks
                 // so large unindexed scans never freeze the Node event loop.
-                if (i + DEFAULT_READ_CHUNK_SIZE < allKeys.length) await yieldEventLoop();
+                if (i + DEFAULT_READ_CHUNK_SIZE < allKeys.length) {
+                    await yieldEventLoop();
+                    throwIfAborted(signal);
+                }
             }
 
             // Default order: newest-first. The index is a Redis SET (sMembers is
@@ -1184,7 +1206,8 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
          *      because SOME callers want cursor mode). Callers wanting cursor mode accept
          *      "load more" UX, not "page X of Y".
          */
-        async _listByCursor({ cursor, limit = 50, status = STATUS_ACTIVE, includeDeleted = false, filter }) {
+        async _listByCursor({ cursor, limit = 50, status = STATUS_ACTIVE, includeDeleted = false, filter, signal }) {
+            throwIfAborted(signal);
             const scopedOwner = ownerScope();
             filter = ownerFilter(filter);   // 行隔离（经 list 进来已含，幂等）
             const indexKey = getIndexKey();
@@ -1247,7 +1270,7 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
             if (candidateIds.length === 0) return { items: [], nextCursor: null };
 
             const keys = candidateIds.map(id => getDataKey(id));
-            const results = await readManyData(keys);
+            const results = await readManyData(keys, undefined, signal);
             const items = results.filter(item => {
                 if (!item) return false;
                 if (!includeDeleted && status && item.status !== status) return false;

@@ -188,7 +188,9 @@ async function bootstrap() {
                     'storage.asset.presign': (p) => logic.asset.presign(p, ctx),
                     'storage.asset.commit': (p) => logic.asset.commit(p, ctx),
                     'storage.asset.external': (p) => logic.asset.external(p, ctx),
-                    'storage.asset.list': (p) => logic.asset.list(p, ctx),
+                    // Only the read-only list gets the abort signal (see library/abort.js) —
+                    // write paths keep run-to-completion semantics.
+                    'storage.asset.list': (p) => logic.asset.list(p, { ...ctx, signal: req.signal || null }),
                     'storage.asset.get': (p) => logic.asset.get(p, ctx),
                     'storage.asset.resolve': (p) => logic.asset.resolve(p, ctx),
                     'storage.asset.delete': (p) => logic.asset.delete(p, ctx),

@@ -11,6 +11,20 @@ SOLO 各发布版本的变更记录。**消费者升级前读这个。**
 
 > main 上已合入、尚未打 tag 的改动（下一发布点 = 从 main 打下一个 `v1.x`）。
 
+### 🟢 跨实现一致性测试矩阵（`core/agent` Provider × `storage.asset` 权限）与只读长循环的可选中止（`library/abort.js`）
+
+- **`core/agent` Provider 一致性矩阵（`api/core/agent/tests/provider-conformance.test.js`）及其跑红后的修复（`providers/{bitexing,ollama,openai,gemini}.js`、`logic/index.js`）**：
+  - 同一份契约跑遍所有实现了 `parseImage` / `parseText` 的 Provider（gemini / openai / bitexing / ollama / qwen / solo-peer）：调用方 `prompt`、`image` + `images[]` 合并、`schema` 注入、`<vendor>/<model>` 前缀剥离、`returns_schema` 校验、缺图与内网/凭据/非 http 图片 URL 一律在上游调用前被拒、可配置 base URL 每次调用都生效；新增 Provider 未进矩阵即红。
+  - 矩阵首跑暴露 8 处真实偏差，已修：`BitexingProvider.parseImage` 丢 `images[]` / `schema`、未剥离 `bitexing/` 前缀、只给 `images[]` 时 `TypeError`（改走与 OpenAI/Qwen 相同的 `collectImageInputs` 规范化 + SSRF 守卫 + MIME 嗅探，`parseText` / `chat` / `suggestCategoryAttrs` / `psImage` 同步剥前缀）；`OllamaProvider.parseImage` 缺图时仍发请求并返回 `success: true`；`GeminiProvider` / `OpenAIProvider` / `BitexingProvider.parseText` 未传 `schema` 时把字面量 `undefined` 拼进提示词。
+  - `agent.image.parse` 在逻辑层统一前置校验：缺图返回 `-32602`（不再是 Provider 抛 `-32603` 被 Router `_tasks` 当瞬态重放）；`mode: 'product'` 落到不支持的 Provider 时返回 `-32602` 而非 `TypeError`。
+  - ⚠️ 行为收紧（Bitexing）：图片 Data URI 现按与其他 Provider 一致的白名单（jpeg / png / webp / gif / bmp / avif / tiff）与单图 10MB、合计 24MB 上限校验；此前会被硬改成 `image/jpeg` 发出的 heic / svg 等格式现直接报参数错。
+- **`storage.asset` 权限矩阵（`api/apps/storage/tests/asset-authz-matrix.test.js`）**：15 类主体（admin / system bot / owner / 普通用户 / 裸 `system.` / 匿名 / guest / 单值与多值 `$owner` 外部主体 / 空 `$owner` / 带 `$owner` 的 admin 与 bot / `delegateDelete` 受托人）× 3 种可见性，钉死读 / 删 / reap 预期表，并强制 `get` / `resolve` / 索引版 `list` / 迁移前 legacy `list` / 关键字 `list` 五条读路径对同一主体结论一致（防再出现 `list()` 漏放 `isSystemBot` 式的单路径失配）；过期资产对全部主体全部路径不可见。
+- **只读长循环可选中止（`api/library/abort.js`，接入 `library/{entity,entity-field-index}.js`、`apps/fulfillment/logic/{instance,instance-index}.js`、`apps/storage/{index,logic/asset}.js`）**：
+  - `entity.list` / `listAll` / `multiGet({ signal })` 及 `fulfillment.instance.list`、`storage.asset.list` 关键字扫描在调用方断开（`req.signal`，Router 转发超时）后于下一个分片边界停止，返回 `-32007`（`aborted: true`），不再为无人接收的响应继续消耗 CPU 与 Redis 往返；`fulfillment` 对中止请求降为 `warn` 且不回显参数。
+  - 严格 opt-in、仅限纯读：只接受真实 `AbortSignal` 实例（JSON 参数无法伪造），不从 walContext 隐式推断；`deleteMany`、`compact`（已有 `timeBudgetMs`）、`migrateFieldIndexes`、`migrateCursorIndex`、`fulfillment.instance.reindex` / `reap` 等写与维护路径保持「跑完为止」语义不变。
+
+下游 action：无（可选：业务服务的重型只读 `*.list` handler 可把 `req.signal` 透传给 `entity.list({ signal })`）。
+
 ---
 
 ## [v1.4.9] — 2026-12-31

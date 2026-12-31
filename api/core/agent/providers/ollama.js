@@ -250,6 +250,10 @@ class OllamaProvider {
     async parseImage(params = {}) {
         const { image, images, prompt, schema, scene = 'general', lang = 'zh', mimeType, model, think } = params;
         const inlineImages = collectInlineImageInputs({ image, images, mimeType });
+        if (inlineImages.length === 0) {
+            // Parity with Gemini/OpenAI/Qwen: never send an image-less vision call and report success.
+            throw new Error('Missing required image input');
+        }
         const imgList = inlineImages.map((item) => item.data);
         let effectivePrompt = (typeof prompt === 'string' && prompt.trim())
             ? prompt.trim()

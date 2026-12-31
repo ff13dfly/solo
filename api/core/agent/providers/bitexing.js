@@ -1,6 +1,7 @@
 const OpenAI = require('openai');
 const axios = require('axios');
 const { createLogger } = require('../../../library/logger');
+const { collectImageInputs, extractJsonObject } = require('./qwen/helpers');
 const logger = createLogger('agent');
 
 /**
@@ -20,14 +21,40 @@ class BitexingProvider {
         this.defaultModel = "gemini-3.1-flash-image-preview";
     }
 
+    /** Strip an explicit `bitexing/` or `bitexing:` namespace prefix (parity with other providers). */
+    _resolveModel(model) {
+        const raw = String(model || '').trim();
+        if (!raw || raw.toLowerCase() === 'bitexing') return this.defaultModel;
+        return raw.replace(/^bitexing[/:]/i, '').trim() || this.defaultModel;
+    }
+
     // --- CORE LLM METHODS ---
 
-    async parseImage({ image, prompt, model }) {
+    async parseImage({ image, images, prompt, schema, mimeType, model } = {}) {
         logger.info('[Bitexing] Parsing Image (Banana)...');
-        const targetModel = model || this.defaultModel;
+        const targetModel = this._resolveModel(model);
         
         try {
-            const base64Data = image.replace(/^data:image\/\w+;base64,/, "");
+            // Same normalization/SSRF guard as OpenAI/Qwen: merges image + images[], sniffs
+            // MIME for bare base64 (jpeg/png/webp/gif/bmp/avif/tiff allowlist), accepts only
+            // public http(s) URLs (no credentials / internal or reserved hosts).
+            const imageUris = collectImageInputs({ image, images, mimeType });
+            if (imageUris.length === 0) {
+                throw new Error('Missing required image input');
+            }
+
+            let effectivePrompt = (typeof prompt === 'string' && prompt.trim())
+                ? prompt.trim()
+                : "Describe this image";
+            if (schema && typeof schema === 'object') {
+                effectivePrompt = [
+                    effectivePrompt,
+                    '',
+                    'Extract structured information strictly according to this JSON schema:',
+                    JSON.stringify(schema, null, 2),
+                    'Return ONLY valid JSON without markdown explanation.',
+                ].join('\n');
+            }
             
             const response = await this.client.chat.completions.create({
                 model: targetModel,
@@ -35,13 +62,8 @@ class BitexingProvider {
                     {
                         role: "user",
                         content: [
-                            { type: "text", text: prompt || "Describe this image" },
-                            {
-                                type: "image_url",
-                                image_url: {
-                                    url: `data:image/jpeg;base64,${base64Data}`,
-                                },
-                            },
+                            { type: "text", text: effectivePrompt },
+                            ...imageUris.map((url) => ({ type: "image_url", image_url: { url } })),
                         ],
                     },
                 ],
@@ -49,16 +71,14 @@ class BitexingProvider {
 
             const text = response.choices[0].message.content;
 
-            try {
-                const match = text.match(/\{[\s\S]*\}/);
-                if (match) {
-                    return {
-                        success: true,
-                        data: JSON.parse(match[0]),
-                        metadata: { provider: 'bitexing', model: targetModel }
-                    };
-                }
-            } catch (e) { }
+            const parsed = extractJsonObject(text);
+            if (parsed && !Array.isArray(parsed)) {
+                return {
+                    success: true,
+                    data: parsed,
+                    metadata: { provider: 'bitexing', model: targetModel }
+                };
+            }
 
             return {
                 success: true,
@@ -73,7 +93,7 @@ class BitexingProvider {
 
     async psImage({ image, mask, prompt, model }) {
         logger.info('[Bitexing] Processing PS (Axios Native)...');
-        const targetModel = model || "gemini-3.1-flash-image-preview";
+        const targetModel = this._resolveModel(model);
         
         try {
             const formData = new FormData();
@@ -114,12 +134,12 @@ class BitexingProvider {
 
     async parseText({ text, schema, model }) {
         logger.info('[Bitexing] Parsing Text...');
-        const targetModel = model || this.defaultModel;
+        const targetModel = this._resolveModel(model);
         
         try {
             const prompt = `
                 Analyze the following text and extract information according to this schema:
-                ${JSON.stringify(schema, null, 2)}
+                ${JSON.stringify(schema ?? {}, null, 2)}
                 
                 Text: "${text}"
                 
@@ -147,7 +167,7 @@ class BitexingProvider {
     async chat(params) {
         const { text, model } = params;
         logger.info('[Bitexing] Chatting...');
-        const targetModel = model || this.defaultModel;
+        const targetModel = this._resolveModel(model);
         const lang = this.config.language || 'zh';
         const PromptBuilder = require('../logic/prompt');
 
@@ -171,7 +191,7 @@ class BitexingProvider {
 
     async suggestCategoryAttrs({ categoryPath, model }) {
         logger.info('[Bitexing] Suggesting attributes:', categoryPath.join(' > '));
-        const targetModel = model || this.defaultModel;
+        const targetModel = this._resolveModel(model);
         const PromptBuilder = require('../logic/prompt');
         const { system, user } = PromptBuilder.buildCategoryAttrSuggest(categoryPath);
         

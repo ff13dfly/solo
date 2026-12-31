@@ -205,7 +205,13 @@ app.post('/jsonrpc', authHandlers.middleware, async (req, res) => {
             jsonrpc.success(res, result, id);
 
         } catch (err) {
-            logger.error(`RPC Error [${method}]:`, err, { request: params });
+            if (err && err.aborted === true) {
+                // Caller already disconnected (library/abort.js) — nobody will read this reply;
+                // keep it out of error-level logs and never echo params.
+                logger.warn(`RPC aborted [${method}]: client disconnected`);
+            } else {
+                logger.error(`RPC Error [${method}]:`, err, { request: params });
+            }
             jsonrpc.error(res, err.code ? err : jsonrpc.INTERNAL_ERROR(err.message), id);
         }
     }); // walContext.run

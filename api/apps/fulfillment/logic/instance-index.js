@@ -23,6 +23,7 @@ const crypto = require('crypto');
 const jsonrpc = require('../../../library/jsonrpc');
 const clock = require('../../../library/clock');
 const { withLock } = require('../../../library/lock');
+const { throwIfAborted } = require('../../../library/abort');
 const { isV18TerminalState } = require('./lanes');
 
 const MAX_INDEX_META_FIELDS = 8;
@@ -445,7 +446,7 @@ function createInstanceIndexManager({ redis, config, loadProfile, logger }) {
         if (ops.length > 0) await execOps(ops);
     }
 
-    async function filterIdsByZsetMembership(ids, targetKey, targetCard) {
+    async function filterIdsByZsetMembership(ids, targetKey, targetCard, signal = null) {
         if (ids.length === 0) return [];
         const canPipelineScore = typeof redis.zScore === 'function' || (typeof redis.multi === 'function');
         // Never materialize a much larger superset ZSET into Node memory: probe membership in
@@ -468,7 +469,10 @@ function createInstanceIndexManager({ redis, config, loadProfile, logger }) {
                 for (let k = 0; k < batch.length; k++) {
                     if (scores[k] !== null && scores[k] !== undefined) kept.push(batch[k]);
                 }
-                if (j + ZSCORE_BATCH_SIZE < ids.length) await yieldEventLoop();
+                if (j + ZSCORE_BATCH_SIZE < ids.length) {
+                    await yieldEventLoop();
+                    throwIfAborted(signal);
+                }
             }
             return kept;
         }
@@ -476,7 +480,8 @@ function createInstanceIndexManager({ redis, config, loadProfile, logger }) {
         return ids.filter((id) => otherSet.has(id));
     }
 
-    async function intersectZsets(zsetKeys) {
+    // `signal`: optional caller AbortSignal — only passed from the read-only list() path, never reindex.
+    async function intersectZsets(zsetKeys, signal = null) {
         if (zsetKeys.length === 0) return [];
         const cards = await Promise.all(zsetKeys.map((k) => redis.zCard(k))); // SAFE: bounded by MAX_META_FILTER_KEYS + 1 (<= 9)
         for (const c of cards) {
@@ -487,13 +492,17 @@ function createInstanceIndexManager({ redis, config, loadProfile, logger }) {
 
         let ids = await redis.zRange(pairs[0].key, 0, -1, { REV: true }); // SAFE: smallest narrowed secondary-index bucket
         for (let i = 1; i < pairs.length && ids.length > 0; i++) {
-            ids = await filterIdsByZsetMembership(ids, pairs[i].key, pairs[i].card);
+            throwIfAborted(signal);
+            ids = await filterIdsByZsetMembership(ids, pairs[i].key, pairs[i].card, signal);
         }
         return ids;
     }
 
-    async function readInstancesChunked(ids) {
+    // `signal` (optional): caller AbortSignal for the read-only list() path. reindex() calls this
+    // without one, so index rebuilds always run to completion.
+    async function readInstancesChunked(ids, { signal = null } = {}) {
         if (!Array.isArray(ids) || ids.length === 0) return [];
+        throwIfAborted(signal);
         const out = [];
         for (let i = 0; i < ids.length; i += INDEX_READ_CHUNK_SIZE) {
             const chunk = ids.slice(i, i + INDEX_READ_CHUNK_SIZE);
@@ -503,7 +512,10 @@ function createInstanceIndexManager({ redis, config, loadProfile, logger }) {
                     try { out.push(JSON.parse(raw)); } catch (_) { /* skip corrupt */ }
                 }
             }
-            if (i + INDEX_READ_CHUNK_SIZE < ids.length) await yieldEventLoop();
+            if (i + INDEX_READ_CHUNK_SIZE < ids.length) {
+                await yieldEventLoop();
+                throwIfAborted(signal);
+            }
         }
         return out;
     }
@@ -511,7 +523,7 @@ function createInstanceIndexManager({ redis, config, loadProfile, logger }) {
     /**
      * Resolve candidate IDs or directly paginated IDs for `fulfillment.instance.list`.
      */
-    async function planListQuery({ state, profileId, activeOnly, parsedMetaFilter, profile, hasPostFilters, limit, offset }) {
+    async function planListQuery({ state, profileId, activeOnly, parsedMetaFilter, profile, hasPostFilters, limit, offset, signal = null }) {
         if (parsedMetaFilter && parsedMetaFilter.length > 0) {
             if (!profileId) {
                 throw jsonrpc.INVALID_PARAM('metaFilter requires profileId');
@@ -609,7 +621,7 @@ function createInstanceIndexManager({ redis, config, loadProfile, logger }) {
         }
 
         if (zsetKeys.length > 1) {
-            const intersected = await intersectZsets(zsetKeys);
+            const intersected = await intersectZsets(zsetKeys, signal);
             if (intersected.length === 0) {
                 return { mode: 'empty', ids: [], total: 0, unindexedMetaFilter: [] };
             }

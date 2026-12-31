@@ -28,6 +28,7 @@ const crypto = require('crypto');
 const jsonrpc = require('./jsonrpc');
 const clock = require('./clock');
 const { withLock } = require('./lock');
+const { throwIfAborted } = require('./abort');
 
 const MAX_INDEX_FIELDS = 8;
 const MAX_SCALAR_LEN = 256;
@@ -292,7 +293,7 @@ function createEntityFieldIndex({
         }
     }
 
-    async function filterIdsByZsetMembership(ids, targetKey, targetCard) {
+    async function filterIdsByZsetMembership(ids, targetKey, targetCard, signal = null) {
         if (ids.length === 0) return [];
         const canPipelineScore = typeof redis.zScore === 'function' || typeof redis.multi === 'function';
         // P1-1: Never materialize a huge superset bucket (e.g. status:ACTIVE) via ZRANGE 0 -1
@@ -314,7 +315,10 @@ function createEntityFieldIndex({
                 for (let k = 0; k < batch.length; k++) {
                     if (scores[k] !== null && scores[k] !== undefined) kept.push(batch[k]);
                 }
-                if (j + ZSCORE_BATCH_SIZE < ids.length) await yieldEventLoop();
+                if (j + ZSCORE_BATCH_SIZE < ids.length) {
+                    await yieldEventLoop();
+                    throwIfAborted(signal);
+                }
             }
             return kept;
         }
@@ -322,7 +326,8 @@ function createEntityFieldIndex({
         return ids.filter((id) => otherSet.has(id));
     }
 
-    async function intersectZsets(zsetKeys) {
+    // `signal`: optional caller AbortSignal — only ever passed from read-only list() paths.
+    async function intersectZsets(zsetKeys, signal = null) {
         if (zsetKeys.length === 0) return [];
         const cards = await Promise.all(zsetKeys.map((k) => redis.zCard(k)));
         for (const c of cards) {
@@ -333,7 +338,8 @@ function createEntityFieldIndex({
 
         let ids = await redis.zRange(pairs[0].key, 0, -1, { REV: true });
         for (let i = 1; i < pairs.length && ids.length > 0; i++) {
-            ids = await filterIdsByZsetMembership(ids, pairs[i].key, pairs[i].card);
+            throwIfAborted(signal);
+            ids = await filterIdsByZsetMembership(ids, pairs[i].key, pairs[i].card, signal);
         }
         return ids;
     }
@@ -358,7 +364,7 @@ function createEntityFieldIndex({
     /**
      * Plan an indexed lookup for `list({ where })`.
      */
-    async function planWhereQuery({ parsedWhere, status, includeDeleted, hasExtraFilter, limit, offset }) {
+    async function planWhereQuery({ parsedWhere, status, includeDeleted, hasExtraFilter, limit, offset, signal = null }) {
         const needsStatusFilter = !includeDeleted && Boolean(status);
 
         // P0-1: Enforce status/soft-delete filter BEFORE touching any index bucket.
@@ -425,7 +431,7 @@ function createEntityFieldIndex({
 
         const ids = zsetKeys.length === 1
             ? await redis.zRange(zsetKeys[0], 0, -1, { REV: true })
-            : await intersectZsets(zsetKeys);
+            : await intersectZsets(zsetKeys, signal);
 
         if (ids.length === 0) {
             return { mode: 'empty', ids: [], total: 0, unindexedWhere: [] };

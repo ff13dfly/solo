@@ -8,6 +8,7 @@ const generator = require('../../../library/generator');
 const { createConfig } = require('../../../library/config');
 const { applySearch } = require('../../../library/search');
 const { resolvePaging } = require('../../../library/pagination');
+const { throwIfAborted } = require('../../../library/abort');
 const { createLogger } = require('../../../library/logger');
 const clock = require('../../../library/clock');
 const { keyFor, thumbKeyFor } = require('../oss/keying');
@@ -442,6 +443,8 @@ module.exports = (redisClient, config, store) => {
             }
 
             if (chunkIds.length < CHUNK) break; // exhausted the set
+            // Read-only full walk: stop once the caller is gone (ctx.signal = req.signal).
+            throwIfAborted(ctx && ctx.signal);
             const lastScore = await redisClient.zScore(globalKey, chunkIds[chunkIds.length - 1]);
             upperBound = `(${lastScore}`;
         }
