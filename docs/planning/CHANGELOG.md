@@ -11,6 +11,18 @@ SOLO 各发布版本的变更记录。**消费者升级前读这个。**
 
 > main 上已合入、尚未打 tag 的改动（下一发布点 = 从 main 打下一个 `v1.x`）。
 
+---
+
+## [v1.4.10] — 2026-12-31
+
+### 🔴 修复 `v1.4.9` P0：`fulfillment.instance.reindex` / `entity.migrateFieldIndexes()` 在真实 Redis 上 100% 抛 `INVALID_LOCK_FN`（`../feedback/done/2026-12-31-v149-withlock-arg-order-bug.md`）
+
+- **根因**：`apps/fulfillment/logic/instance-index.js` 与 `library/entity-field-index.js` 调用 `withLock(redis, key, ttlMs, fn, opts)` 时把 `ttlMs` 与 `fn` 写反；单测 fake Redis 无 `eval`，只走进程内降级分支，从未覆盖真锁路径。
+- **修复**：两处改为 `withLock(redis, key, 120000, fn, { retries: 0, autoExtend: true })`，锁争用 `LOCK_BUSY` 统一映射为 `CONFLICT (-32009)`；`library/lock.js` 的 `withLock` 新增可选 `autoExtend`（每 `ttlMs/3` 续租、unref、`finally` 清除），避免大表重建超过 120s 锁过期后放入第二个重建者；`reindex` 的 `REBUILDING` 降级标记同步按 TTL/3 续期（仍保留有限 TTL 作崩溃兜底，结束时先停续期、等待在途续期再删除），防止重建超过 300s 时读路径提前退出全量回退、读到半成品索引（`run-2` 复审 P1）。
+- **测试**：两套索引测试的 fake Redis 补上最小 Lua `eval` 垫片，现有全部 `reindex` / `migrateFieldIndexes` 用例改走真实 `withLock` 分支，并新增「释放锁 / 并发 `-32009` / 外锁不被误删 / 无 `eval` 降级」回归（旧代码复现 `INVALID_LOCK_FN` 跑红）；`lock.test.js` 新增 `autoExtend` 续租用例。
+
+下游 action：已升级到 `v1.4.9` 的项目（当前为 `finance`）升级到 `v1.4.10` 后，以 admin / `system.fulfillment` 身份重新执行一次 `fulfillment.instance.reindex {}`，以及对声明了 `indexFields` 的实体执行一次 `migrateFieldIndexes()`；其余项目直接一键升级即可。可选：业务服务的重型只读 `*.list` handler 可把 `req.signal` 透传给 `entity.list({ signal })`。
+
 ### 🟢 跨实现一致性测试矩阵（`core/agent` Provider × `storage.asset` 权限）与只读长循环的可选中止（`library/abort.js`）
 
 - **`core/agent` Provider 一致性矩阵（`api/core/agent/tests/provider-conformance.test.js`）及其跑红后的修复（`providers/{bitexing,ollama,openai,gemini}.js`、`logic/index.js`）**：
@@ -22,8 +34,6 @@ SOLO 各发布版本的变更记录。**消费者升级前读这个。**
 - **只读长循环可选中止（`api/library/abort.js`，接入 `library/{entity,entity-field-index}.js`、`apps/fulfillment/logic/{instance,instance-index}.js`、`apps/storage/{index,logic/asset}.js`）**：
   - `entity.list` / `listAll` / `multiGet({ signal })` 及 `fulfillment.instance.list`、`storage.asset.list` 关键字扫描在调用方断开（`req.signal`，Router 转发超时）后于下一个分片边界停止，返回 `-32007`（`aborted: true`），不再为无人接收的响应继续消耗 CPU 与 Redis 往返；`fulfillment` 对中止请求降为 `warn` 且不回显参数。
   - 严格 opt-in、仅限纯读：只接受真实 `AbortSignal` 实例（JSON 参数无法伪造），不从 walContext 隐式推断；`deleteMany`、`compact`（已有 `timeBudgetMs`）、`migrateFieldIndexes`、`migrateCursorIndex`、`fulfillment.instance.reindex` / `reap` 等写与维护路径保持「跑完为止」语义不变。
-
-下游 action：无（可选：业务服务的重型只读 `*.list` handler 可把 `req.signal` 透传给 `entity.list({ signal })`）。
 
 ---
 
