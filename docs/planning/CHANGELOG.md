@@ -13,6 +13,24 @@ SOLO 各发布版本的变更记录。**消费者升级前读这个。**
 
 ---
 
+## [v1.4.9] — 2026-12-31
+
+### 🟢 `fulfillment` 声明式 ZSET 二级索引与轻量投影、`library/entity` 等值二级索引（`../feedback/done/2026-12-31-fulfillment-list-index-and-projection.md`），及 `gateway` 企业微信/飞书群机器人原生适配与 `solo-webhook-bot` Skill
+
+- **`fulfillment` 声明式 ZSET 二级索引、轻量投影与 `reap` 活跃集快路径（`api/apps/fulfillment/logic/{instance-index,instance,instance-suspend,instance-peer,profile,lint}.js`、`api/apps/fulfillment/{config,index,handlers/introspection}.js`）**：
+  - `fulfillment.profile` 支持声明可选 `indexMetaFields`（≤ 8 个安全顶层标量元数据键，不纳入 `execDigest`，调整索引声明不令已审批 Profile 失效）；维护按 `createdAt` 排序的 `FULFILLMENT:IDX:{ALL,ACTIVE,PROFILE,STATE,META}` ZSET 索引，并通过 `optimisticUpdate` `onMulti` 与全部实例写入口（`create`/`advance`/`suspend`/`resume`/`update`/`peer postMetaWrites`/`prepare onError.metaKey`）在同一 Redis `MULTI` 中原子同步；`stateGuards.terminal` 变更自动标记 `ACTIVE_STALE:<pid>` 触发安全回退。
+  - `fulfillment.instance.list` 向后兼容新增 `activeOnly`、`metaFilter`（严格白名单校验，单条件省略冗余 `IDX:PROFILE` 超集交集实现真正 `O(log N + limit)`）、`includeHistory: false`（剥离 `history` 并补 `historyCount` + `lastTransitionId`）与 `metaFields` 投影白名单；`fulfillment.instance.reap` 同步切换至 `ACTIVE` ZSET 快路径。
+  - 新增 admin / `system.fulfillment` 幂等运维方法 `fulfillment.instance.reindex`（`withLock` 单飞锁 + `REBUILDING` 降级保护 + 500 键分片清理 + 并发写对账 + `GLOBAL_READY` 显式就绪标记），并在 `run-2` 深审中补齐畸形 `$owner` fail-closed 校验、批处理 pipelined `zScore` 交集与有限分页边界防护。
+- **`library/entity` 声明式等值二级索引（`api/library/{entity-field-index,entity,entity-compact,optimistic,README}.*`）**：
+  - `createEntity` 新增 opt-in `indexFields`（≤ 8 个标量/点路径字段，禁用 `sensitiveFields`），按 SHA-256 类型标签维护等值 ZSET 索引，并在 `create`/`createMany`/`update`/`delete`/`deleteMany`/`destroy`/`compact`（`slimProtected` 自动保护索引根字段）同一 `MULTI` 中原子维护；
+  - `entity.list({ where })` 与 `entity.listAll({ where })` 支持多条件等值下推（严格前置生效 `$owner` 行隔离与软删 `status` 过滤，封堵 `where.status: 'DELETED'` 绕过），并提供幂等锁控 `entity.migrateFieldIndexes()`（分片清理、并发写对账与删后重加过期 `IDX:READY` 自动清理）。
+- **企业微信（`wecom`）与飞书/Lark（`feishu`）原生群机器人适配及 `solo-webhook-bot` Skill（`api/core/gateway/logic/{webhook,webhook-wecom,webhook-feishu}.js`、`api/library/logger.js`、`.agents/skills/solo-webhook-bot/SKILL.md`）**：
+  - `gateway.webhook.send` 原生扩展 `target: 'wecom'`（支持 `text`/`markdown`/`news`/`template_card` 与 `mentioned_list`/`mentioned_mobile_list`）与 `target: 'feishu'`（支持 HMAC-SHA256 `timestamp`/`sign` body 签名与 `text`/`post`/`interactive` 卡片），同步补齐飞书 `/open-apis/bot/v2/hook/<token>` 路径段 token 脱敏与 `run-2` 安全深审清零；新增 `solo-webhook-bot` 统一接入与运维技能文档。
+
+下游 action：无。全部改动向后兼容；消费项目执行 `bash ../solo/deploy/scaffold/upgrade.sh .` 即可一键升至 `v1.4.9` 获取新版 `solo.v1.4.9.js`、`api/library/*` 与前端发布包；如需开启履约或大台账 `O(log N + limit)` 二级索引快路径，可在升级后按需为 Profile 声明 `indexMetaFields` 并执行一次 `fulfillment.instance.reindex`，或为 `createEntity` 声明 `indexFields` 并执行一次 `migrateFieldIndexes()`。
+
+---
+
 ## [v1.4.8] — 2026-12-30
 
 ### 🟢 `gateway` + `notification` 原生钉钉群机器人（加签 Webhook）与全链路凭据脱敏加固（`../feedback/done/2026-12-30-gateway-dingtalk-webhook-bot.md`），及架构收敛与模块化重构（Batches 1–3）
