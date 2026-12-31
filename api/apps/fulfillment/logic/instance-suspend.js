@@ -24,7 +24,7 @@ const {
     enforceOwnerMetaField,
 } = require('./instance-helpers');
 
-function createInstanceSuspendHandlers({ redis, config, logger, ctx, laneManager, runtime }) {
+function createInstanceSuspendHandlers({ redis, config, logger, ctx, laneManager, runtime, indexManager }) {
     const {
         PREFIX,
         INDEX,
@@ -248,7 +248,11 @@ function createInstanceSuspendHandlers({ redis, config, logger, ctx, laneManager
                 meta:           mergedMeta,
                 history:        [...current.history, entry],
             };
-        });
+        }, indexManager ? {
+            onMulti: (multi, { before, next }) => {
+                indexManager.applySyncToMulti(multi, before, next, profile);
+            },
+        } : {});
 
         if (staleSuspendDelayedMembers.length > 0 && typeof redis.zRem === 'function') {
             await redis.zRem(DELAYED_ZSET, staleSuspendDelayedMembers).catch(() => {});
@@ -570,7 +574,11 @@ function createInstanceSuspendHandlers({ redis, config, logger, ctx, laneManager
                     meta:              mergedMeta,
                     history:           [...current.history, entry],
                 };
-            });
+            }, indexManager ? {
+                onMulti: (multi, { before, next }) => {
+                    indexManager.applySyncToMulti(multi, before, next, profile);
+                },
+            } : {});
 
             if (staleAssistDelayedMembers.length > 0 && typeof redis.zRem === 'function') {
                 await redis.zRem(DELAYED_ZSET, staleAssistDelayedMembers).catch(() => {});
@@ -648,14 +656,20 @@ function createInstanceSuspendHandlers({ redis, config, logger, ctx, laneManager
     }
 
     async function reap({ profileId = null, dryRun = false, limit = config.pageSize || 100 } = {}, req) {
-        const ids = await redis.sMembers(INDEX); // SAFE: bounded — one index entry per fulfillment instance
+        const owner = resolveOwner(req);
+        if (owner && !owner.field) {
+            throw jsonrpc.FORBIDDEN('Invalid $owner row-isolation constraint');
+        }
+        const ids = indexManager
+            ? await indexManager.getActiveIdsForReap(profileId)
+            : (await redis.sMembers(INDEX) || []); // SAFE: bounded — one index entry per fulfillment instance
         if (!ids || ids.length === 0) {
             return { scanned: 0, expired: 0, reaped: [], skipped: [], dryRun: !!dryRun, _tasks: [] };
         }
 
-        const rows = await redis.mGet(ids.map((x) => `${PREFIX}${x}`));
-        let items = rows.filter(Boolean).map((r) => JSON.parse(r));
-        const owner = resolveOwner(req);
+        let items = indexManager
+            ? await indexManager.readInstancesChunked(ids)
+            : (await redis.mGet(ids.map((x) => `${PREFIX}${x}`))).filter(Boolean).map((r) => JSON.parse(r));
         if (owner && owner.field) items = items.filter((i) => matchesOwner(owner, i));
         if (profileId) items = items.filter((i) => i.profileId === profileId);
 

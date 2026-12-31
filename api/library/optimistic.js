@@ -35,6 +35,10 @@ async function optimisticUpdate(redis, key, mutate, { maxRetries = 50, onMulti =
             const pending = [];
             const shim = {
                 set: (k, v) => { pending.push(redis.set(k, v)); return shim; },
+                sAdd: (k, v) => { if (typeof redis.sAdd === 'function') pending.push(redis.sAdd(k, v)); return shim; },
+                sRem: (k, v) => { if (typeof redis.sRem === 'function') pending.push(redis.sRem(k, v)); return shim; },
+                zAdd: (k, entry) => { if (typeof redis.zAdd === 'function') pending.push(redis.zAdd(k, entry)); return shim; },
+                zRem: (k, v) => { if (typeof redis.zRem === 'function') pending.push(redis.zRem(k, v)); return shim; },
                 xAdd: (...args) => { if (typeof redis.xAdd === 'function') pending.push(redis.xAdd(...args)); return shim; },
             };
             onMulti(shim, { before, next });
@@ -105,6 +109,10 @@ async function optimisticJsonUpdate(redis, key, mutate, { maxRetries = 50, onMul
             const shim = {
                 json: { set: (k, p, v) => { pending.push(redis.json.set(k, p, v)); return shim; } },
                 set: (k, v) => { if (typeof redis.set === 'function') pending.push(redis.set(k, v)); return shim; },
+                sAdd: (k, v) => { if (typeof redis.sAdd === 'function') pending.push(redis.sAdd(k, v)); return shim; },
+                sRem: (k, v) => { if (typeof redis.sRem === 'function') pending.push(redis.sRem(k, v)); return shim; },
+                zAdd: (k, entry) => { if (typeof redis.zAdd === 'function') pending.push(redis.zAdd(k, entry)); return shim; },
+                zRem: (k, v) => { if (typeof redis.zRem === 'function') pending.push(redis.zRem(k, v)); return shim; },
                 xAdd: (...args) => { if (typeof redis.xAdd === 'function') pending.push(redis.xAdd(...args)); return shim; },
             };
             onMulti(shim, { before, next });

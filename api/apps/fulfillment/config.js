@@ -26,6 +26,7 @@ module.exports = {
     redis: {
         instancePrefix:      'FULFILLMENT:INSTANCE:',
         instanceIndex:       'FULFILLMENT:INSTANCE:INDEX',
+        indexPrefix:         'FULFILLMENT:IDX:',
         sourceIndexPrefix:   'FULFILLMENT:SOURCE:',
         callbackTokenPrefix: 'FULFILLMENT:CBTOKEN:',
         delayedQueueZset:    'FULFILLMENT:DELAYED',
@@ -59,7 +60,8 @@ module.exports = {
             methods: {
                 'fulfillment.instance.create':     ['Create a new fulfillment instance for an order'],
                 'fulfillment.instance.get':        ['Get fulfillment instance details and history'],
-                'fulfillment.instance.list':       ['List all fulfillment instances'],
+                'fulfillment.instance.list':       ['List fulfillment instances with optional secondary-index filters and lightweight projection'],
+                'fulfillment.instance.reindex':    ['Rebuild secondary ZSET indexes for existing fulfillment instances (admin/system)'],
                 'fulfillment.instance.transition': ['Trigger a state transition on a fulfillment instance'],
                 'fulfillment.instance.cancel':     ['Cancel a fulfillment instance (fires cancel_requested)'],
                 'fulfillment.instance.hold':       ['Pause a fulfillment instance (fires hold_requested)'],
@@ -99,7 +101,8 @@ module.exports = {
             methods: {
                 'fulfillment.instance.create':     ['创建新的履约实例'],
                 'fulfillment.instance.get':        ['获取履约实例详情及历史'],
-                'fulfillment.instance.list':       ['列出所有履约实例'],
+                'fulfillment.instance.list':       ['列出履约实例（支持二级索引过滤、仅查活跃单与轻量投影）'],
+                'fulfillment.instance.reindex':    ['幂等重建履约实例二级索引（管理员/系统任务）'],
                 'fulfillment.instance.transition': ['触发履约实例状态流转'],
                 'fulfillment.instance.cancel':     ['取消履约实例（触发 cancel_requested）'],
                 'fulfillment.instance.hold':       ['暂停履约实例（触发 hold_requested）'],

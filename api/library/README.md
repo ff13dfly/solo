@@ -30,6 +30,7 @@ Using a shared library in a microservices environment involves a deliberate stra
 | `cors.js` | Env-driven CORS policy | `corsOptionsFromEnv()` — open in localhost dev by default, locked down in production via `CORS_ORIGINS=none` or an origin allowlist. |
 | `crypto.js` | Hashing & signing primitives | One implementation of SHA-256 / Ed25519 helpers — no per-service crypto. |
 | `entity-compact.js` | Cold archival & hot-window slimming | Internal sub-module backing `entity.compact()` (`ttlDays` monthly JSONL cold archive + `fsyncSync`, budgeted `sScan`/keyset cursor, and two-stage CAS payload slimming). |
+| `entity-field-index.js` | Declarative equality secondary indexes | Internal sub-module backing `createEntity(..., { indexFields })` (`list({ where })` ZSET equality lookup + `migrateFieldIndexes()` backfill with SHA-256 type-tagged keys and `$owner` isolation preservation). |
 | `entity.js` | CRUD & Indexing Factory | Standardizes Redis key naming, anti-collision IDs, MULTI/EXEC, and WAL. Auto-enforces passport row isolation (`constraints.$owner`) when the service injects `requestContext(req)` — stamp on create, NOT_FOUND on cross-owner access, filtered lists. |
 | `env.js` | `.env` 文本解析（零依赖） | 给**自己读 .env 的脚本**用（运维脚本 / e2e harness）。输出与服务侧 `dotenv.parse()` **逐字节一致**（含剥引号）。带 CLI 供 shell 调用：`node api/library/env.js <file> <KEY>`。 |
 | `fieldmask.js` | Field-level visibility | Masks `sensitiveFields` consistently (orthogonal to row-level `constraints`). |
@@ -71,6 +72,7 @@ Using a shared library in a microservices environment involves a deliberate stra
 |---|---|---|
 | 按 id 的 CRUD + 索引 + MULTI/EXEC + WAL | ✅ 全包 | — |
 | 批量按 id 读（`entity.multiGet`）、全量游标遍历（`entity.listAll`）、分页、`$owner` 行隔离、敏感字段掩码 | ✅ 全包 | — |
+| 标量字段等值二级索引（`indexFields` ≤8 + `list({ where })` + `migrateFieldIndexes()`） | ✅ 声明式 opt-in | — |
 | 按业务键唯一槽位（`$owner` 隔离 + 软删悬空自愈 + 批量反查） | ❌ 不膨胀进 `entity.js` | ✅ 复用薄工具 `library/slot.js`（`createSlotIndex`） |
 | 复杂多级回退 / 枚举集合 | ❌ **无原语** | 业务层自管 |
 | 删除时清理你的键 | ❌ **无 hook，不通知** | 在你自己的 `delete` 里调 `slot.release()` |

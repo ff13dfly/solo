@@ -6,6 +6,7 @@ const logger = require('./logger');
 const { optimisticUpdate, optimisticJsonUpdate } = require('./optimistic');
 const clock = require('./clock');
 const { createEntityCompactor } = require('./entity-compact');
+const { createEntityFieldIndex } = require('./entity-field-index');
 
 const STATUS_ACTIVE = STATUS.ACTIVE;
 const STATUS_DELETED = STATUS.DELETED;
@@ -123,8 +124,9 @@ function toSortableMs(v) {
  * @param {string}  [options.ownerField=null] - Optional static $owner field name so unscoped admin updates & compact slimming protect it from WAL suppression / payload compaction.
  * @param {string[]} [options.walIgnoreFields=[]] - Declarative ephemeral/heartbeat fields (top-level or dot-path) that may change on update() without emitting a WAL row when no other field changed. System fields (id, status, createdAt), sensitiveFields, and ownerField/$owner are always protected.
  * @param {boolean} [options.autoMigrateCursor=false] - Opt-in factory-only single-flight auto-migration in list({ cursor }) for unscoped internal callers when zCard < setCard (with 60s drift cooldown). Default false keeps fail-loud contract.
+ * @param {string[]} [options.indexFields=[]] - Optional declarative scalar fields (max 8, top-level or safe dot-path) indexed in ZSETs for O(log N + limit) equality `list({ where })` queries.
  */
-module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16, softDelete = false, storageType = 'string', sensitiveFields = [], searchFields = [], clientId = false, ownable = true, ownerField = null, retention = null, walIgnoreFields = [], autoMigrateCursor = false }) => {
+module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16, softDelete = false, storageType = 'string', sensitiveFields = [], searchFields = [], clientId = false, ownable = true, ownerField = null, retention = null, walIgnoreFields = [], autoMigrateCursor = false, indexFields = [] }) => {
     if (!redis) throw new Error('[EntityFactory] Redis client is required');
     if (!serviceName || !entityName) throw new Error('[EntityFactory] serviceName and entityName are required');
 
@@ -137,7 +139,7 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
         if ((typeof id !== 'string' && typeof id !== 'number') ||
             String(id).trim() === '' ||
             String(id).includes(':') ||
-            ['INDEX', 'SEQ', 'CURSOR'].includes(String(id).toUpperCase())) {
+            ['INDEX', 'SEQ', 'CURSOR', 'IDX'].includes(String(id).toUpperCase())) {
             throw jsonrpc.INVALID_PARAM(`Invalid ${entityName} id: ${id}`);
         }
         return `${SERVICE_UPPER}:${ENTITY_UPPER}:${id}`;
@@ -227,6 +229,19 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
         }
         return out;
     };
+
+    const fieldIndex = createEntityFieldIndex({
+        redis,
+        serviceUpper: SERVICE_UPPER,
+        entityUpper: ENTITY_UPPER,
+        rawIndexFields: indexFields,
+        sensitiveFields,
+        getIndexKey,
+        getDataKey,
+        readManyData,
+        toSortableMs,
+        yieldEventLoop,
+    });
 
     // --- WAL Helpers ---
     //
@@ -509,6 +524,7 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
             // page boundary. INCR is atomic and strictly increasing, so ties are structurally
             // impossible; the one-time extra round trip only happens on create(), never on list().
             const cursorIndexKey = getCursorIndexKey();
+            const markReady = await fieldIndex.shouldMarkReadyOnEmpty();
             const seq = await redis.incr(getCursorSeqKey());
 
             if (canAtomicWal) {
@@ -519,18 +535,24 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                 else multi.set(key, JSON.stringify(data));
                 multi.sAdd(indexKey, id);
                 multi.zAdd(cursorIndexKey, { score: seq, value: id });
+                if (markReady) fieldIndex.markReadyInMulti(multi);
+                fieldIndex.addToMulti(multi, id, data);
                 walMulti(multi, 'create', key, null, data);
                 await multi.exec();
             } else if (useJson) {
                 await redis.json.set(key, '$', data);
                 await redis.sAdd(indexKey, id);
                 await redis.zAdd(cursorIndexKey, { score: seq, value: id });
+                if (markReady) await fieldIndex.markReadyDirect();
+                await fieldIndex.addDirect(id, data);
                 walFile('create', key, null, data);
             } else {
                 const multi = redis.multi();
                 multi.set(key, JSON.stringify(data));
                 multi.sAdd(indexKey, id);
                 multi.zAdd(cursorIndexKey, { score: seq, value: id });
+                if (markReady) fieldIndex.markReadyInMulti(multi);
+                fieldIndex.addToMulti(multi, id, data);
                 await multi.exec();
                 walFile('create', key, null, data);
             }
@@ -577,6 +599,7 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
             const indexKey = getIndexKey();
             const cursorIndexKey = getCursorIndexKey();
             const owner = ownerScope();
+            const markReadyOnFirstChunk = await fieldIndex.shouldMarkReadyOnEmpty();
             const items = [];
 
             for (let start = 0; start < rows.length; start += chunkSize) {
@@ -590,6 +613,7 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
 
                 const now = clock.now();
                 const multi = redis.multi();
+                if (start === 0 && markReadyOnFirstChunk) fieldIndex.markReadyInMulti(multi);
                 const batch = [];
                 for (let i = 0; i < slice.length; i++) {
                     const params = slice[i];
@@ -609,6 +633,7 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                     else multi.set(key, JSON.stringify(data));
                     multi.sAdd(indexKey, id);
                     multi.zAdd(cursorIndexKey, { score: firstSeq + i, value: id });
+                    fieldIndex.addToMulti(multi, id, data);
                     if (canAtomicWal) walMulti(multi, 'create', key, null, data);
                     batch.push(data);
                 }
@@ -660,27 +685,30 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
 
             if (useJson) {
                 // RedisJSON 存储:读改写本身仍非原子(并发 update 可互相覆盖,已知缺口 §8.2,
-                // 目前无并发 patch 热点);但【写 + 账本】已绑进同一个 MULTI。
+                // 目前无并发 patch 热点);但【写 + 索引 + 账本】已绑进同一个 MULTI。
                 const existing = await this.get({ id });
                 const updated = { ...existing, ...updates, updatedAt: clock.now() };
                 const skipWal = shouldSkipUpdateWal(existing, updated, _owner ? _owner.field : null);
                 if (canAtomicWal) {
                     const multi = redis.multi();
                     multi.json.set(key, '$', updated);
+                    fieldIndex.updateInMulti(multi, id, existing, updated);
                     if (!skipWal) walMulti(multi, 'update', key, existing, updated);
                     await multi.exec();
                 } else {
                     await writeData(key, updated);
+                    await fieldIndex.updateDirect(id, existing, updated);
                     if (!skipWal) walFile('update', key, existing, updated);
                 }
                 return updated;
             }
 
             // string 存储:原子乐观 CAS(WATCH/MULTI),并发 update 不丢更新。
-            // 账本 xAdd 经 onMulti 进同一个事务:CAS 重试时每轮用该轮真实 before/after 重建,
-            // 只随最终成功的 EXEC 落地 → 账本链(本条 before === 上条 after)严格成立。
+            // 账本 xAdd 与二级索引更新经 onMulti 进同一个事务:CAS 重试时每轮用该轮真实 before/after 重建,
+            // 只随最终成功的 EXEC 落地 → 账本链(本条 before === 上条 after)与索引严格一致。
             let before = null;
             const ownerField = _owner ? _owner.field : null;
+            const needOnMulti = canAtomicWal || fieldIndex.enabled;
             const updated = await optimisticUpdate(redis, key, (existing) => {
                 assertOwned(existing);
                 before = existing;
@@ -690,10 +718,11 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                     ...(_owner ? { [_owner.field]: existing[_owner.field] } : {}),
                     updatedAt: clock.now()
                 };
-            }, canAtomicWal
+            }, needOnMulti
                 ? {
                     onMulti: (multi, { before: b, next }) => {
-                        if (!shouldSkipUpdateWal(b, next, ownerField)) {
+                        if (fieldIndex.enabled) fieldIndex.updateInMulti(multi, id, b, next);
+                        if (canAtomicWal && !shouldSkipUpdateWal(b, next, ownerField)) {
                             walMulti(multi, 'update', key, b, next);
                         }
                     }
@@ -736,6 +765,7 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                 multi.del(key);
                 multi.sRem(indexKey, id);
                 multi.zRem(cursorIndexKey, id);
+                fieldIndex.removeFromMulti(multi, id, existing);
                 walMulti(multi, 'delete', key, existing, null);
                 await multi.exec();
             } else {
@@ -743,11 +773,13 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                     await redis.del(key);
                     await redis.sRem(indexKey, id);
                     await redis.zRem(cursorIndexKey, id);
+                    await fieldIndex.removeDirect(id, existing);
                 } else {
                     const multi = redis.multi();
                     multi.del(key);
                     multi.sRem(indexKey, id);
                     multi.zRem(cursorIndexKey, id);
+                    fieldIndex.removeFromMulti(multi, id, existing);
                     await multi.exec();
                 }
                 walFile('delete', key, existing, null);
@@ -812,13 +844,15 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                         const after = { ...before, status: STATUS_DELETED, updatedAt: now };
                         if (useJson) multi.json.set(key, '$', after);
                         else multi.set(key, JSON.stringify(after));
+                        fieldIndex.updateInMulti(multi, id, before, after);
                         if (canAtomicWal) walMulti(multi, 'update', key, before, after);
                         else pendingWal.push(['update', key, before, after]);
                     } else {
-                        // Hard delete drops the id from BOTH indexes, mirroring delete().
+                        // Hard delete drops the id from ALL indexes, mirroring delete().
                         multi.del(key);
                         multi.sRem(indexKey, id);
                         multi.zRem(cursorIndexKey, id);
+                        fieldIndex.removeFromMulti(multi, id, before);
                         if (canAtomicWal) walMulti(multi, 'delete', key, before, null);
                         else pendingWal.push(['delete', key, before, null]);
                     }
@@ -885,9 +919,12 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
          *                                 an error (reports, finance). Default: return the page
          *                                 with `truncated: true` (see multiGet).
          */
-        async list({ status = STATUS_ACTIVE, limit = 50, offset = 0, includeDeleted = false, batchSize, filter, keyword, cursor, onTruncate } = {}) {
-            // 行隔离在最外层合入：keyword 分支往下复合的是 finalFilter（而不是原始 filter），
+        async list({ status = STATUS_ACTIVE, limit = 50, offset = 0, includeDeleted = false, batchSize, filter, keyword, where, cursor, onTruncate } = {}) {
+            const parsedWhere = fieldIndex.validateWhere(where);
+
+            // 行隔离在最外层合入：keyword / where 分支往下复合的是 finalFilter（而不是原始 filter），
             // owner 谓词才不会在那个分支被覆盖丢掉。
+            const scopedOwner = ownerScope();
             let finalFilter = ownerFilter(filter);
 
             // Auto-construct keyword filter if searchFields are configured
@@ -907,7 +944,78 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
             // cursor === undefined (key not sent at all) → every existing caller, unchanged.
             // cursor === null / a string → explicit opt-in to the bounded ZRANGE path below.
             if (cursor !== undefined) {
-                return this._listByCursor({ cursor, limit, status, includeDeleted, filter: finalFilter });
+                const wherePred = fieldIndex.buildWherePredicate(parsedWhere);
+                const cursorFilter = wherePred
+                    ? (finalFilter ? (item) => finalFilter(item) && wherePred(item) : wherePred)
+                    : finalFilter;
+                return this._listByCursor({ cursor, limit, status, includeDeleted, filter: cursorFilter });
+            }
+
+            // Parse batchSize once upfront so `where` and legacy branches share identical semantics
+            const parsedBatch = (typeof batchSize === 'number' || (typeof batchSize === 'string' && batchSize.trim() !== ''))
+                ? Math.floor(Number(batchSize))
+                : NaN;
+            const hasValidBatch = Number.isFinite(parsedBatch) && parsedBatch >= 1;
+
+            // Equality secondary index fast path for `list({ where })`
+            if (parsedWhere && parsedWhere.length > 0) {
+                const hasExtraFilter = Boolean(scopedOwner || filter || (keyword && searchFields && searchFields.length > 0) || hasValidBatch);
+                const plan = await fieldIndex.planWhereQuery({
+                    parsedWhere,
+                    status,
+                    includeDeleted,
+                    hasExtraFilter,
+                    limit,
+                    offset,
+                });
+
+                if (plan.mode === 'empty') {
+                    return { items: [], total: 0, truncated: false };
+                }
+                if (plan.mode === 'direct_paged') {
+                    const rawItems = await readManyData(plan.ids.map(getDataKey));
+                    const items = rawItems.filter(Boolean);
+                    const truncated = items.length < plan.total;
+                    if (truncated && onTruncate === 'throw') {
+                        throw jsonrpc.INVALID_PARAMS(
+                            `list truncated: ${plan.total} matched, only ${items.length} returned ` +
+                            `(offset=${offset || 0}, limit=${limit}). Page through, or use listAll() for the full set.`
+                        );
+                    }
+                    return { items, total: plan.total, truncated };
+                }
+                if (plan.mode === 'candidate_ids') {
+                    const unindexedPred = fieldIndex.buildWherePredicate(plan.unindexedWhere);
+                    const combinedFilter = unindexedPred
+                        ? (finalFilter ? (item) => finalFilter(item) && unindexedPred(item) : unindexedPred)
+                        : finalFilter;
+                    if (!hasValidBatch) {
+                        return this.multiGet({ ids: plan.ids, status, limit, offset, includeDeleted, filter: combinedFilter, onTruncate });
+                    }
+                    // Preserve batchSize's "return all matches" contract while still using narrowed candidate IDs
+                    const step = Math.min(parsedBatch, DEFAULT_READ_CHUNK_SIZE);
+                    const matched = [];
+                    for (let i = 0; i < plan.ids.length; i += step) {
+                        const chunk = plan.ids.slice(i, i + step);
+                        const results = await readChunkData(chunk.map(getDataKey));
+                        for (const item of results) {
+                            if (!item) continue;
+                            if (!includeDeleted && status && item.status !== status) continue;
+                            if (combinedFilter && !combinedFilter(item)) continue;
+                            matched.push(item);
+                        }
+                        if (i + step < plan.ids.length) await yieldEventLoop();
+                    }
+                    matched.sort((a, b) => toSortableMs(b.createdAt) - toSortableMs(a.createdAt));
+                    return { items: matched, total: matched.length, truncated: false };
+                }
+
+                // Fallback (pre-migration or unindexed where fields): apply where in-memory
+                const wherePred = fieldIndex.buildWherePredicate(parsedWhere);
+                if (wherePred) {
+                    const base = finalFilter;
+                    finalFilter = base ? (item) => base(item) && wherePred(item) : wherePred;
+                }
             }
 
             const indexKey = getIndexKey();
@@ -932,10 +1040,7 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
             }
 
             // Batched path: only when caller explicitly supplies a valid positive integer batchSize
-            const parsedBatch = (typeof batchSize === 'number' || (typeof batchSize === 'string' && batchSize.trim() !== ''))
-                ? Math.floor(Number(batchSize))
-                : NaN;
-            if (Number.isFinite(parsedBatch) && parsedBatch >= 1) {
+            if (hasValidBatch) {
                 const step = Math.min(parsedBatch, DEFAULT_READ_CHUNK_SIZE);
                 const matched = [];
                 for (let i = 0; i < ids.length; i += step) {
@@ -975,12 +1080,12 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
          *      (Upstreamed from finance's insight listAll wrapper.)
          * @returns {Promise<{items: Array, total: number, truncated: false}>} newest-first.
          */
-        async listAll({ status = STATUS_ACTIVE, includeDeleted = false, filter, keyword, pageSize = 1000 } = {}) {
+        async listAll({ status = STATUS_ACTIVE, includeDeleted = false, filter, keyword, where, pageSize = 1000 } = {}) {
             const walk = async () => {
                 const out = [];
                 let cursor = null;
                 do {
-                    const { items, nextCursor } = await this.list({ cursor, limit: pageSize, status, includeDeleted, filter, keyword });
+                    const { items, nextCursor } = await this.list({ cursor, limit: pageSize, status, includeDeleted, filter, keyword, where });
                     out.push(...items);
                     cursor = nextCursor;
                 } while (cursor !== null);
@@ -1230,6 +1335,13 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
             return { migrated: ranked.length };
         },
 
+        async migrateFieldIndexes(opts = {}) {
+            if (ownerScope()) {
+                throw jsonrpc.FORBIDDEN('migrateFieldIndexes() is a maintenance operation and cannot be invoked by row-scoped ($owner) callers');
+            }
+            return fieldIndex.migrateFieldIndexes(opts);
+        },
+
         /**
          * Check if an entity can be permanently destroyed.
          * @on_demand These are utility methods for physical data purging.
@@ -1274,6 +1386,7 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                 multi.del(key);
                 multi.sRem(indexKey, id);
                 multi.zRem(cursorIndexKey, id);
+                fieldIndex.removeFromMulti(multi, id, existing);
                 walMulti(multi, 'destroy', key, existing, null);
                 await multi.exec();
             } else {
@@ -1281,11 +1394,13 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
                     await redis.del(key);
                     await redis.sRem(indexKey, id);
                     await redis.zRem(cursorIndexKey, id);
+                    await fieldIndex.removeDirect(id, existing);
                 } else {
                     const multi = redis.multi();
                     multi.del(key);
                     multi.sRem(indexKey, id);
                     multi.zRem(cursorIndexKey, id);
+                    fieldIndex.removeFromMulti(multi, id, existing);
                     await multi.exec();
                 }
                 walFile('destroy', key, existing, null);
@@ -1314,6 +1429,7 @@ module.exports = (redis, { serviceName, entityName, idPrefix = '', idLength = 16
             isPlainObject,
             canonicalDeepEqual,
             yieldEventLoop,
+            fieldIndex,
         }),
     };
 };

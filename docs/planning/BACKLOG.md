@@ -187,6 +187,7 @@ authority 的"真问题"：**身份与最小权限没落到每个 agent**。
 - **`library/vector.js`** —— 纯占位：四个方法只 `console.log` 返回假数据、**零生产引用**，其测试自标 100% 覆盖为 vacuous（`vector.test.js` STUB NOTICE）。文件已加显式 STUB 横幅。真要做语义记忆时再实现（需 embedding provider + 向量库）。→ v2 / 待真实消费者。
 - **`apps/planner` `todo.analyze` / `todo.schedule`** —— Phase-2 桩，返回写死 `PENDING`（`introspection.js` 已标 `STUB_RETURN`）。→ Phase 2。
 - **agent provider 局部覆盖** —— `openai` / `bitexing` 的 `focus`/`identifyPurpose*` 选中即 throw "not implemented"；`gemini.focus` 是未完成桩。诚实抛错（非静默），按需补齐。→ v2 / 按需。
+- **百万级只读分析宽表与多年历史归档冷热分层（Redis 热态 + SQL 分析归档层）** —— 来自 `docs/feedback/done/2026-12-31-fulfillment-list-index-and-projection.md`（生产已出现 80 万 Key / 412 MB 只读分析宽表）。当前 P0/P1 已落地 `fulfillment` 二级索引与 `library/entity` 等值二级索引（`indexFields` + `list({ where })`）；更长期的 OLAP 分析与跨年归档查询边界待 v2 评估官方 SQL 存储原语，避免下游私建平行数据库。→ v2 / 中长期路线。
 
 ---
 

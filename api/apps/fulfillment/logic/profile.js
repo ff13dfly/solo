@@ -6,6 +6,7 @@ const clock = require('../../../library/clock');
 const jsonrpc = require('../handlers/jsonrpc');
 const { buildMethodIndex, lintProfile, normalizeIdPrefix } = require('./lint');
 const { generateProfile } = require('./generate');
+const { validateIndexMetaFields, normalizeIndexMetaFields } = require('./instance-index');
 const fulfillmentIntrospection = require('../handlers/introspection');
 const { createLogger } = require('../../../library/logger');
 
@@ -125,7 +126,7 @@ function assertStructuralProfileLint(candidate) {
  *      profile, lint.js gates it, errors are fed back for a bounded repair loop, and a
  *      validated CANDIDATE is returned for human review — it does NOT auto-create.
  */
-module.exports = (redis, config, relay) => {
+module.exports = (redis, config, relay, { onIndexMetaFieldsChanged = null } = {}) => {
     /**
      * Read the Router's `_tasks` egress whitelist for lint rule 7 (read-only, best-effort).
      *
@@ -238,7 +239,16 @@ module.exports = (redis, config, relay) => {
             } else if (clean.idPrefix !== undefined) {
                 clean.idPrefix = normalizeIdPrefix(clean.idPrefix);
             }
-            return factory.create(clean);
+            if (clean.indexMetaFields === null) {
+                delete clean.indexMetaFields;
+            } else if (clean.indexMetaFields !== undefined) {
+                clean.indexMetaFields = normalizeIndexMetaFields(clean.indexMetaFields);
+            }
+            const created = await factory.create(clean);
+            if (typeof onIndexMetaFieldsChanged === 'function') {
+                await onIndexMetaFieldsChanged(created.id, created.indexMetaFields || [], { isCreate: true }).catch(() => {});
+            }
+            return created;
         },
         get:     (params) => factory.get(params),
         list:    (params) => factory.list(params),
@@ -262,7 +272,39 @@ module.exports = (redis, config, relay) => {
                 }
                 clean.idPrefix = normPfx;
             }
+            if (Object.prototype.hasOwnProperty.call(clean, 'indexMetaFields')) {
+                if (clean.indexMetaFields === null) {
+                    clean.indexMetaFields = [];
+                } else {
+                    const idxErrors = validateIndexMetaFields(clean.indexMetaFields, clean.id);
+                    if (idxErrors.length > 0) {
+                        throw jsonrpc.INVALID_PARAM(`Invalid indexMetaFields: ${idxErrors.join('; ')}`);
+                    }
+                    clean.indexMetaFields = normalizeIndexMetaFields(clean.indexMetaFields);
+                }
+            }
+            const extractTerminalStates = (sg) => {
+                if (!sg || typeof sg !== 'object') return [];
+                return Object.entries(sg)
+                    .filter(([, spec]) => spec && spec.terminal === true)
+                    .map(([st]) => st)
+                    .sort();
+            };
             const existing = await factory.get({ id: clean.id });
+            const indexFieldsChanged = ('indexMetaFields' in clean)
+                && canonical(clean.indexMetaFields) !== canonical(existing.indexMetaFields || []);
+            const terminalStatesChanged = ('stateGuards' in clean)
+                && canonical(extractTerminalStates(clean.stateGuards)) !== canonical(extractTerminalStates(existing.stateGuards));
+            const notifyIndexChange = async (res) => {
+                if ((indexFieldsChanged || terminalStatesChanged) && typeof onIndexMetaFieldsChanged === 'function') {
+                    await onIndexMetaFieldsChanged(
+                        clean.id,
+                        indexFieldsChanged ? (res.indexMetaFields || []) : undefined,
+                        { isCreate: false, terminalStatesChanged }
+                    ).catch(() => {});
+                }
+                return res;
+            };
             const execChanged =
                 ('transitions'  in clean && (clean.transitions === null || canonical(clean.transitions)  !== canonical(existing.transitions)))  ||
                 ('meta_fields'  in clean && (clean.meta_fields === null || canonical(clean.meta_fields)  !== canonical(existing.meta_fields)))  ||
@@ -272,9 +314,9 @@ module.exports = (redis, config, relay) => {
                 ('assistPolicy' in clean && canonical(clean.assistPolicy) !== canonical(existing.assistPolicy));
             if (!existing.reviewState) {
                 if (execChanged) assertStructuralProfileLint({ ...existing, ...clean });
-                return factory.update(clean);
+                return notifyIndexChange(await factory.update(clean));
             }
-            if (!execChanged) return factory.update(clean);   // metadata-only edit — no re-review
+            if (!execChanged) return notifyIndexChange(await factory.update(clean));   // metadata-only edit — no re-review
             const lintReport = lintProfile({ ...existing, ...clean }, await resolveMethodIndex(), await lintOptions());
             if (lintReport.errors.length) {
                 throw jsonrpc.INVALID_PARAM(`Profile edit failed lint (executable fields are re-checked on edit): ${lintReport.errors.join('; ')}`);
@@ -284,7 +326,7 @@ module.exports = (redis, config, relay) => {
                 ...(existing.submittedBy ? [existing.submittedBy] : []),
                 ...(req && req.user ? [req.user] : []),
             ]));
-            return factory.update({
+            return notifyIndexChange(await factory.update({
                 ...clean,
                 reviewState: REVIEW.PENDING,
                 approvals: [],
@@ -293,7 +335,7 @@ module.exports = (redis, config, relay) => {
                 submittedBy: (req && req.user) || existing.submittedBy || null,
                 submittedAt: clock.now(),
                 contributors: nextContributors,
-            });
+            }));
         },
 
         delete:  (params) => factory.delete(params),
@@ -376,6 +418,11 @@ module.exports = (redis, config, relay) => {
             } else if (profile.idPrefix !== undefined) {
                 profile.idPrefix = normalizeIdPrefix(profile.idPrefix);
             }
+            if (profile.indexMetaFields === null) {
+                delete profile.indexMetaFields;
+            } else if (profile.indexMetaFields !== undefined) {
+                profile.indexMetaFields = normalizeIndexMetaFields(profile.indexMetaFields);
+            }
             let created;
             try {
                 created = await factory.create({
@@ -401,6 +448,9 @@ module.exports = (redis, config, relay) => {
                     );
                 }
                 throw e;
+            }
+            if (typeof onIndexMetaFieldsChanged === 'function') {
+                await onIndexMetaFieldsChanged(created.id, created.indexMetaFields || [], { isCreate: true }).catch(() => {});
             }
             return { ok: true, id: created.id, reviewState: REVIEW.PENDING, lintReport };
         },

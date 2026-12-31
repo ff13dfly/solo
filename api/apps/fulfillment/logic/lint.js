@@ -25,6 +25,7 @@ const {
     lintConcurrencyAndAssist,
     lintStateCaseDrift,
 } = require('./lint-policies');
+const { validateIndexMetaFields } = require('./instance-index');
 
 /**
  * Lint one fulfillment profile against a method index.
@@ -46,6 +47,9 @@ function lintProfile(profile, methodIndex = {}, options = {}) {
         if (!normalizeIdPrefix(profile.idPrefix)) {
             errors.push(`${pname}: idPrefix '${String(profile.idPrefix)}' is invalid — must be 'FL', a 2-6 char uppercase alphanumeric code (e.g. 'INV'), or 'FL-<CODE>'`);
         }
+    }
+    if (profile && profile.indexMetaFields !== undefined && profile.indexMetaFields !== null) {
+        errors.push(...validateIndexMetaFields(profile.indexMetaFields, pname));
     }
 
     const metaFields = Array.isArray(profile && profile.meta_fields) ? profile.meta_fields : [];

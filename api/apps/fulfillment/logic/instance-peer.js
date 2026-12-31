@@ -141,7 +141,7 @@ function isAmbiguousPeerDispatchError(err) {
     ].some((pat) => codeStr.includes(pat) || msgStr.includes(pat));
 }
 
-function createInstancePeerHandlers({ redis, config, logger, ctx, runtime }) {
+function createInstancePeerHandlers({ redis, config, logger, ctx, runtime, indexManager }) {
     const {
         CBTOKEN_PREF,
         withInstanceLock,
@@ -339,6 +339,10 @@ function createInstancePeerHandlers({ redis, config, logger, ctx, runtime }) {
             let errTransitionParams = null;
             await withInstanceLock(key, async () => {
                 if (revokedTokenIds.size > 0 || ambiguousTokenIds.size > 0 || Object.keys(postMetaWrites).length > 0) {
+                    const hasMetaWrites = Object.keys(postMetaWrites).length > 0;
+                    const peerProfile = (indexManager && hasMetaWrites && baseInstance && baseInstance.profileId)
+                        ? await loadProfile(baseInstance.profileId).catch(() => null)
+                        : null;
                     const updated = await optimisticUpdate(redis, key, (cur) => {
                         const curTid = Array.isArray(cur.history) ? cur.history.at(-1)?.transition_id : null;
                         const nextMeta = curTid === transitionId
@@ -351,7 +355,11 @@ function createInstancePeerHandlers({ redis, config, logger, ctx, runtime }) {
                                 .filter((cb) => cb && !revokedTokenIds.has(cb.tokenId))
                                 .map((cb) => (ambiguousTokenIds.has(cb.tokenId) ? { ...cb, dispatchAmbiguous: true } : cb)),
                         };
-                    });
+                    }, (indexManager && hasMetaWrites) ? {
+                        onMulti: (multi, { before, next }) => {
+                            indexManager.applySyncToMulti(multi, before, next, peerProfile);
+                        },
+                    } : {});
                     if (updated) finalInstance = updated;
                 } else {
                     const latestRaw = await redis.get(key);

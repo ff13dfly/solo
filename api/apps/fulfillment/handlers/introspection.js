@@ -79,8 +79,9 @@ const PROFILE_RETURN = [
     { name: 'stateTtls',    type: 'object' },                   // optional per-state timeout map { STATE: { ttlMs, event, reason? } }
     { name: 'stateGuards',  type: 'object' },                   // optional v1.8 executable state guards { STATE: { terminal?, nonRepeatable? } }
     { name: 'concurrency',  type: 'object' },                   // optional v1.8 activeKey + cross-profile shared resource lane
-    { name: 'assistPolicy', type: 'object' },                   // optional v1.8 deterministic suspension triage & bounded auto-resume
-    { name: 'state_meta',   type: 'object' },                   // optional UI-only presentation metadata (label/group/terminal; excluded from execDigest)
+    { name: 'assistPolicy',    type: 'object' },                   // optional v1.8 deterministic suspension triage & bounded auto-resume
+    { name: 'indexMetaFields', type: 'array'  },                   // optional declarative scalar meta keys indexed for O(log N + limit) list queries (excluded from execDigest)
+    { name: 'state_meta',      type: 'object' },                   // optional UI-only presentation metadata (label/group/terminal; excluded from execDigest)
     { name: 'createdAt',    type: 'number' },
     { name: 'updatedAt',    type: 'number' },
 ];
@@ -121,13 +122,34 @@ const methods = [
             { name: 'sourceId',           type: 'string',  required: false, maxLength: 64, pattern: 'id', description: 'Filter by source order ID (exact match) — useful for status lookups or client-side probes when not passing idempotent:true to instance.create' },
             { name: 'profileId',          type: 'string',  required: false, maxLength: 64, pattern: 'id', description: 'Filter by fulfillment profile ID' },
             { name: 'stateChangedBefore', type: 'number',  required: false, description: 'Filter instances whose stateChangedAt <= this epoch ms timestamp (for external sentinel stale/timeout sweeps)' },
-            { name: 'limit',              type: 'number',  required: false, description: 'Page size' },
+            { name: 'activeOnly',         type: 'boolean', required: false, description: 'When true, returns only non-terminal instances using the ACTIVE ZSET fast path' },
+            { name: 'metaFilter',         type: 'object',  required: false, description: 'Scalar equality filter on meta keys declared in profile.indexMetaFields (requires profileId; uses ZSET secondary index)' },
+            { name: 'includeHistory',     type: 'boolean', required: false, description: 'When false, omits full history array from each item and attaches historyCount + lastTransitionId (default true)' },
+            { name: 'metaFields',         type: 'array',   required: false, description: 'Optional projection whitelist of meta keys to return in each item (reduces payload size for list views)' },
+            { name: 'limit',              type: 'number',  required: false, description: 'Page size (default 50, max 1000)' },
             { name: 'offset',             type: 'number',  required: false, description: 'Page offset' }
         ],
-        description: 'List all fulfillment instances',
+        description: 'List fulfillment instances (supports secondary index filters, activeOnly, and lightweight projection)',
         returns_schema: LIST_RETURN,     // { items: instance[], total } — items always [] on empty
         ai: true,
         public: false   // narrowed: business-instance reads require a session
+    },
+    {
+        name: 'fulfillment.instance.reindex',
+        params: [
+            { name: 'profileId', type: 'string', required: false, maxLength: 64, pattern: 'id', description: 'Optional profile ID to reindex (omit to rebuild all profiles)' },
+            { name: 'chunkSize', type: 'number', required: false, description: 'Batch chunk size (default 500, max 2000)' }
+        ],
+        description: 'Admin/system maintenance: idempotently rebuild secondary ZSET indexes (ALL/ACTIVE/PROFILE/STATE/META) for existing fulfillment instances',
+        returns_schema: [
+            { name: 'scanned',     type: 'number', required: true },
+            { name: 'indexed',     type: 'number', required: true },
+            { name: 'skipped',     type: 'number', required: true },
+            { name: 'activeCount', type: 'number', required: true },
+            { name: 'profiles',    type: 'array',  required: true },
+            { name: 'durationMs',  type: 'number', required: true },
+        ],
+        ai: false
     },
     {
         name: 'fulfillment.instance.transition',
@@ -307,8 +329,9 @@ const methods = [
             { name: 'stateTtls',    type: 'object', required: false, description: 'Optional per-state TTL map { STATE: { ttlMs, event, reason? } } swept by instance.reap' },
             { name: 'stateGuards',  type: 'object', required: false, description: 'Optional v1.8 executable state guards { STATE: { terminal?, nonRepeatable? } }' },
             { name: 'concurrency',  type: 'object', required: false, description: 'Optional v1.8 activeKey + cross-profile shared resource lane configuration' },
-            { name: 'assistPolicy', type: 'object', required: false, description: 'Optional v1.8 deterministic suspension triage & bounded auto-resume rules' },
-            { name: 'state_meta',   type: 'object', required: false, description: 'Optional UI-only presentation metadata (label/group/terminal; excluded from execDigest)' }
+            { name: 'assistPolicy',    type: 'object', required: false, description: 'Optional v1.8 deterministic suspension triage & bounded auto-resume rules' },
+            { name: 'indexMetaFields', type: 'array',  required: false, description: 'Optional list (max 8) of scalar meta keys to maintain ZSET secondary indexes for fast metaFilter queries (excluded from execDigest)' },
+            { name: 'state_meta',      type: 'object', required: false, description: 'Optional UI-only presentation metadata (label/group/terminal; excluded from execDigest)' }
         ],
         description: 'Create a fulfillment profile (state machine configuration)',
         returns_schema: PROFILE_RETURN,   // entity.create() → { status, ...params, id, createdAt, updatedAt }
@@ -341,8 +364,9 @@ const methods = [
             { name: 'stateTtls',    type: 'object', required: false, description: 'Optional per-state TTL map { STATE: { ttlMs, event, reason? } }' },
             { name: 'stateGuards',  type: 'object', required: false, description: 'Optional v1.8 executable state guards { STATE: { terminal?, nonRepeatable? } }' },
             { name: 'concurrency',  type: 'object', required: false, description: 'Optional v1.8 activeKey + cross-profile shared resource lane configuration' },
-            { name: 'assistPolicy', type: 'object', required: false, description: 'Optional v1.8 deterministic suspension triage & bounded auto-resume rules' },
-            { name: 'state_meta',   type: 'object', required: false, description: 'Optional UI-only presentation metadata (label/group/terminal; excluded from execDigest)' }
+            { name: 'assistPolicy',    type: 'object', required: false, description: 'Optional v1.8 deterministic suspension triage & bounded auto-resume rules' },
+            { name: 'indexMetaFields', type: 'array',  required: false, description: 'Optional list (max 8) of scalar meta keys to maintain ZSET secondary indexes for fast metaFilter queries (excluded from execDigest)' },
+            { name: 'state_meta',      type: 'object', required: false, description: 'Optional UI-only presentation metadata (label/group/terminal; excluded from execDigest)' }
         ],
         description: 'Update a fulfillment profile',
         returns_schema: PROFILE_RETURN,   // entity.update() → merged record + updatedAt
@@ -409,8 +433,9 @@ const methods = [
             { name: 'stateTtls',      type: 'object',  required: false, description: 'Optional per-state TTL map { STATE: { ttlMs, event, reason? } }' },
             { name: 'stateGuards',    type: 'object',  required: false, description: 'Optional v1.8 executable state guards { STATE: { terminal?, nonRepeatable? } }' },
             { name: 'concurrency',    type: 'object',  required: false, description: 'Optional v1.8 activeKey + cross-profile shared resource lane configuration' },
-            { name: 'assistPolicy',   type: 'object',  required: false, description: 'Optional v1.8 deterministic suspension triage & bounded auto-resume rules' },
-            { name: 'state_meta',     type: 'object',  required: false, description: 'Optional UI-only presentation metadata (label/group/terminal; excluded from execDigest)' },
+            { name: 'assistPolicy',    type: 'object',  required: false, description: 'Optional v1.8 deterministic suspension triage & bounded auto-resume rules' },
+            { name: 'indexMetaFields', type: 'array',   required: false, description: 'Optional list (max 8) of scalar meta keys to maintain ZSET secondary indexes for fast metaFilter queries (excluded from execDigest)' },
+            { name: 'state_meta',      type: 'object',  required: false, description: 'Optional UI-only presentation metadata (label/group/terminal; excluded from execDigest)' },
             { name: 'allowedActions', type: 'array',   required: false, description: 'Optional action allow-list (policy/footprint pre-check)' },
             { name: 'enroll',         type: 'boolean', required: false, description: 'Admin only: move the EXISTING trusted profile {id} into the review lane (re-lints it; its instances freeze until approved) instead of creating a new one' }
         ],

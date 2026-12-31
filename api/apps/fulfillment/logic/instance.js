@@ -42,6 +42,12 @@ const {
 const { createInstancePeerHandlers } = require('./instance-peer');
 const { createInstanceSuspendHandlers } = require('./instance-suspend');
 const { createInstanceDelayedHandlers } = require('./instance-delayed');
+const {
+    createInstanceIndexManager,
+    validateMetaFilter,
+    validateProjectionMetaFields,
+    projectInstance,
+} = require('./instance-index');
 
 const logger = createLogger('fulfillment:instance');
 
@@ -70,10 +76,11 @@ module.exports = (redis, config, relay = null) => {
 
     let barrierLogic = null;
     const laneManager = createLaneManager({ redis, config, loadProfile, logger });
+    const indexManager = createInstanceIndexManager({ redis, config, loadProfile, logger });
     const runtime = {};
 
-    const peerHandlers = createInstancePeerHandlers({ redis, config, logger, ctx, runtime });
-    const suspendHandlers = createInstanceSuspendHandlers({ redis, config, logger, ctx, laneManager, runtime });
+    const peerHandlers = createInstancePeerHandlers({ redis, config, logger, ctx, runtime, indexManager });
+    const suspendHandlers = createInstanceSuspendHandlers({ redis, config, logger, ctx, laneManager, runtime, indexManager });
     const delayedHandlers = createInstanceDelayedHandlers({ redis, logger, ctx, laneManager, runtime });
 
     async function executeBarrierCheckins(id, key, baseInstance, checkinSpecs, transitionId, req) {
@@ -421,6 +428,10 @@ module.exports = (redis, config, relay = null) => {
                             ...cur,
                             meta: enforceOwnerMetaField({ ...(cur.meta || {}), ...errMetaPatch }, preCheck.instOwner, cur),
                         };
+                    }, {
+                        onMulti: (multi, { before, next }) => {
+                            indexManager.applySyncToMulti(multi, before, next, profile);
+                        },
                     });
                 }
                 throw jsonrpc.INVALID_PARAM(
@@ -500,7 +511,7 @@ module.exports = (redis, config, relay = null) => {
 
         let instance;
         try {
-            // Step 9 — Atomic CAS Commit (`FULFILLMENT:INSTANCE:<id>`)
+            // Step 9 — Atomic CAS Commit (`FULFILLMENT:INSTANCE:<id>` + secondary indexes in one MULTI)
             instance = await optimisticUpdate(redis, key, (current) => {
                 issuedPeerTokens = [];
                 immediateTasks = [];
@@ -742,6 +753,10 @@ module.exports = (redis, config, relay = null) => {
                 next.history.push(entry);
 
                 return next;
+            }, {
+                onMulti: (multi, { before, next }) => {
+                    indexManager.applySyncToMulti(multi, before, next, profile);
+                },
             });
         } catch (casErr) {
             if (laneOutcome && laneOutcome.spec && laneOutcome.decision && !laneOutcome.decision.continued) {
@@ -996,7 +1011,7 @@ module.exports = (redis, config, relay = null) => {
                     }
                 }
 
-                await redis.sAdd(INDEX, instanceId);
+                await indexManager.indexCreatedInstance(instance, profile);
                 if (!idempotent) {
                     await redis.set(srcKey, instanceId, { NX: true });
                 }
@@ -1010,24 +1025,139 @@ module.exports = (redis, config, relay = null) => {
             return getInstance(id, req);
         },
 
-        async list({ state, sourceId, profileId, stateChangedBefore, limit = 50, offset = 0 } = {}, req) {
-            const ids = await redis.sMembers(INDEX); // SAFE: bounded — one index entry per fulfillment instance
-            if (!ids || ids.length === 0) return { items: [], total: 0 };
+        async list({
+            state,
+            sourceId,
+            profileId,
+            stateChangedBefore,
+            activeOnly = false,
+            metaFilter = null,
+            includeHistory = true,
+            metaFields = null,
+            limit = 50,
+            offset = 0,
+        } = {}, req) {
+            let safeLimit = 50;
+            if (limit !== undefined && limit !== null) {
+                const nLim = Number(limit);
+                if (!Number.isFinite(nLim) || nLim < 0) {
+                    throw jsonrpc.INVALID_PARAM(`Invalid limit: ${limit}`);
+                }
+                safeLimit = Math.min(Math.floor(nLim), 1000);
+            }
+            let safeOffset = 0;
+            if (offset !== undefined && offset !== null) {
+                const nOff = Number(offset);
+                if (!Number.isFinite(nOff) || nOff < 0) {
+                    throw jsonrpc.INVALID_PARAM(`Invalid offset: ${offset}`);
+                }
+                safeOffset = Math.floor(nOff);
+            }
+            const parsedMetaFilter = validateMetaFilter(metaFilter);
+            const parsedMetaFields = validateProjectionMetaFields(metaFields);
+            const wantActiveOnly = activeOnly === true;
+            const wantHistory = includeHistory !== false;
 
-            const keys = ids.map((id) => `${PREFIX}${id}`);
-            const results = await redis.mGet(keys);
-
-            let items = results.filter((r) => r !== null).map((r) => JSON.parse(r));
             const owner = resolveOwner(req);
-            if (owner && owner.field) items = items.filter((i) => matchesOwner(owner, i));
-            if (state)     items = items.filter((i) => i.state === state);
-            if (sourceId)  items = items.filter((i) => i.sourceId === sourceId);
-            if (profileId) items = items.filter((i) => i.profileId === profileId);
-            if (Number.isFinite(stateChangedBefore)) items = items.filter((i) => i.stateChangedAt <= stateChangedBefore);
-            items.sort((a, b) => b.createdAt - a.createdAt);
+            if (owner && !owner.field) {
+                throw jsonrpc.FORBIDDEN('Invalid $owner row-isolation constraint');
+            }
+
+            let profile = null;
+            if (profileId) {
+                profile = await loadProfile(profileId).catch(() => null);
+            }
+
+            const hasOwnerScope = Boolean(owner && owner.field);
+            const hasPostFilters = hasOwnerScope
+                || Boolean(sourceId)
+                || Number.isFinite(stateChangedBefore);
+
+            const plan = await indexManager.planListQuery({
+                state,
+                profileId,
+                activeOnly: wantActiveOnly,
+                parsedMetaFilter,
+                profile,
+                hasPostFilters,
+                limit: safeLimit,
+                offset: safeOffset,
+            });
+
+            const projOpts = { includeHistory: wantHistory, metaFields: parsedMetaFields };
+
+            if (plan.mode === 'empty') {
+                return { items: [], total: 0 };
+            }
+
+            if (plan.mode === 'direct_paged') {
+                const rawItems = await indexManager.readInstancesChunked(plan.ids);
+                return {
+                    items: rawItems.map((inst) => projectInstance(inst, projOpts)),
+                    total: plan.total,
+                };
+            }
+
+            let candidateIds;
+            let alreadyOrdered = false;
+            if (plan.mode === 'candidate_ids') {
+                candidateIds = plan.ids;
+                alreadyOrdered = true;
+            } else {
+                candidateIds = await redis.sMembers(INDEX); // SAFE: fallback before initial reindex
+            }
+            if (!candidateIds || candidateIds.length === 0) return { items: [], total: 0 };
+
+            let items = await indexManager.readInstancesChunked(candidateIds);
+            if (hasOwnerScope) items = items.filter((i) => matchesOwner(owner, i));
+            if (state && (plan.mode === 'legacy_scan' || plan.needsStateFilter)) {
+                items = items.filter((i) => i.state === state);
+            }
+            if (sourceId) items = items.filter((i) => i.sourceId === sourceId);
+            if (profileId && plan.mode === 'legacy_scan') {
+                items = items.filter((i) => i.profileId === profileId);
+            }
+            if (Number.isFinite(stateChangedBefore)) {
+                items = items.filter((i) => i.stateChangedAt <= stateChangedBefore);
+            }
+            if (wantActiveOnly && (plan.mode === 'legacy_scan' || plan.needsActiveFilter)) {
+                const profCache = new Map();
+                if (profileId && profile) profCache.set(profileId, profile);
+                const filteredActive = [];
+                for (const inst of items) {
+                    let p = profCache.get(inst.profileId);
+                    if (p === undefined) {
+                        p = await loadProfile(inst.profileId).catch(() => null);
+                        profCache.set(inst.profileId, p);
+                    }
+                    if (!isV18TerminalState(inst.state, p)) filteredActive.push(inst);
+                }
+                items = filteredActive;
+            }
+            if (plan.unindexedMetaFilter && plan.unindexedMetaFilter.length > 0) {
+                items = items.filter((inst) => {
+                    const m = (inst && inst.meta && typeof inst.meta === 'object') ? inst.meta : {};
+                    return plan.unindexedMetaFilter.every(([k, expectedVal]) => m[k] === expectedVal);
+                });
+            }
+            if (!alreadyOrdered) {
+                items.sort((a, b) => b.createdAt - a.createdAt);
+            }
 
             const total = items.length;
-            return { items: items.slice(offset, offset + limit), total };
+            const sliced = safeLimit > 0 ? items.slice(safeOffset, safeOffset + safeLimit) : [];
+            return {
+                items: sliced.map((inst) => projectInstance(inst, projOpts)),
+                total,
+            };
+        },
+
+        async reindex({ profileId = null, chunkSize } = {}, req) {
+            const isSystemFulfillment = req?.user === 'system.fulfillment' && !(req?.constraints && req.constraints.$owner);
+            if (!isAdmin(req) && !isSystemFulfillment) {
+                throw jsonrpc.FORBIDDEN('reindex requires admin or system.fulfillment permit');
+            }
+            return indexManager.reindex({ profileId, chunkSize });
         },
 
         async transition({ id, event, metaUpdate, meta, expectedTransitionId }, req) {
@@ -1071,7 +1201,10 @@ module.exports = (redis, config, relay = null) => {
             const key = getInstanceKey(id);
 
             return withInstanceLock(key, async () => {
-                await getInstance(id, req);
+                const existingInst = await getInstance(id, req);
+                const profile = existingInst && existingInst.profileId
+                    ? await loadProfile(existingInst.profileId).catch(() => null)
+                    : null;
 
                 const updated = await optimisticUpdate(redis, key, (current) => {
                     assertOwner(current, req);
@@ -1089,6 +1222,10 @@ module.exports = (redis, config, relay = null) => {
                         next.meta = enforceOwnerMetaField({ ...current.meta, ...stripSensitiveMeta(meta) }, resolveOwner(req), current);
                     }
                     return next;
+                }, {
+                    onMulti: (multi, { before, next }) => {
+                        indexManager.applySyncToMulti(multi, before, next, profile);
+                    },
                 });
 
                 logger.info(`Instance updated: ${id}`);
@@ -1099,6 +1236,10 @@ module.exports = (redis, config, relay = null) => {
 
     Object.defineProperty(api, 'setBarrierLogic', {
         value(b) { barrierLogic = b; },
+        enumerable: false,
+    });
+    Object.defineProperty(api, 'onProfileIndexFieldsChanged', {
+        value: indexManager.onProfileIndexFieldsChanged,
         enumerable: false,
     });
 

@@ -160,6 +160,7 @@ app.post('/jsonrpc', authHandlers.middleware, async (req, res) => {
                 'fulfillment.instance.create':      (p) => Methods.instance.create(p, req),
                 'fulfillment.instance.get':         (p) => Methods.instance.get(p, req),
                 'fulfillment.instance.list':        (p) => Methods.instance.list(p, req),
+                'fulfillment.instance.reindex':     (p) => { if (!isAdmin && !isSystemFulfillment) throw jsonrpc.UNAUTHORIZED(); return Methods.instance.reindex(p, req); },
                 'fulfillment.instance.transition':  (p) => Methods.instance.transition(p, req),
                 'fulfillment.instance.cancel':      (p) => Methods.instance.cancel(p, req),
                 'fulfillment.instance.hold':        (p) => Methods.instance.hold(p, req),

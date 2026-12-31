@@ -57,6 +57,7 @@ function createEntityCompactor({
     isPlainObject,
     canonicalDeepEqual,
     yieldEventLoop,
+    fieldIndex = null,
 }) {
     return async function compact({
         dryRun = false,
@@ -121,7 +122,11 @@ function createEntityCompactor({
         const rawSlimFields = Array.isArray(slimFields)
             ? slimFields
             : (Array.isArray(retCfg.slimFields) ? retCfg.slimFields : []);
-        const slimProtected = new Set(['id', 'status', 'createdAt', 'updatedAt', effectiveStateField, ...staticProtectedFields]);
+        const slimProtected = new Set([
+            'id', 'status', 'createdAt', 'updatedAt', effectiveStateField,
+            ...staticProtectedFields,
+            ...(fieldIndex && Array.isArray(fieldIndex.rootFields) ? fieldIndex.rootFields : []),
+        ]);
         const effectiveSlimFields = rawSlimFields.filter((f) => (
             typeof f === 'string' &&
             f.trim() !== '' &&
@@ -257,6 +262,7 @@ function createEntityCompactor({
                         multi.del(key);
                         multi.sRem(indexKey, id);
                         multi.zRem(cursorIndexKey, id);
+                        if (fieldIndex && fieldIndex.enabled) fieldIndex.removeFromMulti(multi, id, row);
                         if (canAtomicWal) walMulti(multi, 'compact', key, row, null);
                     }
                     await multi.exec();
@@ -268,6 +274,7 @@ function createEntityCompactor({
                         await redis.del(key);
                         await redis.sRem(indexKey, id);
                         if (typeof redis.zRem === 'function') await redis.zRem(cursorIndexKey, id);
+                        if (fieldIndex && fieldIndex.enabled) await fieldIndex.removeDirect(id, row);
                         walFile('compact', key, row, null);
                     }
                 }
