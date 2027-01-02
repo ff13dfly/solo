@@ -108,7 +108,7 @@ user.passport.otp.request({ anchor, channel })   // channel: 'email' | 'sms'
 1. 服务端生成随机验证码，存**哈希 + 短 TTL**（建议 5 分钟）于 `USER:PASSPORT:OTP:{anchor}`（**绝不存明文**）。
 2. 经 **gateway** 投递（§5：服务间不直连，走 Router RPC 或返回 `_tasks` 异步派发，参照 notification 的投递方式）：
    - `email` → `gateway.email.send`（需先配 SMTP 账户：`gateway.smtp.create`）
-   - `sms`   → `gateway.sms.send`（需配短信 provider）
+   - `sms`   → `gateway.sms.send({ phone, templateId, variables })`（需配短信 provider 与 `PASSPORT_OTP_SMS_TEMPLATE_ID`）
 3. 用户回填 → `user.passport.otp.verify({ anchor, otp, channel, name?, meta? })`：比对哈希 + 未过期 + 未锁定（§4.4）→ 成功则执行 §3.2 颁发设备令牌、建实体、绑默认角色，并落库随表单提交的资料字段。
 
 **(b) 验证器 / TOTP（Authenticator App）——本地校验，不经 gateway**
@@ -166,23 +166,22 @@ user.passport.totp.verify({ anchor, code }) // 服务端用存好的密钥本地
 - **一次性**：首次命中即在签发令牌的同一 `MULTI/EXEC` 里 `DEL` 掉 OTP 键，杜绝重放；不命中**不删**（留 TTL 内重试）但 +1 计入 §4.4 锁。
 
 **otp.request 自身限流 + 防枚举**（§4.4 只锁失败验证，挡不住这两条）
-- **发送节流**（独立于失败锁）：每 anchor 如 1 条/60s、5 条/小时，键 `USER:PASSPORT:OTP_SEND:{anchor}`，防短信轰炸 / 费用滥用。
-- otp.request **恒定返回** `{ status:'otp_sent' }`（响应体与耗时不随 anchor 是否存在而变）；未知 anchor 照走节流记账、静默不投递。**不要**用 §3.1 的 `identified/pending_otp` 枚举泄露存在性。
+- **发送节流**（独立于失败锁）：每 anchor 默认 **3 条/60s**（`PASSPORT_OTP_REQUEST_MAX=3`、`PASSPORT_OTP_REQUEST_WINDOW_SEC=60`），键 `USER:PASSPORT:OTPREQ:{anchor}`，超限返 `-32029 RATE_LIMIT_EXCEEDED`（带 `retry_after`），防短信轰炸 / 费用滥用。
+- `otp.request` **恒定返回** `{ status: 'pending_otp' }`（仅测试态显式开 `PASSPORT_OTP_ECHO=true` 时附 `devCode`；响应体不随 anchor 是否已注册而变，防枚举）。
 
 **成功路径的原子性**
-- 单 `MULTI/EXEC`：`SET entity` + `SADD ids` + **`SET salt`（用 `SETNX`，避免并发覆盖——注意现 `register()` 是非原子 get+set，一并改）** + `HSET proof` + `DEL otp`；角色 permit 事务前只读解析，角色名事务内写实体；EXEC 成功后才返回 `{deviceToken, deviceId}`。
-- 首次 vs 老用户新设备：首次建 salt+实体+绑默认角色；老用户**只加一条 proof，不动 role/salt**。
+- 单 `MULTI/EXEC`：`SET entity` + `SADD ids` + **`SET salt`（用 `SETNX`，避免并发覆盖）** + `HSET proof` + `DEL otp`；EXEC 成功后才返回 `{ deviceToken, deviceId, token, anchor, role, bot }`。
+- 首次 vs 老用户新设备：首次建 salt+实体+绑默认权限（`defaultBot` 优先，其次 `defaultRole`）；老用户**只加一条 proof，不动已绑 role/bot/salt**（且已 `DISABLED` 实体拒绝通过自助 OTP 自行解封）。
 
-**默认角色（自助注册的越权风险——最关键）**
-- `config.passport.defaultRole` **必填、无代码兜底**（未配则 otp.verify 报配置错拒绝，fail-closed）。
-- 默认角色**必须** `scope:'external'`、**必须**定义 `ownerField`（使 `$owner` 行隔离非可选）、**禁止** `allow_all`；verify 时校验解析出的 permit 含 `constraints.$owner`，否则**拒签会话**（fail-closed）。这三道关卡保证的是**声明存在**；数据层的**执行**见 §3.6（v1.1.16 起 Entity Factory 自动完成，此前需服务自行实现——别把"发证被拦"误读成"查询已被过滤"）。
-- ACTIVE vs PENDING **二选一钉死**：要么自助即 ACTIVE（挂锁死的 external 角色），要么落 PENDING 且扩展 `verify()` 支持降级会话——别两可（现 `verify()` 只认 `status==='ACTIVE'`）。
+**默认权限模板（自助注册的越权风险——最关键）**
+- `config.passport.defaultBot` 或 `config.passport.defaultRole` **至少配一、无代码兜底**（均未配则 `otp.request`/`verify` fail-closed 拒绝）。
+- 默认角色**必须** `scope:'external'`、**必须**定义 `ownerField`（走 `defaultBot` 时自动按 `PASSPORT_OWNER_FIELD` 注入 `$owner`）、**禁止** `allow_all`；`verify` 时校验解析出的 permit 含非空 `constraints.$owner`，否则**拒签会话**（fail-closed）。数据层由 Entity Factory 经 `requestContext(req)` 自动执行（§3.6）。
 
 **TOTP enroll 授权**
 - `totp.enroll` 必须授权：要么在**已认证的 external 会话**内调用（先经 §3.5(a)/§3.6 证明 anchor），要么**两步确认**（enroll 写"待确认"槽，首个 `totp.verify` 才提升为正式）；**禁止**在无新鲜所有权证明下覆盖已确认的密钥（否则知道 anchor 即可接管账号）。
 
-**gateway 投递接线**
-- passport 工厂现为 `createPassportLogic(redis, config, { role })`，**没有 relay/gateway 客户端**；需注入（参照 notification 的 relay）并调 `gateway.email.send({to, subject, html/text})` / `gateway.sms.send({to, text})`；**user 服务自身 permit 要放行这两个方法**（否则 checkAccess 拦）。OTP 宜走**同步 relay RPC**（投递失败即时反馈），而非 `_tasks` 队列。
+**gateway 投递接线（✅ 已落地）**
+- `createPassportLogic(redis, config, { role, relay })` 已注入 `relay`（`system.user` Bot 持有 `gateway.email.send` / `gateway.sms.send` permit），同步调用 `gateway.email.send` 或模板化 `gateway.sms.send({ phone, templateId, variables })`。
 
 **anchor 与通道映射**
 - §3.4 允许钱包地址做 anchor，但 §3.5(a) 只有 email/sms。要么把"身份 anchor"与"投递地址"解耦（otp.request 额外收 `deliveryAddress`，校验与 channel 匹配），要么明确**钱包类 anchor 不走 v1.2 推送 OTP**（改走钱包签名挑战），别留空。
@@ -237,10 +236,10 @@ if (Date.now() - proof.issuedAt > config.passport.tokenTtl) {
 OTP 失败次数锁定必须打在 **Anchor（notificationId 或 supply_id）** 上，而非设备上：
 
 - 理由：设备标识（deviceId）由客户端持有，攻击者可无限更换设备标识绕过设备级锁定。
-- 正确策略：同一 Anchor 累计失败 3 次，锁定该 Anchor 的 OTP 功能 24 小时。
+- 正确策略：同一 Anchor 累计验码失败 **5 次**（`maxAttempts: 5`），锁定该 Anchor 的 OTP 验证 **15 分钟**（`lockoutSec: 900`）。
 
 ```
-USER:PASSPORT:OTP_LOCK:{anchor}  →  { attempts: 3, lockedUntil: timestamp }
+USER:PASSPORT:LOCK:{anchor}  →  lockedUntilEpochMs（TTL 900s）
 ```
 
 ### 4.5 传输规范
@@ -298,8 +297,8 @@ USER:SESSIONS:{anchor}          →  Redis Set           该 anchor 的在线会
 
 # 自助注册 / OTP（§3.5）
 USER:PASSPORT:OTP:{anchor}      →  Redis String(JSON)  { hash, role, app, channel, attempts, createdAt }（TTL 300s）
-USER:PASSPORT:OTPREQ:{anchor}   →  Redis String        发码频率计数（TTL 3600s，上限 5 次/小时）
-USER:PASSPORT:LOCK:{anchor}     →  Redis String        连续 5 次验码失败后的锁定截止时间戳（TTL 86400s，§4.4）
+USER:PASSPORT:OTPREQ:{anchor}   →  Redis String        发码频率计数（默认窗口 TTL 60s，上限 3 次/60s）
+USER:PASSPORT:LOCK:{anchor}     →  Redis String        连续 5 次验码失败后的锁定截止时间戳（默认 TTL 900s，§4.4）
 USER:PASSPORT:TOTP:{anchor}     →  Redis String        验证器共享密钥（待实现，服务端机密）
 ```
 

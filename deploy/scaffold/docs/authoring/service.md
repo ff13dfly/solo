@@ -199,18 +199,19 @@ category: createCategoryLogic(redis, { serviceName: config.serviceName }),
 
 ## 5. 命名 + X-Router-Token 契约
 
-- **方法名**：`{service}.{entity}.{action}`（如 `{{PROJECT_NAME}}.widget.create`）。嵌套 ≤ 3 段，最深合法形如 `{service}.category.item.add`。
+- **方法名**：`{service}.{entity}.{action}`（2～4 段全小写点分，如 `{{PROJECT_NAME}}.widget.create`，最深 4 段形如 `{service}.category.item.add`；严禁 `camelCase` 或 `snake_case`）。
 - **外键**：`{targetService}Id`（如 `categoryId`、`itemId`）。
-- **身份**（`library/auth` 中间件已解好，`/jsonrpc` 里直接读，**别把整个 payload 当 req.user**）：
+- **身份与请求信号**（`library/auth` 中间件已解好，`/jsonrpc` 里直接读，**别把整个 payload 当 req.user**）：
   | 字段 | 是什么 |
   |------|--------|
-  | `req.user` | UID **字符串**（如 `'uid-abc'`），public 方法时为 `null` |
-  | `req.userName` | 控制字符清洗后的调用方显示名字符串（未知或匿名时为 `null`）；批量反查显示名调 `user.principal.resolve` |
-  | `req.principalType` | 身份分类白名单枚举：`'human' \| 'system' \| 'integrator' \| 'passport' \| 'guest'` |
+  | `req.user` | UID **字符串**（如 `'uid-abc'`）；无签名公开直通为 `null`，Router 匿名转发为 `'anonymous'` |
+  | `req.userName` | 控制字符清洗后的调用方显示名字符串（未知或匿名时为 `''` 空串）；批量反查显示名调 `user.principal.resolve` |
+  | `req.principalType` | 身份分类白名单枚举：`'human' \| 'system' \| 'integrator' \| 'passport' \| 'guest' \| null` |
   | `req.permit` | `'admin'` \| `'user'`（**字符串**）。判管理员：`const isAdmin = req.permit === 'admin'` |
   | `req.context` | `'task'` \| `null`。Router `_tasks` 异步回调派发时固定为 `'task'`（包括匿名 `flcb_` 回调触发的 `_tasks`），常规转发为 `null` |
-  | `req.constraints` | 数据级约束对象（含 `$owner` 行隔离） |
-  | `req.meta` | 路由追踪与履约归因元数据（`trace` / `depth` / `fulfillmentId`） |
+  | `req.constraints` | 数据级约束对象（含 `$owner` 行隔离，支持单值 `value` 与多值 `values[]`） |
+  | `req.meta` | 路由追踪与履约归因元数据（`trace` / `depth` / `fulfillmentId` / `profileId`） |
+  | `req.signal` | `AbortSignal`，调用方中途断连时触发；重型纯读 `*.list` 可透传 `entity.list({ ...p, signal: req.signal })` 在分片边界提前中止（返回 `-32007`） |
 - **两层授权**：方法级 permit **Router 的 `checkAccess` 转发前已校验**——请求到你服务时这关已过，无需重复做方法级校验。但**数据级 `constraints` 必须你自己每步现场校验**；需要时加自己的管理员闸：
   ```js
   '{{PROJECT_NAME}}.widget.destroy': (p) => { if (!isAdmin) throw jsonrpc.UNAUTHORIZED(); return Methods.widget.destroy(p); },
@@ -301,14 +302,15 @@ autocheck 的 `pagination-safety` 规则会拦 `keys` / `sMembers` / `hGetAll` /
 
 ---
 
-## 6.6 ★ 按业务键寻址、幂等槽与分布式锁：优先用 `slot.js` / `lock.js`
+## 6.6 ★ 二级等值索引（`indexFields`）、业务键唯一槽（`slot.js`）与分布式锁（`lock.js`）
 
-`entity.js` 只按 **`id`** 寻址。遇到按自然业务键反查、唯一防重或并发互斥时，**先复用 `api/library/` 已交付的两个薄原语，别手搓裸 `SET NX`**：
+`entity.js` 主键按 **`id`** 寻址。遇到按业务字段筛选、唯一防重或并发互斥时，**优先使用框架已交付的三个标准原语，别全表扫描或手搓裸 `SET NX`**：
 
 | 你要做的事 | 标准原语 | 关键保障 |
 |---|---|---|
+| 按 1～8 个标量/点路径字段做高频等值过滤（如按 `companyId`、`state` 查分页台账） | **`createEntity(..., { indexFields: ['companyId', 'state'] })` + `entity.list({ where })`** | 底层在同一 `MULTI` 原子维护 `ZSET` 索引（`O(log N + limit)`），前置强制 `$owner` 隔离与软删过滤；存量表升级后调一次幂等 `await entity.migrateFieldIndexes()` |
 | 按自然业务键唯一绑定到一条实体（如 `(shopId, sku)` → `id`、长期 `requestId` → `id`） | **`library/slot.js`（`createSlotIndex`）** | 自动按 `walContext` 的 `$owner` 隔离键空间；`slot.get()` / `slot.claim()` 内置 `entity.get` 活性核验与 Lua 原子自愈（软删 `DELETED` 悬空旧槽自动覆盖，不返回死记录）；支持 `slot.getMany()` 批量反查 |
-| 跨请求互斥临界区 / 短时防抖去重门 | **`library/lock.js`（`withLock` / `claimOnce`）** | 128-bit 随机归属令牌 + Lua Compare-And-Del/Extend，绝不误删他人锁 |
+| 跨请求互斥临界区 / 短时防抖去重门 | **`library/lock.js`（`withLock` / `claimOnce`）** | 128-bit 随机归属令牌 + Lua Compare-And-Del/Extend（长任务可开 `{ autoExtend: true }`），绝不误删他人锁 |
 | 自定义多成员枚举集合（如「某平台下有哪些 slug」） | 业务层自建 Redis SET/ZSET | 形态各异，框架不封装；**必须遵守下方三条契约** |
 
 ```js
@@ -389,9 +391,8 @@ indexes: {
 默认答案仍然是「用」。Entity Factory 给的是 id 生成、索引维护、MULTI/EXEC、WAL 审计、
 `$owner` 行隔离、`sensitiveFields` 掩码——**自己写等于把这六样重新实现一遍**。
 
-但有一类情况它不匹配：**主要查询形态是多维筛选 / JOIN / 聚合报表 / 全文检索**，
-且数据量到了。原因是 `entity.list()` 的 filter 一律在**取回之后**跑，
-一个只命中 50 个 SKU 的品类查询，成本等于翻完整个集合。
+但有一类情况它不匹配：**主要查询形态是多维区间筛选（超 8 个等值 `indexFields` 之外的范围/组合查询）/ JOIN / 聚合报表 / 全文检索**，
+且数据量到了（单纯按标量字段等值筛万级台账直接开 `indexFields` + `list({ where })` 即可，无需出 Redis）。
 
 判据（命中两条以上就该认真考虑外部存储）：
 
@@ -445,4 +446,4 @@ indexes: {
 11. **业务行确实该落 Redis 之外，却靠改函数名绕过门禁** → 写 `// SAFE: external-store`
     显式声明，并自己接回 `$owner` 行隔离、`sensitiveFields` 掩码、WAL 审计三样（§6.8）。
 
-> 跑通后：`node api/autocheck/checker.js api/apps/{{PROJECT_NAME}} --static` 必须 PASS；把服务加进 `deploy/solo-services.json` 或你的 services.json 才会被 Router 拉起。
+> 跑通后：`node api/autocheck/checker.js api/apps/{{PROJECT_NAME}} --static` 必须 PASS；把服务加进 **`deploy/services.json`**（端口 `8900–8999`）才会被 `run.sh` 拉起并注册到 Router（🔴 **切勿**把自定义 `api/apps/*` 服务写进 `deploy/solo-services.json`——那份清单专供 `solo.v{ver}.js` 内置服务，填入未知名字会导致 bundle 启动即 `process.exit(1)`）。

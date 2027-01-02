@@ -139,7 +139,7 @@
 |----|-----------------|--------------------|
 | **sync** | `sync` | 调用方直接调 `orchestrator.workflow.run`，引擎 inline 执行（低延迟，无 run 实体） |
 | **event** | `event:{stream}` | 服务发 `_event` → Router 写 stream → orchestrator matcher 匹配 ACTIVE workflow 的 `event_subscriptions` → 入 `ORCHESTRATOR:RUNQ:PENDING` |
-| **cron** | `cron:{schedule_id}` | nexus 调度器 `ZPOPMIN` 到期项 → `run_command` 推 run-command，或 `emit_event` 调 `event.emit` |
+| **cron** | `cron:{schedule_id}` | `nexus.schedule` 到期项（支持 `recurrence_ms` 或 5 段日历 `cron` + `timezone` + `active_window`）→ `call_method` 直调目标服务 RPC（单步轻量首选，支持 `system.<svc>` 命名空间自治），或 `run_command` 推 workflow，或 `emit_event` 调 `event.emit` |
 | **webhook** | `webhook:{...}` | 外部 POST → `ingress.ingest`（API-key 鉴权 + request_id 去重）→ `event.emit` 到 `EVENT:WEBHOOK:{source}` → 同 event 路径 |
 
 > matcher（触发 workflow，确定性地板）和 nexus（触发 agent/sentinel，AI 增强）是同一批 `EVENT:*` 流上的**两个独立消费组**。

@@ -339,7 +339,8 @@
   - 常规（读转发字符串）：`isAdmin(req)`、`getConstraints(req)`
   - 完整对象（H6 按需取后用）：`hasPermit(permitObj, method)`、`coversAll(permitObj, methods[])`
 - **复用**：Solo 全局，不止 orchestrator
-- **Done in**: —
+- **状态**：✅ DONE
+- **Done in**: 2026-05-29（与 H2 + H6 同批落地）
 
 ### A3. `library/ratelimit.js` SDK
 - **用途**：限流（M5 依赖）
@@ -421,4 +422,5 @@ Phase F（按需）：跨域执行凭证（C4 actor-claim）—— 暂缓，有�
 | 2026-06-26 | at-least-once 幂等键接线（v1.1.3） | `runner.run` 按 (run,step) 注入稳定 `idempotency_key`，补 in-step 重试/事件重投的二次提交漏洞；引擎提供、下游去重。Saga 前置① |
 | 2026-06-26 | Saga 同步补偿落地（v1.1.3）—— README §7 最大「设计 vs 代码」缺口闭合 | `compensate` step-id 引用、逆序执行、排除出正向 pass、与正向同执行器（带幂等键）；补偿失败→`compensation_failed`+`EVENT:WORKFLOW:DEAD_LETTER`；`create()` 校验非自指/目标存在/§7.3 无补偿链。**新差距**：durable 跨重启补偿（step-cursor）仍缺 |
 | 2026-06-26 | 崩溃恢复：checkpoint + run.retry（v1.1.3） | `run.checkpoint`（committedSteps + lastActivity，消除慢 run 误判 STALLED）+ `orchestrator.run.retry`（仅 STALLED、保留 triggerId 的幂等重驱）。从头重驱、依赖下游去重，**非** step-cursor 续跑（仍缺）|
-| 2026-06-26 | MEDIUM 真相回写 + M3 修复，MEDIUM 1→4 | 复核发现 AUDIT 多条 stale：**M6 已修**（update 有 `expected_version` + 乐观并发）、**M1 已被 §6.6 版本快照化解**（续版本线 + 不可变 v{n}）。**M3 本批修**：删 `library/auth.js` write-only 死状态 `ACTIVE_SESSIONS` + 补握手单测（原零覆盖，11 测绿）。**M2 重新定性**：位置在共享 `library/auth.js`（13 服务共享，非 orchestrator 局部）、仅多进程触发、干净修复需 Router 回传 seed（受保护）→ 归 v2 多机硬化 |
+| 2026-06-26 | MEDIUM 真相回写 + M3 修复，MEDIUM 1→4 | 复核发现 AUDIT 多条 stale：**M6 已修**（update 有 `expected_version` + 乐观并发）、**M1 已被 §6.6 版本快照化解**（续版本线 + 不可变 v{n}）。**M3 本批修**：删 `library/auth.js` write-only 死状态 `ACTIVE_SESSIONS` + 补握手单测（原零覆盖，11 测绿）。**M2 重新定性**：位置在共享 `library/auth.js`（全栈服务共享，非 orchestrator 局部）、仅多进程触发、干净修复需 Router 回传 seed（受保护）→ 归 v2 多机硬化 |
+| 2026-07-03+ | 高风险多签审批闸、跨重启补偿计数、待审事件暂存与死信复活 | 高风险足迹自动接入 `approval` 多签 + 冷静期 `DEFERRED_COOLING`；`run` 实体持久化 `compensationAttempts` 跨重启上限保护；新增 `ORCHESTRATOR:EVENTQ:PARKED` 待审期事件暂存、`orchestrator.event.replay`、`orchestrator.run.revive` 与 `library/jsonlogic.js` `evaluateCondition` fail-closed 数值比较 |

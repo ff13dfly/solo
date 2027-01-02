@@ -28,32 +28,32 @@ To ensure architectural consistency and reduce boilerplate, services **MUST** ut
 
 | Library | Function | Usage Requirement |
 | :--- | :--- | :--- |
-| `entity.js` | **Mandatory** for CRUD. Handles Redis storage, IDs, and indexing. | `require('../../library/entity')(redis, options)` |
+| `entity.js` | **Mandatory** for CRUD. Handles Redis storage, IDs, secondary `indexFields`, and `$owner` isolation. | `require('../../library/entity')(redis, options)` |
 | `jsonrpc.js` | **Mandatory** for Protocol. Provides standard response wrappers. | `require('../handlers/jsonrpc')` (Local Wrapper) |
-| `auth.js` | **Mandatory** for Security. Implements Z-Handshake. | Copy to `handlers/auth.js` |
+| `auth.js` | **Mandatory** for Security. Implements Z-Handshake + Router token verification. | Thin wrapper `createAuthHandlers(config)` in `handlers/auth.js` |
+| `indexer.js` | Declarative RediSearch index lifecycle (`config.indexes`). | `createIndexer(redisClient, config)` in `handlers/bootstrap.js` |
 | `category.js` | Shared logic for categories with global Router registration. | `require('../../library/category')(redis, config)` |
 | `logger.js` | Structured logging. **Replaces console.log**. | `require('../../library/logger').createLogger('service')` |
 | `crypto.js` | **Mandatory** for Security. Handles PBKDF2/AES-GCM. | `require('../../library/crypto')` |
 
-### WAL Context (Mandatory)
+### WAL & Request Context (Mandatory)
 
-Every microservice **MUST** wrap its JSON-RPC handler with `walContext.run()` to inject the current user's UID into WAL audit logs. This enables data change attribution without modifying any business logic.
+Every microservice **MUST** wrap its JSON-RPC handler with `walContext.run(requestContext(req), ...)` to propagate the authenticated caller's UID (`req.user` is a **UID string**, NOT an object), trace ID, `$owner` row-isolation constraints, and `req.signal` client-disconnect cancellation into Entity Factory operations.
 
 ```javascript
-const { walContext } = require('../../library/entity');
+const { walContext, requestContext } = require('../../library/entity');
 
 app.post('/jsonrpc', authHandlers.middleware, async (req, res) => {
-    // WAL context: inject user uid for audit logging
-    await walContext.run({ uid: req.user || null }, async () => {
+    // Propagate uid + trace + $owner constraints + req.signal into Entity Factory
+    await walContext.run(requestContext(req), async () => {
         // ... JSON-RPC dispatch logic ...
-    }); // walContext.run
+    });
 });
 ```
 
 **Rules**:
-- `walContext.run()` must wrap the **entire** request handler body
-- Use `req.user?.uid` (BS58 UID), never username — minimizes exposure if logs leak
-- If `req.user` is unavailable (public methods), `uid` defaults to `null`
+- `walContext.run(requestContext(req), ...)` must wrap the **entire** request handler body.
+- Never write `req.user?.uid` (`req.user` is already the UID string; `req.user?.uid` evaluates to `undefined` and silently drops audit attribution and `$owner` isolation!).
 
 ---
 
@@ -92,8 +92,8 @@ The factory automatically provides:
 - `create(params)`: Generates ID, sets timestamps, saves to Redis.
 - `get({ id })`: Fetches by ID. Throws `RESOURCE_NOT_FOUND` if missing.
 - `update({ id, ...updates })`: Partial update. Updates `updatedAt`.
-- `delete({ id })`: Soft delete (sets status=DELETED, adds `deletedAt`).
-- `list(params)`: Pagination support (`limit`, `offset`), filtering.
+- `delete({ id })`: Soft delete when `softDelete: true` (sets `status = 'DELETED'` and updates `updatedAt`, returning the updated record); hard delete returning `{ success: true }` when `softDelete: false`.
+- `list(params)`: Pagination support (`limit` + `offset`, or `limit` + `cursor`), `where` equality filtering over `indexFields`, and `keyword` search.
 - `restore({ id })`: Restores a soft-deleted item.
 - `destroy({ id })`: Hard delete (physically removes key).
 
@@ -123,66 +123,28 @@ const itemEntity = createEntity(redis, {
 });
 ```
 
-### Step 2 — Create Search Module (`logic/item_search.js`)
+### Step 2 — Declare Index in `config.js` (Managed by `library/indexer.js`)
+
+Do **not** run destructive `FT.DROPINDEX` commands on boot. Declare your index in `config.js` under `indexes` (`handlers/bootstrap.js` calls `createIndexer(redisClient, config).ensureAll()` automatically, and exposes `{service}.index.rebuild` / `{service}.index.schemas`):
 
 ```javascript
-const { escapeTag } = require('../../../library/search');
-
-const INDEX_NAME = 'idx:sample_item';
-const PREFIX     = 'SAMPLE:ITEM:';
-
-async function ensureItemIndex(redis) {
-    await redis.sendCommand(['FT.CONFIG', 'SET', 'MAXSEARCHRESULTS', '-1']);
-    try { await redis.sendCommand(['FT.DROPINDEX', INDEX_NAME]); } catch (_) {}
-
-    await redis.sendCommand([
-        'FT.CREATE', INDEX_NAME,
-        'ON', 'JSON',
-        'PREFIX', '1', PREFIX,
-        'SCHEMA',
-        '$.name',      'AS', 'name',       'TAG', 'WITHSUFFIXTRIE',
-        '$.category',  'AS', 'category',   'TAG',
-        '$.status',    'AS', 'status',     'TAG',
-        '$.createdAt', 'AS', 'created_at', 'NUMERIC', 'SORTABLE',
-    ]);
-}
-
-async function searchItem(redis, { keyword, category, status = 'ACTIVE', limit = 50, offset = 0 } = {}) {
-    const parts = [`@status:{${escapeTag(status)}}`];
-    if (category) parts.push(`@category:{${escapeTag(category)}}`);
-    if (keyword) {
-        const kw = escapeTag(keyword.trim());
-        parts.push(`@name:{*${kw}*}`);
-    }
-
-    const result = await redis.ft.search(INDEX_NAME, parts.join(' '), {
-        LIMIT: { from: offset, size: limit },
-        SORTBY: { BY: 'created_at', DIRECTION: 'DESC' },
-    });
-    return { items: result.documents.map(d => d.value), total: result.total };
-}
-
-module.exports = { ensureItemIndex, searchItem };
-```
-
-### Step 3 — Wire in `handlers/bootstrap.js`
-
-```javascript
-const { ensureItemIndex } = require('../logic/item_search');
-
-async function initializeRedis(SERVICE_NAME) {
-    // ... existing connect logic ...
-
-    try {
-        await ensureItemIndex(redisClient);
-        logger.info('RediSearch index idx:sample_item ready');
-    } catch (e) {
-        logger.error('Failed to create RediSearch index:', e.message);
-    }
-
-    return redisClient;
+// config.js
+indexes: {
+    item: {
+        name: 'idx:sample_item',
+        prefix: 'SAMPLE:ITEM:',
+        language: 'chinese', // optional: required when using TEXT fields on CJK data
+        schema: [
+            '$.name',      'AS', 'name',       'TEXT',
+            '$.category',  'AS', 'category',   'TAG',
+            '$.status',    'AS', 'status',     'TAG',
+            '$.createdAt', 'AS', 'created_at', 'NUMERIC', 'SORTABLE',
+        ],
+    },
 }
 ```
+
+Then query `idx:sample_item` via `redis.ft.search(...)` using `escapeTag` from `library/search.js` (note: for scalar equality filters on `< 10万` records without RediSearch, prefer Entity Factory's built-in `indexFields: ['category', 'shopId']` + `entity.list({ where: { category } })`).
 
 ### Step 4 — Create Migration Script (`deploy/migrate/sample_item_to_json.js`)
 
@@ -203,7 +165,7 @@ Pattern: `TYPE` check → skip `ReJSON-RL` → `GET` → `DEL` → `JSON.SET`. S
 | `TAG` | Exact match, category, FK, status | `$.status AS status TAG` |
 | `TAG WITHSUFFIXTRIE` | Substring search (`*kw*`) | `$.name AS name TAG WITHSUFFIXTRIE` |
 | `NUMERIC SORTABLE` | Sort, range filter (timestamps, amounts) | `$.createdAt AS created_at NUMERIC SORTABLE` |
-| `TEXT` | Full-text (Chinese: avoid — use TAG instead) | N/A |
+| `TEXT` | Full-text (for Chinese CJK text, set `language: 'chinese'` in `config.indexes`, see `config.js` comments) | `'$.name', 'AS', 'name', 'TEXT'` |
 
 ### Common Pitfalls
 
@@ -371,10 +333,12 @@ For an entity to automatically appear as a Tab in the Operator Console, it **MUS
 > [!TIP]
 > **Custom App Pages**: Some Apps (like Asset) use specialized React components instead of Generic ones. In such cases, adding a new entity to the backend isn't enough; you must also manually register the Tab in the frontend component (e.g., `portal/operator/src/pages/storage/index.tsx`).
 
-### 3. Auth Whitelist
-Ensure `handlers/auth.js` allows these methods through for discovery.
+### 3. Auth Wrapper (`handlers/auth.js`)
+Always delegate to the shared `library/auth` helper (`BASE_PUBLIC_METHODS` already whitelists `ping`, `methods`, `entities`, `events`, and `guide` — never fork `auth.js`):
 
 ```javascript
-const PUBLIC_METHODS = ['ping', 'methods', 'entities'];
-if (req.body && PUBLIC_METHODS.includes(req.body.method)) return next();
+const config = require('../config');
+const { createAuthHandlers } = require('../../library/auth');
+
+module.exports = createAuthHandlers(config);
 ```

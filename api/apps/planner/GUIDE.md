@@ -30,7 +30,7 @@
    - todo 必须**先存在**：不存在时链接**静默失败**（仅 warn 日志），agenda 照建但不关联。
    - `planner.agenda.create` 即使成功关联，**返回体里不含 `todoId`**（关联是二次 update 写的）——
      要 `planner.agenda.get` 才看得到。
-   - `planner.agenda.update` 改了 title/content 会**重算**关联。
+   - `planner.agenda.update` 改了 title/content 会重新扫描新标签追加关联（注：旧待办 `relatedAgendas` 中的既有引用不会自动解绑）。
 
 ## 配方三：批量同步（Local-First，慎用）
 
@@ -43,12 +43,16 @@
 - 幂等：拿到 `idMap` 后必须把本地 id 换成 server id 再用；继续拿 `local-` id 重跑会**再建一份**
   （重复）。sync **不是**按 local-id 幂等的。
 
+## 分页
+
+- `planner.agenda.list` 与 `planner.todo.list` 均按当前登录用户的隔离命名空间（`PLANNER:U:{uid}:*`）分页查询，支持 `{ limit?, offset?, keyword?, status? }`（默认 `limit: 50`），返回 `{ items, total }`。
+
 ## 坑与约定
 
 - **planner 只记录、不执行**：时间字段是纯显示字符串，到点**不触发**任何东西。需要"到点执行"
   是 Nexus 调度器的活，不在 planner（见 README §8）。
-- **删除语义不对称**：agenda 是**硬删**（`delete` 返回 `{ success: true }`，物理删）；
-  todo 是**软删**（`delete` 返回记录本身，`status=DELETED`，仍在库里）。`DELETED` 是保留状态。
+- **删除语义与 `sync` 对账差异**：agenda 是**硬删**（`delete` 返回 `{ success: true }`，物理删）；
+  todo 是**软删**（`delete` 返回记录本身，`status=DELETED`，仍在库里）。注意 `planner.todo.sync` 对客户端未上传的服务端记录调用的是软删（置 `status: 'DELETED'`），而 `planner.agenda.sync` 是物理硬删。
 - **时间戳是数字**：`createdAt` / `updatedAt` 是 epoch 毫秒**数字**，不是 ISO 字符串。
 - **普通 create 无天然幂等键**：重复 `create` 会产生重复记录，自己去重。
 - **限流**：Router 有全局限流（错误码 `-32029`），批量 create / sync 时退避重跑。

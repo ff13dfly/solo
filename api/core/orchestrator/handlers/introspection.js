@@ -101,7 +101,7 @@ const CATEGORY_ITEM = [
 
 const methods = [
     // 0 Dots
-    { name: 'ping', params: [], returns: ['status', 'uptime'], description: 'Check service health', ai: false },
+    { name: 'ping', params: [], returns: ['status', 'service', 'version', 'uptime'], description: 'Check service health', ai: false },
 
     // 1 Dot
     {
@@ -112,16 +112,17 @@ const methods = [
         ],
         // runner.run has TWO terminal returns: completed = { workflowId, workflowVersion,
         // status:'completed', trace }; failed = { …, status:'failed', failedStep, error,
-        // cleanup_manifest, trace }. `status` is the branch discriminator. failedStep/error/
-        // cleanup_manifest only exist on the failed branch → typed, not required.
+        // cleanup_manifest, compensation?, compensation_failed?, trace }.
         returns_schema: [
-            { name: 'status',           type: 'string', required: true },   // 'completed' | 'failed' (branch field)
-            { name: 'workflowId',       type: 'string', required: true },
-            { name: 'workflowVersion',  type: 'number' },                   // null if the workflow had no version
-            { name: 'trace',            type: 'array',  required: true },
-            { name: 'failedStep',       type: 'string' },                   // failed branch only
-            { name: 'error',            type: 'string' },                   // failed branch only
-            { name: 'cleanup_manifest', type: 'array' },                    // failed branch only
+            { name: 'status',              type: 'string',  required: true },   // 'completed' | 'failed' (branch field)
+            { name: 'workflowId',          type: 'string',  required: true },
+            { name: 'workflowVersion',     type: 'number' },                   // null if the workflow had no version
+            { name: 'trace',               type: 'array',   required: true },
+            { name: 'failedStep',          type: 'string' },                   // failed branch only
+            { name: 'error',               type: 'string' },                   // failed branch only
+            { name: 'cleanup_manifest',    type: 'array' },                    // failed branch only
+            { name: 'compensation',        type: 'array' },                    // failed branch with Saga compensations
+            { name: 'compensation_failed', type: 'boolean' },                  // failed branch when a Saga compensation failed
         ],
         description: 'Execute a workflow with input parameters',
         ai: true
@@ -134,13 +135,15 @@ const methods = [
         ],
         // Alias of orchestrator.workflow.run — identical runner.run output (see above).
         returns_schema: [
-            { name: 'status',           type: 'string', required: true },   // 'completed' | 'failed' (branch field)
-            { name: 'workflowId',       type: 'string', required: true },
-            { name: 'workflowVersion',  type: 'number' },
-            { name: 'trace',            type: 'array',  required: true },
-            { name: 'failedStep',       type: 'string' },
-            { name: 'error',            type: 'string' },
-            { name: 'cleanup_manifest', type: 'array' },
+            { name: 'status',              type: 'string',  required: true },   // 'completed' | 'failed' (branch field)
+            { name: 'workflowId',          type: 'string',  required: true },
+            { name: 'workflowVersion',     type: 'number' },
+            { name: 'trace',               type: 'array',   required: true },
+            { name: 'failedStep',          type: 'string' },
+            { name: 'error',               type: 'string' },
+            { name: 'cleanup_manifest',    type: 'array' },
+            { name: 'compensation',        type: 'array' },
+            { name: 'compensation_failed', type: 'boolean' },
         ],
         description: 'Execute a workflow with input parameters (short alias of orchestrator.workflow.run)',
         ai: true
@@ -302,11 +305,13 @@ const methods = [
             { name: 'steps', type: 'array', required: true },
             { name: 'priority', type: 'number', required: false },
             { name: 'tags', type: 'array', required: false },
+            { name: 'keywords', type: 'array', required: false },
             { name: 'examples', type: 'array', required: false },
             { name: 'negative', type: 'array', required: false },
             { name: 'required_inputs', type: 'array', required: false },
             { name: 'optional_inputs', type: 'array', required: false },
             { name: 'synonyms', type: 'object', required: false },
+            { name: 'resolvers', type: 'object', required: false },
             { name: 'defaults', type: 'object', required: false },
             { name: 'allowed_triggers', type: 'array', required: false },
             { name: 'event_subscriptions', type: 'array', required: false },
@@ -480,48 +485,89 @@ const methods = [
     // category.* delegate to library/category.js. create/delete reserve/release via a Router
     // RPC (system.category.*) so they are not hermetically callable; their schema is static-derived.
     {
-        name: 'orchestrator.category.create', params: [],
+        name: 'orchestrator.category.create',
+        params: [
+            { name: 'key',   type: 'string', required: true, maxLength: 64 },
+            { name: 'type',  type: 'string', maxLength: 16 },
+            { name: 'scope', type: 'string', maxLength: 16 },
+            { name: 'desc',  type: 'string', maxLength: 512 },
+            { name: 'items', type: 'array' },
+            { name: 'meta',  type: 'object' },
+        ],
         returns_schema: CATEGORY_DOC,
         description: 'Create category', ai: true
     },
     {
-        name: 'orchestrator.category.get', params: [],
+        name: 'orchestrator.category.get',
+        params: [{ name: 'key', type: 'string', required: true, maxLength: 64 }],
         returns_schema: CATEGORY_DOC,
         description: 'Get category', ai: true
     },
     {
-        name: 'orchestrator.category.list', params: [],
+        name: 'orchestrator.category.list',
+        params: [{ name: 'includeDeleted', type: 'boolean' }],
         // NOTE: category.list returns a BARE ARRAY of category docs — top-level array, not
         // expressible in the flat object-key dialect. No returns_schema. See codeBugsFlagged.
         description: 'List categories', ai: true
     },
     {
-        name: 'orchestrator.category.update', params: [],
+        name: 'orchestrator.category.update',
+        params: [
+            { name: 'key',  type: 'string', required: true, maxLength: 64 },
+            { name: 'type', type: 'string', maxLength: 16 },
+            { name: 'desc', type: 'string', maxLength: 512 },
+            { name: 'meta', type: 'object' },
+        ],
         returns_schema: CATEGORY_DOC,
         description: 'Update category', ai: true
     },
     {
-        name: 'orchestrator.category.delete', params: [],
+        name: 'orchestrator.category.delete',
+        params: [{ name: 'key', type: 'string', required: true, maxLength: 64 }],
         returns_schema: [{ name: 'success', type: 'boolean', required: true }],
         description: 'Delete category', ai: true
     },
     {
-        name: 'orchestrator.category.item.add', params: [],
+        name: 'orchestrator.category.item.add',
+        params: [
+            { name: 'key',      type: 'string', required: true, maxLength: 64 },
+            { name: 'id',       type: 'string', maxLength: 64, pattern: 'id' },
+            { name: 'label',    type: 'object' },
+            { name: 'desc',     type: 'string', maxLength: 512 },
+            { name: 'parentId', type: 'string', maxLength: 64 },
+            { name: 'meta',     type: 'object' },
+        ],
         returns_schema: CATEGORY_ITEM,
         description: 'Add category item', ai: true
     },
     {
-        name: 'orchestrator.category.item.get', params: [],
+        name: 'orchestrator.category.item.get',
+        params: [
+            { name: 'key', type: 'string', required: true, maxLength: 64 },
+            { name: 'id',  type: 'string', required: true, maxLength: 64, pattern: 'id' },
+        ],
         returns_schema: CATEGORY_ITEM,
         description: 'Get a single category item', ai: true
     },
     {
-        name: 'orchestrator.category.item.update', params: [],
+        name: 'orchestrator.category.item.update',
+        params: [
+            { name: 'key',      type: 'string', required: true, maxLength: 64 },
+            { name: 'id',       type: 'string', required: true, maxLength: 64, pattern: 'id' },
+            { name: 'label',    type: 'object' },
+            { name: 'desc',     type: 'string', maxLength: 512 },
+            { name: 'parentId', type: 'string', maxLength: 64 },
+            { name: 'meta',     type: 'object' },
+        ],
         returns_schema: CATEGORY_ITEM,
         description: 'Update category item', ai: true
     },
     {
-        name: 'orchestrator.category.item.remove', params: [],
+        name: 'orchestrator.category.item.remove',
+        params: [
+            { name: 'key', type: 'string', required: true, maxLength: 64 },
+            { name: 'id',  type: 'string', required: true, maxLength: 64, pattern: 'id' },
+        ],
         returns_schema: [{ name: 'success', type: 'boolean', required: true }],
         description: 'Remove category item', ai: true
     },
@@ -531,7 +577,7 @@ const methods = [
         params: [
             { name: 'token',     type: 'string', required: true,  maxLength: 512 },
             { name: 'expiresAt', type: 'number', required: true },
-            { name: 'sub',       type: 'string', required: false, maxLength: 64, pattern: 'id' }
+            { name: 'sub',       type: 'string', required: false, maxLength: 64 }
         ],
         returns: ['ok'],
         // index.js hard-codes { ok: true } regardless of relay.setToken (which returns void).
@@ -597,7 +643,7 @@ const methods = [
     },
 
     { name: 'methods', params: [], returns: ['methods', 'description'], description: 'Introspection registry', ai: false },
-    { name: 'entities', params: [], returns: ['entities'], description: 'Entity schema discovery', ai: false }
+    { name: 'entities', params: [], description: 'Entity schema discovery', ai: false }
 ];
 
 

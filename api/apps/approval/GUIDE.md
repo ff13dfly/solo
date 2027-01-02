@@ -52,13 +52,18 @@ Solo 审批协议（SAP）：把任意 `service:entity:id` 的**变更意图**�
 approval.policy.set { subjectPattern: "workflow:*", requiredSigners: 2, expiresInSec: 86400 }
 ```
 
-- 之后凡 `gate.open` 的 `subject`（或 `record.request` 的 `target`）命中该模式、
-  **且调用方没显式传**对应参数，就用策略值。**显式参数永远赢**——策略只补空白，零破坏。
+- 之后凡 `gate.open` 的 `subject`（或 `record.request` 的 `target`）命中该模式：
+  - **`requiredSigners`（gate 线安全下限 floor）**：生效阈值取 `Math.max(1, callerRequiredSigners || policy.requiredSigners || default, policy.requiredSigners)`——调用方显式传参**只能调高、不能低于**策略要求的最小签名人数（防调用方传 `1` 绕过多签策略）。
+  - **`expiresInSec`（默认有效期）**：仅在调用方未显式传 `expiresInSec` 时按策略补齐，显式传入时以调用方为准。
 - 匹配规则：**精确 > 最长尾部 `*` glob > 无**（与 Router 事件注册表同一方言）。
   `*` 单独一个是兜底 catch-all。`*` 只能放末尾。
 - `approval.policy.resolve { subject }` 可查"这个 subject 归哪条策略管"——回答
   "开这个门要几个人签"而不用真开一个。
 - record 线策略只取 `expiresInSec`（record 的签名人数由三段链结构决定，不吃 requiredSigners）。
+
+## 分页
+
+- `approval.record.list`、`approval.gate.list`、`approval.policy.list` 均支持 `{ limit?, offset? }`（默认 `limit: 50`），返回 `{ items, total }`。
 
 ## 坑与约定
 
@@ -69,10 +74,7 @@ approval.policy.set { subjectPattern: "workflow:*", requiredSigners: 2, expiresI
   `createdAt/updatedAt/confirmedAt/expiresAt/approvedAt` 皆然。
 - **身份不靠参数传**：申请人/签署人取自 Router 验证过的会话（`ctx.actor`），你只提交内容，
   系统记录"谁在何时对哪个 payloadHash 操作"。自审/独立审批人比较是 uid 字符串比较。
-- **签名可选但两条线签的东西不同**：编码都是 bs58 Ed25519、验签走 `user.key.public`
-  （含已退休历史公钥）。record 段签的是 `stageDigest = sha256("{target}\n{stage}\n{payloadHash}")`；
-  gate 段直接签 `open` 传入的 `digest`——**别混用**。record 段不传 `signature` 即
-  server-attested（仅记录事实）；`approval.gate.sign` 的 `signature` 必填。
+- **签名规则与活跃公钥硬约束**：编码都是 bs58 Ed25519、验签走 `user.key.public` 的**当前活跃 `publicKey`**（已退役/吊销的 `history` 历史公钥**不允许**用于新签名，防旧泄露密钥签批）。record 段签的是 `stageDigest = sha256("{target}\n{stage}\n{payloadHash}")`；gate 段直接签 `open` 传入的 `digest`——**别混用**。record 段不传 `signature` 即 server-attested（仅记录事实）；`approval.gate.sign` 的 `signature` 必填。
 - **可见面收窄**：面向外部 AI 的只有 `record.request/get/list`；`verify/confirm/reject`
   与整条 gate 线是 verifier / 人工 / orchestrator 内部通道（方法级权限由 Router `checkAccess` 把关）。
 - 本服务满足不了你的任务时，把缺口提到 `system.report`（用法见 Router guide §6），

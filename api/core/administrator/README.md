@@ -16,10 +16,16 @@ api/core/administrator/
 ├── config.js             # 配置（端口、Redis key、种子管理员）
 ├── package.json          # 依赖声明
 ├── handlers/
-│   └── introspection.js  # 能力自省
+│   ├── auth.js           # Router Level-3 签名校验与公开方法白名单
+│   ├── entities.js       # 实体声明（空：不托管业务实体）
+│   ├── events.js         # 事件声明
+│   ├── introspection.js  # 能力自省
+│   └── jsonrpc.js        # JSON-RPC 响应封装
 ├── logic/
-│   ├── identity.js       # 身份认证逻辑（核心）
-│   └── error.js          # 错误处理
+│   ├── index.js          # 逻辑聚合入口
+│   ├── identity.js       # 单管理员身份认证、重置与 self.lock
+│   ├── display.js        # Display Protocol 清单存储（SYSTEM:DISPLAY）
+│   └── error.js          # 全队错误队列读取与清理（ERROR:QUEUE:*）
 └── tests/
     ├── identity.test.js
     └── handlers.test.js
@@ -66,7 +72,7 @@ api/core/administrator/
     redis-cli DEL "administrator:user:admin" # 假设用户名为 admin
     ```
 2.  **重新投放种子**：
-    在 `api/core/administrator/` 目录下重新创建一个 `seed.json` 文件（内容包含初始的 `username` 和 `login_hash`）。
+    在 `api/core/administrator/` 目录下重新创建一个 `seed.json` 文件（必须包含 `username`、`salt`、`iterations` 和 `login_hash` 四个字段，缺 `salt`/`iterations` 会导致客户端 PBKDF2 派生失败）。
 3.  **重新验证并重置**：
     使用临时密码登录后，通过 System Portal 调用 `admin.password.reset` 设置新密码，系统将再次进入锁定状态。
 
@@ -77,9 +83,8 @@ api/core/administrator/
 ### 方式一：通过 Redis CLI 直接写入
 
 ```bash
-# 生成哈希后，直接写入 Redis
-redis-cli SET "administrator:user:admin" '{"username":"admin","salt":"YOUR_SALT","iterations":200000,"login_hash":"YOUR_HASH","role":"admin"}'
-redis-cli SADD "administrator:users" "admin"
+# 生成哈希后，直接写入 Redis（单管理员模型，无需额外的 users 集合）
+redis-cli -p 6699 SET "administrator:user:admin" '{"username":"admin","salt":"YOUR_SALT","iterations":200000,"login_hash":"YOUR_HASH","role":"admin","permit":{"allow_all":true}}'
 ```
 
 ### 方式二：使用初始化脚本
@@ -91,7 +96,7 @@ const crypto = require('crypto');
 const { createClient } = require('redis');
 
 async function initAdmin(username, password) {
-    const client = createClient();
+    const client = createClient({ url: process.env.REDIS_URL || 'redis://localhost:6699' });
     await client.connect();
 
     const salt = crypto.randomBytes(16).toString('hex');
@@ -111,11 +116,11 @@ async function initAdmin(username, password) {
         iterations,
         login_hash: loginHash,
         role: 'admin',
+        permit: { allow_all: true },
         createdAt: new Date().toISOString()
     };
 
     await client.set(`administrator:user:${username}`, JSON.stringify(userData));
-    await client.sAdd('administrator:users', username);
     
     console.log(`Admin user "${username}" created successfully`);
     console.log('You can now login with the provided password');
@@ -142,27 +147,28 @@ initAdmin(username, password);
 │  前端 (System Portal)                               │
 ├─────────────────────────────────────────────────────┤
 │  1. 用户输入 username + password                    │
-│  2. 调用 login_request 获取 salt + challenge       │
+│  2. 调用 admin.login.request 获取 salt + challenge  │
 │  3. 计算 loginHash = PBKDF2(password+username,     │
 │                             salt, iterations)       │
 │  4. 计算 response = SHA256(challenge + loginHash)  │
-│  5. 调用 login_verify 验证                         │
+│  5. 调用 admin.login.verify 验证                    │
 └─────────────────────────────────────────────────────┘
                         │
                         ▼
 ┌─────────────────────────────────────────────────────┐
 │  后端 (Administrator Service)                       │
-|  - 仅支持单管理员账号 (Single Admin)                |
+│  - 仅支持单管理员账号 (Single Admin)                │
 ├─────────────────────────────────────────────────────┤
-│  login_request:                                     │
+│  admin.login.request:                               │
 │    - 优先从 Redis 加载，无数据则尝试加载 seed.json   │
-│    - 返回 salt, iterations, challenge              │
+│    - 返回 challenge, salt, iterations               │
 │                                                     │
-│  login_verify:                                      │
-│    - 获取用户的 login_hash                          │
+│  admin.login.verify:                                │
+│    - 首次尝试即销毁内存 challenge（防重放/爆破）     │
 │    - 计算 expected = SHA256(challenge + login_hash) │
-│    - 比较 response === expected                    │
-│    - 成功则生成 session token                      │
+│    - 比较 response === expected                     │
+│    - 成功则签发 session:<token> 并记入              │
+│      USER:SESSIONS:__admin__                        │
 └─────────────────────────────────────────────────────┘
 ```
 
@@ -173,9 +179,10 @@ initAdmin(username, password);
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `PORT` | 8680 | 服务端口 |
-| `ROUTER_URL` | http://localhost:8600 | Router 地址 |
-| `ROUTER_PUBLIC_KEY` | - | Router 公钥 (用于 Level 3 安全校验) |
-| `DEBUG` | true | 调试模式 |
+| `REDIS_URL` | `redis://localhost:6699` | Redis 地址 |
+| `ROUTER_URL` | `http://localhost:8600` | Router 地址 |
+| `ROUTER_PUBLIC_KEY` | 内置开发公钥 | Router 公钥（生产必须配置对应公钥，用于 Level 3 安全校验） |
+| `DEBUG` | `true` | 调试模式（设为 `'false'` 关闭） |
 
 ## 运行
 

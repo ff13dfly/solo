@@ -9,6 +9,7 @@ module.exports = {
             payload: {
                 request_id: 'string — 调用方提供的幂等键',
                 data:       'object — 原始 webhook body',
+                meta:       'object? — 可选跨箱/来源信封（含 hop / origin / trace_id 等，仅在调用方传入时携带）',
             },
         },
     ],

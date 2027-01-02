@@ -8,9 +8,9 @@
 
 工作流模板的 CRUD + 执行引擎。一个 workflow 是一串 `steps`，每步调另一个服务的方法；
 新建的模板必须**经他人审核**才能执行。ACTIVE 的 workflow 会被 mcp 适配器映射成 MCP tool。
-`steps[]` 的每项形如 `{ id, service, method, params, compensate? }`，`params` 里可注入
-`$input.* / $config.* / $step.<id>.* / $context.*`（见 config 描述）；`compensate` 指向**另一个** step 的
-id，作为该步的 Saga 回滚（不允许补偿链，补偿步自身不能再带 compensate）。
+`steps[]` 的每项形如 `{ id, service, method, params, condition?, retry?, ignore_error?, idempotency_key?, compensate? }`，`params` 里可注入
+`$input.* / $config.* / $step.<id>.result.* / $step.<id>.status / $context.actor / $context.trigger_actor / $context.trigger_id / $now` 及 JsonLogic `{var}`/`{cat}`/`{+}`（注：当前 `workflow.create/update` 尚未持久化模板级 `defaults`，因此运行期 `$config.*` 等价于 `$input.*`）；`compensate` 指向**另一个** step 的
+id，作为该步的 Saga 逆序回滚（目标补偿步自动排除出正向执行，且不允许补偿链）。
 
 ## 配方一：建模板 → 提审 → ACTIVE → 执行（完整生命周期）
 
@@ -36,31 +36,30 @@ id，作为该步的 Saga 回滚（不允许补偿链，补偿步自身不能再
 
 - **同步**：`orchestrator.workflow.run`（或短别名 `orchestrator.run`）`{ workflowId, input }`——
   行内执行、立即返回 `{ status:'completed'|'failed', trace, ... }`，**不产生 run 实体**。适合要拿结果的调用。
-- **异步**（管理员）：`orchestrator.run.enqueue`——入队后台 worker 执行，产生 **run 实体**（`orchestrator.run.list/get` 可查）。
-  状态机：`RUNNING → DONE / FAILED / STALLED / PAUSED_AWAITING_HUMAN / DEADLETTER`。
+- **异步**（管理员 / 事件 / 定时触发）：`orchestrator.run.enqueue`——入队后台 worker 执行，产生 **run 实体**（`orchestrator.run.list/get` 可查，逐步落盘轨迹调 `orchestrator.run.trace`）。
+  状态集合：`RUNNING | DONE | FAILED | STALLED | PAUSED_AWAITING_HUMAN | RESUMING | ABORTED | DEADLETTER | DEFERRED_COOLING`。
 
-**幂等与重跑**（异步路径）：at-least-once。worker 死在半路会把 run 标 `STALLED`；用 `orchestrator.run.retry`
-从头重驱——**原 triggerId 保留**，已提交的 step 靠幂等键在下游去重，**前提是下游是幂等感知的**。
-瞬时错误自动退避重试（上限 5 次）后进死信队列（DEADLETTER）。
+**幂等、死信复活与事件暂存**（异步路径）：
+- worker 死在半路会把 run 标 `STALLED`；用 `orchestrator.run.retry { id }` 从头重驱（置 `RESUMING`）——**原 triggerId 保留**，已提交的 step 靠幂等键在下游去重；
+- 瞬时错误自动退避重试（上限 5 次）后进 `DEADLETTER`；排障修复下游后可用 `orchestrator.run.revive { id }` 人工复活重跑（受 `RUN_MAX_REVIVES=3` 上限保护）；
+- **待审期事件暂存（Park Queue）与回放**：若事件到达时其唯一订阅 workflow 仍处于 `PENDING_REVIEW`（如首次上线或 `revise` 改版审批中），matcher 会把事件暂存进有界队列 `ORCHESTRATOR:EVENTQ:PARKED`，待模板审批变 `ACTIVE` 后自动释放执行；历史漏消费区间也可用管理员接口 `orchestrator.event.replay { stream, from?, to?, limit? }` 按流范围补跑（受幂等去重锁保护）。
 
 **权限缺口暂停**：bot permit 不够覆盖某 step，run 转 `PAUSED_AWAITING_HUMAN` 并给 ops 发告警；
-管理员用 `orchestrator.run.grant { id, methods }` 一次性放行并重入队，或 `orchestrator.run.abort` 放弃。
+管理员用 `orchestrator.run.grant { id, methods }` 一次性放行并重入队（置 `RESUMING`），或 `orchestrator.run.abort { id, reason? }` 放弃（置 `ABORTED`）。
 
 ## 配方三：下线 / 改版一个 workflow
 
 - `orchestrator.workflow.deprecate`：**只对 ACTIVE**，ACTIVE → `DEPRECATED`（"退役一个上线模板"，与丢弃草稿的 delete 分开审计）。
 - `orchestrator.workflow.delete`：软删（标 `DELETED`，不真删，保留执行历史），任意状态可用，是钝器/应急路径。
-- `orchestrator.workflow.restore`：把 DELETED/REJECTED/DEPRECATED 拉回 **`PENDING_REVIEW`**——
-  **永远回到重审**，绝不直接复活成 ACTIVE（旧签名一律作废）。
-- 改内容用 `orchestrator.workflow.update`：ACTIVE 模板的 `steps`/`resolvers`/`require_actor_permit` 被**冻结**
-  （改不动，防绕过审批）；改 PENDING 模板的这些字段会**作废在途的审批签名**（digest 变了）。
+- `orchestrator.workflow.restore`：把 DELETED/REJECTED/DEPRECATED 拉回 **`PENDING_REVIEW`**（`restore` 本身不限制提交者调用，因为它绝不直接复活成 ACTIVE，旧签名一律作废，恢复后仍须由**另一人** `approve`）。
+- 改内容用 `orchestrator.workflow.update`：ACTIVE 模板的 7 个行为字段（`steps` / `resolvers` / `allowed_triggers` / `event_subscriptions` / `input_schema` / `strict_result` / `require_actor_permit`）被**冻结**（直接改会 `-32005`）；若需修改这些字段，传 `revise: true` 将模板升级版本号并退回 `PENDING_REVIEW` 重新走审批；改 PENDING 模板的这些字段会**作废在途的审批签名**（digest 变了）。
 
 ## 坑与约定
 
-- **自审禁止**：approve / restore 换人做；submitter 不能给自己的模板投票。
+- **自审禁止**：`approve` 必须换人做（`approver ≠ submittedBy`，同一 uid 只计一票）。
 - **时间戳是毫秒数字**（`createdAt/updatedAt/...` 均 `Date.now()`），**不是 ISO 字符串**——别当字符串解析。
 - **软删语义**：delete 不物理删；判"存活"看 `status`（DELETED/REJECTED/DEPRECATED 都不是可执行态），别只看存在与否。
 - **外键命名** `{targetService}Id`：跑的时候用 `workflowId`，不是 `id`。
 - **提报限流**（非管理员建模板）：每人默认 10 次/小时 + 全局 PENDING 积压上限 100，超了 `FORBIDDEN`。
-- `run.enqueue / list / get / grant / abort / retry / trace` 及 `token.* / control.*` 都是**管理员**方法。
+- `run.enqueue / list / get / grant / abort / retry / revive / trace`、`event.replay` 及 `token.* / control.*` 都是**管理员**方法。
 - 本服务满足不了你的任务时，把缺口提到 `system.report`（用法见 Router guide §6），不要绕野路子。

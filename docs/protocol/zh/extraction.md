@@ -1,35 +1,32 @@
 # AI 辅助产品信息提取协议 (Extraction Protocol)
 
 > [!NOTE]
-> 本协议的提取能力已实现,但调用方法名以代码为准:使用 `agent.image.parse`(`mode='product'`),非旧文档的 `agent.image.product`。
+> 本协议的提取能力已实现（覆盖 `gemini` / `qwen` / `openai` / `bitexing` / `ollama` / `solo-peer`）：图像提取调用 `agent.image.parse`（通用视觉解析或 `mode: 'product'` 商品结构化提取），纯文本 / 蒸馏 DOM 结构化提取调用 `agent.text.parse({ text, schema?, model?, think? })`。
 
 ## 1. 目标概述
 本协议定义了利用 AI 的视觉识别（Vision）和多语言处理能力，通过产品实拍照片自动提取、翻译并更新产品信息的标准化流程。
 
 ### 核心设计原则
-- **无状态 AI 调用**：前端传递预处理后的 Base64 图像，Agent 仅负责实时解析，不存储中间状态。
+- **无状态 AI 调用**：前端传递预处理后的 Base64 / Data URI 图像（`qwen`/`openai`/`bitexing` 亦支持公网 HTTP(S) URL），`agent` 仅负责实时解析，不存储中间状态。
 - **前端暂存 (Staging)**：识别结果缓存在前端预览区，由用户人工确认。
-- **类目驱动 (Category-Driven)**：提取规则（Schema）由类目元数据动态下发。
-- **松耦合上下文**：通过通用的 `meta` 参数传递业务相关的非结构化上下文。
+- **类目驱动 (Category-Driven)**：提取规则（`schema`）由类目元数据或业务方动态下发。
+- **多图角色标注**：通过 `images: [{ image, mimeType?, role? }]` 与 `prompt` 传递多视角语义角色（注：`agent.image.parse` 无顶层 `meta` 参数）。
 
 ---
 
 ## 2. 交互流程
 
 ### 第一阶段：规则下发 (Discovery)
-- **Schema 获取**：前端从所属分类的 `meta.ai_extraction_schema` 获取字段定义。
-- **Meta 准备**：前端根据业务场景准备扩展元数据（如图片角色：正面、铭牌等）。
+- **Schema 获取**：前端从所属分类或业务配置获取目标 JSON `schema` 字段定义。
+- **多图准备**：前端根据业务场景准备多张图片视角（如正面、铭牌、标签等）。
 
 ### 第二阶段：采集与压缩 (Ingestion)
-- **客户端预压缩**：利用 Canvas 将长边限制在 1200px 左右，转换为 JPEG (0.7-0.8 质量)。
-- **角色标记**：为每张图片附加语义角色，通过 API 的 `meta` 参数透传。
+- **客户端预压缩**：利用 Canvas 将长边限制在 1200px 左右，转换为 JPEG/WebP（单图 ≤ 10MB，多图合计 ≤ 24MB）。
+- **角色标记**：在 `images[]` 元素上附加可选 `role` / `mimeType`，并在 `prompt` 中补充业务提示。
 
 ### 第三阶段：AI 语义解析 (Analysis)
-- **接口调用**：发送 `Base64[] + Schema + Meta` 至 `agent.image.parse`（产品结构化提取通过 `mode='product'` 参数启用）。
-- **解析逻辑**：
-    - **跨图整合**：AI 自动整合多张照片的上下文。
-    - **置信度计算**：为每个字段返回 0-100 的 `confidence`。
-    - **自动裁剪**：返回 `bounding_box` 坐标。
+- **接口调用**：调用 `agent.image.parse({ image?, images?, prompt?, schema?, mode?, lang?, model?, think? })`（产品分组结构化提取传 `mode: 'product'` 与 `images[]`）。
+- **返回契约**：统一返回 `{ success, text?, data?, metadata }`；当传入 `schema` 时，`data` 为解析后的结构化 JSON 对象（若需字段级 `confidence` 或 `bounding_box`，在 `schema` / `prompt` 中显式声明即可）。
 
 ### 第四阶段：本地化校验 (Localization & Verification)
 - **事实溯源**：区分内容是“原生提取 (Extracted)”还是“AI 翻译 (Translated)”。

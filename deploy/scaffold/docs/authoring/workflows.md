@@ -79,27 +79,29 @@ redis-cli --raw GET AGENT:CAPABILITY_SNAPSHOT:ZH
 | `retry` | number | ❌ | 失败重试次数（指数退避），默认 0 |
 | `ignore_error` | boolean | ❌ | true 时该 step 失败不终止整条 workflow |
 | `result_schema` | Schema[] | ❌ | 校验该 step 返回；默认只告警，`strict_result:true` 时违例即失败 |
-| `compensate` | object | ❌ | 补偿声明（仅写进失败清单供人工处理，**引擎不会自动执行**它） |
+| `compensate` | string | ❌ | **Saga 补偿目标 `step.id`（字符串，严禁传对象）**：引用本 `steps[]` 中另一条补偿步骤的 `id`；被引用步骤在正向执行中自动跳过，当后续 `ignore_error:false` 步骤失败时**由引擎按已提交逆序自动执行**（带跨重启耐久游标 `compensationProgress`，失败发 `EVENT:WORKFLOW:DEAD_LETTER`） |
+| `idempotency_key` | string | ❌ | 可选幂等键（支持 `$` 变量解析，未传时由引擎在补偿/调度链路按需注入） |
 
-> **不是原子的**：step 3 失败不会回滚 step 1/2。失败时引擎产出一份 `cleanup_manifest`（已提交的 step + 它们的 `compensate` 声明）供人工善后。非关键步骤用 `ignore_error:true`。
+> **不是数据库级原子回滚，而是 Saga 逆序补偿**：step 3 失败时，引擎自动逆序执行已成功 step 绑定的 `compensate` 步骤，并产出 `cleanup_manifest` + `compensation` 结果报告（非关键步骤用 `ignore_error:true`）。
 >
 > ⚠️ 协议草案的 `type:"agent_consensus"` 多 Agent 共识 step **当前引擎不执行**——别用。每个 step 都按 RPC step 处理。
 
-### 3.1 `$` 变量（参数注入）
+### 3.1 `$` 变量与参数表达式（参数注入）
 
-`params` 里任何**以 `$` 开头的字符串**会在该 step 执行前、从执行上下文里 just-in-time 解析。根只有这四个：
+`params` 里任何**以 `$` 开头的字符串**（或内嵌的 JsonLogic `{"var":...}` / `{"cat":[...]}` / `{"+":[...]}` 对象节点）会在该 step 执行前、从执行上下文里 just-in-time 解析。根只有这五个：
 
 | 前缀 | 来源 | 例 |
 |------|------|----|
 | `$input.*` | 触发时传入的 input（同步调用参数 / 事件 payload） | `$input.itemId`、`$input.data.userId` |
-| `$config.*` | input 叠加在 defaults 上——当前 defaults 不可设，故**等价于 `$input.*`** | `$config.itemId` |
+| `$config.*` | input 叠加在 defaults 上——当前 `workflow.create/update` 未持久化 `defaults`，故**实际等价于 `$input.*`** | `$config.itemId` |
 | `$step.{id}.result.*` | 前序 step 的返回值 | `$step.load.result.status` |
-| `$context.*` | **只读**触发溯源：`actor` / `trigger_source` / `trigger_id` | `$context.actor` |
+| `$context.*` | **只读**触发溯源：`actor`（执行者）/ `trigger_actor`（事件原始引发者）/ `trigger_source` / `trigger_id` | `$context.trigger_actor` |
+| `$now` | 当前执行时刻毫秒时间戳（epoch ms，亦可在表达式中写 `{"var":"now"}`） | `$now` |
 
 规则：
-- 整个字符串必须以 `$` 起头才会被解析（`"$input.x"` ✅；`"id-$input.x"` ❌ 不做插值，原样传）。
+- `$` 字符串引用必须整个字符串以 `$` 起头（`"$input.x"` ✅；`"id-$input.x"` ❌ 不会做模板插值——需要拼接字符串时用 JsonLogic 对象 `{"cat": ["id-", {"var": "input.x"}]}`）。
 - 解析不到 → 该 key 从参数里**删除**（不会传 `undefined`）。
-- 根不在 `input/config/step/context` 内 → 返回 undefined（所以 resolver 输出要落到 `$input.*`，见 §7）。
+- 根不在 `input/config/step/context/now` 内 → 返回 undefined（所以 resolver 输出要落到 `$input.*`，见 §7）。
 - `$context.*` 是溯源信息，**绝不可当鉴权依据**。
 
 ### 3.2 嵌套取值 & 事件信封
@@ -204,14 +206,14 @@ create  ──►  PENDING_REVIEW  ──►  approve(审批人 ≠ 提交人)  
 ## 9. 最常见的 5 个错（踩了直接挂）
 
 1. `condition` 写成字符串 → 被判假，step 永远跳过。**必须 JsonLogic 对象**。
-2. 用了 `$resolved.x` / `$consensus.x` → 解析不到。引擎只有 `input/config/step/context` 四个根。
-3. 用了 `type:"agent_consensus"` → 当前引擎不执行，按普通 RPC step 处理后报错。
-4. 拼了自己 permit 没覆盖的方法 → footprint 预审整条 403。
-5. 以为 `create` 完就能 run → 必须先被**另一个人** approve 转 ACTIVE。
+2. 用了 `$resolved.x` / `$consensus.x` / `$env.x` → 解析不到。引擎只有 `input/config/step/context/now` 五个根。
+3. 把 `compensate` 写成内联对象 `{ service, method, params }` → `workflow.create` 直接 `-32602` 拒绝（必须填同一 `steps[]` 中目标补偿步骤的 `id` 字符串）。
+4. `condition` 写成字符串或用了 `type:"agent_consensus"` → 字符串条件恒跳过，共识 step 引擎不执行。
+5. 拼了自己 permit 没覆盖的方法或以为 `create` 完就能 `run` → footprint 预审整条 403，且新建模板必须由**另一个人** `approve` 转 `ACTIVE`。
 
 ---
 
-## 附：示例（`examples/`）
+## 附：示例（`workflow-examples/`）
 
 | 文件 | 演示 |
 |------|------|

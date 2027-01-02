@@ -1,6 +1,9 @@
-# 履约生命周期建模 (Fulfillment Lifecycle Modeling)
+# 履约生命周期建模 (Fulfillment Lifecycle Modeling — 早期概念稿)
 
-本文档基于 `import/state-01` 和 `import/state-02` 的状态机设计稿整理，旨在通过抽象的履约状态机指导 Solo·AI 未来微服务的开发与建模。
+> [!NOTE]
+> 本文为早期业务领域建模概念稿。`@solo/fulfillment` 已作为独立通用声明式状态机服务落地（端口 `8050`，状态跃迁事件统一发布至 `EVENT:FULFILLMENT:STATE`）；接入与 Profile 编写规范请查阅 [`../GUIDE.md`](../GUIDE.md) 与 [`../../../../docs/protocol/zh/fulfillment.md`](../../../../docs/protocol/zh/fulfillment.md)。
+
+本文档基于 `import/state-01` 和 `import/state-02` 的状态机设计稿整理，旨在通过抽象的履约状态机指导 Solo·AI 微服务的开发与建模。
 
 ## 1. 核心理念：状态驱动开发
 履约过程被抽象为一个单向推进的生命周期，每个阶段由特定的**推进条件 (Propulsion Conditions)** 触发，并受到 **拦截条件 (Interception Conditions)** 的约束。

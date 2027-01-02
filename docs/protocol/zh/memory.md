@@ -3,9 +3,12 @@
 ---
 
 > **协议版本**: 1.1.0  
-> **状态**: 稳定 (Stable)  
+> **状态**: 🟢 纯客户端实现（`client/mobile`，服务端无状态）  
 > **作者**: Fuu  
 > **许可证**: Apache 2.0
+
+> [!NOTE]
+> **实现范围说明**：本协议完全在客户端本地实现（见 `client/mobile/src/hooks/useMemory.ts`），**服务端无任何记忆存储实体或专属 RPC**。客户端在发起意图识别或参数追问前，将本地 STM/LTM 经 `formatMemoryString()` 拼为字符串，作为可选 `memory` 字段传入 `agent.purpose` / `agent.focus`（JSON-RPC 对象参数：`{ text, memory }` 或 `{ workflow_id, user_input, memory }`）。
 
 ---
 
@@ -235,12 +238,13 @@ LTM 与三种 STM 上下文一起，经 `formatMemoryString()` 渲染为 `[Long-
 ### 4.1 方法签名
 
 ```javascript
-agent.purpose(prompt, memory)
+// JSON-RPC 调用：method = "agent.purpose", params 为对象
+rpc('agent.purpose', { text: prompt, memory })
 ```
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `prompt` | string | ✅ | 用户输入文本 |
+| `text` | string | ✅ | 用户输入文本（≤ 4000 字符） |
 | `memory` | string | ❌ | 格式化后的记忆上下文字符串 |
 
 ### 4.2 Memory 参数格式
@@ -252,11 +256,11 @@ agent.purpose(prompt, memory)
 ```javascript
 // 对话上下文
 const memory = "User: 查找 Alpha 项目\nAgent: 找到 3 个项目";
-agent.purpose("打开第一个", memory);
+rpc('agent.purpose', { text: "打开第一个", memory });
 
 // 修正上下文
 const memory = "Previous: send_email, missing: recipient";
-agent.purpose("发给 Bob", memory);
+rpc('agent.purpose', { text: "发给 Bob", memory });
 ```
 
 ### 4.3 设计理由

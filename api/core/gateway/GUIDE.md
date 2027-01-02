@@ -10,8 +10,7 @@
 提供商调用（SMTP/Resend、阿里云/Twilio、任意 HTTP 端点）。是 ingress（入站
 webhook）的镜像。
 
-**外部 AI 一般不直接调本服务。** 大多数方法 `ai:false`，只有 `gateway.email.send`
-/ `gateway.sms.send` 标了 `ai:true`。真正的驱动者是内部服务经 Router relay 调用：
+**外部 AI 一般不直接调本服务。** 大多数方法 `ai:false`，只有 `gateway.email.send`、`gateway.sms.send` 与 `gateway.imap.poll` 标了 `ai:true`。真正的驱动者是内部服务经 Router relay 调用：
 - **notification worker** 是主消费者——它带队列、重试、死信，最终 `relay.call('gateway.{channel}.send')`。
 - **user/passport** 直连 `gateway.email.send` / `gateway.sms.send` 投递 OTP。
 - **nexus sentinel** 配置里带 webhook target，触发 `gateway.webhook.send`。
@@ -56,13 +55,18 @@ webhook）的镜像。
    - `idempotencyKey`: 自动映射为对端 `ingress.ingest` 的 `request_id`（若含 `:` / `/` 等非 `PATTERNS.id` 字符如 `notification` 或 `fulfillment` 任务键，自动确定性 SHA-256 归一化并在 `meta.idempotency_key` 保留原键），两端去重贯通。
    - `meta`: 可选跨箱信封，gateway 自动把 `meta.hop` 加 1（`hop >= 3` 发前即拦，防 A→B→A 事件风暴）。
    - 返回：`provider: 'solo'`，正常接受带 `stream` 与 `duplicate: boolean`；若被对端 `dataSchema`/防注入扣入复核队列，诚实返回 `{ success: false, held: true, status: 422, violations }`（对端已收下待审，不触发重试风暴）；`401`/`403`/`502` 抛错并释放本箱 `idempotencyKey` 供恢复后重发。
+3. **群自定义机器人（`target: 'dingtalk' | 'wecom' | 'feishu'`）**：
+   - `url`：各平台官方群机器人 Webhook 地址（白名单校验域名：`oapi.dingtalk.com`、`qyapi.weixin.qq.com`、`open.feishu.cn` / `open.larksuite.com`）。
+   - `secret`：钉钉 `SEC...`（Query HMAC-SHA256 加签）或飞书加签密钥（Body HMAC-SHA256 加签）；企业微信自定义机器人无独立加签密钥（鉴权在 URL `key=`）。
+   - `payload`：支持归一化 `{ title?, text/markdown }` 或平台原生消息结构；可选 `atMobiles`（手机号数组）、`atUserIds`（平台用户 ID 数组）、`isAtAll`（布尔）自动注入 `@提醒`（钉钉 Markdown 会自动把缺失的 `@手机号` 补入文本以触发客户端高亮）。
+   - **业务错误分级与全链路脱敏**：即使上游 HTTP 200，适配器也会解析平台 `errcode`/`code`——鉴权失败、关键词不匹配、机器人停用等标为永久错误（直入 DLQ 不盲目重试），频控限流标为临时错误（退避重试）；投递台账与错误日志自动脱敏 URL 中的 `access_token`/`key`/`hook` 参数，绝不落明文凭据。
 
 ## 配方四：查"到底发出去了没"（投递台账 + 回执）
 
 每次 send（三个通道都算）都会写一行 `delivery` 实体，返回值里带 `deliveryId`：
 
 - `gateway.delivery.get { id }` —— 看单条。
-- `gateway.delivery.list { page?, limit?, search? }` —— 看台账，新的在前。
+- `gateway.delivery.list { limit?, offset?, keyword? }` —— 看台账，新的在前（`keyword` 匹配 `target`/`channel`/`provider`/`deliveryStatus`；注意**不支持** `page` 或 `search`）。
 - `gateway.delivery.update { id, deliveryStatus, detail? }` —— **回执回流**（见下）。
 
 关键字段 **`deliveryStatus`**（≠ 实体生命周期 `status`）：
@@ -106,8 +110,16 @@ storage 拉元数据 + 字节，两条邮件通道（smtp/api）都透传。上�
 - 并发撞同一个 key（前一次还在飞）→ 抛**临时错**（`already in flight`，不带 `httpStatus`），
   让调用方退避重试，重试时命中回放。
 
-notification worker 已自动带 key：`notification:{messageId}:{channel}:{resolved target}`。
+notification worker 已自动带 key（`webhook` 通道对目标 URL 做 SHA-256 指纹哈希后拼入 `notification:{messageId}:webhook:{urlHash}`，防止群机器人 `access_token`/`key` 落入 Redis 去重键名）。
 自己直连 gateway 时**建议也带**：上游任何重试都可能在"提供商已收下但响应超时"处重复投递。
+
+## 配方八：轮询入站邮箱与提取验证码（`gateway.imap.*`）
+
+1. 先建 IMAP 账号：`gateway.imap.create { name, host, port?, secure?, user, pass, mailbox?, options?, clientId? }`（默认强制隐式 TLS `993`；密码需 `GATEWAY_SECRET_KEY` 加密落盘，回包永不暴露 `pass`；163 等厂商需传 IMAP `ID` 扩展时可设 `clientId`）。
+2. 先探活：`gateway.imap.test { id }` → `{ success, message, mailbox }`。
+3. 轮询收件箱：`gateway.imap.poll { imapId, mailbox?, sinceMs?, fromContains?, subjectContains?, unseenOnly?, markSeen?, limit?, extractOtp?, includeBody?, saveAttachmentsToStorage?, clientId? }`（`ai: true`）。
+   - `extractOtp: true` 会从主题/正文中自动提取候选验证码；
+   - `saveAttachmentsToStorage: true` 会经 `system.gateway` relay bot 把邮件附件转存至 `storage.asset` 并返回 `assetId`（避免大附件 Base64 穿 Router）。
 
 ## 事件（nexus sentinel 可订阅）
 

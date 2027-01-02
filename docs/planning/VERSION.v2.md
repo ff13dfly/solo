@@ -43,8 +43,8 @@ server-attested 执行）。2026-07-03 拆分把能「只加不破」的项全�
 
 | 线 | 一句话 | 现状 |
 |----|--------|------|
-| **A. 联邦级联（SOLO Bridge）**（原 E 线） | ~~SOLO_A 经 `bridge` 服务分发请求到下游 SOLO_{1..n}~~ → **2026-09-03 收敛（§3.0）**：箱子互为对方 Router 的客户端——调方法用 bot token，投递用对方 ingress 的 API key，传输 = `gateway.webhook.send`（solo 模式）→ `ingress.ingest`；**平行处理与租户隔离统一走这个形状**（每租户/每平行单元一套独立网格） | frame 只欠 gateway 一个 solo 目标模式（`BACKLOG.md` §3，v1.x 只加不破）；签名 / principal / 独立服务收窄为**跨运营方档**；同机多箱不需 TLS，跨机走公网 https |
-| **B. 部署瘦身 / 动态插件平台**（原 F 线） | 瘦内核 + 按配置从 registry/CAS 拉服务工件，不再一个全量 bundle | esbuild 把全部服务打进固定 `solo.js`（~7.7MB）；构建时切片 + 内核依赖瘦身已判定「只加不破」、v1.1.x 可先行（§4.3-A/§4.4） |
+| **A. 联邦级联（SOLO Bridge）**（原 E 线） | ~~SOLO_A 经 `bridge` 服务分发请求到下游 SOLO_{1..n}~~ → **2026-09-03 收敛（§3.0）**：箱子互为对方 Router 的客户端——调方法用 bot token（`library/peer-relay.js`），投递用对方 ingress 的 API key，传输 = `gateway.webhook.send`（solo 模式）→ `ingress.ingest`；**平行处理与租户隔离统一走这个形状**（每租户/每平行单元一套独立网格） | ✅ **同运营者档已落地（`v1.3.3`–`v1.3.5`：`target: 'solo'` + `meta.hop` + `peer-relay.js` + `/health.bundle`）**；签名 / principal / 独立服务收窄为**跨运营方档**；同机多箱不需 TLS，跨机走公网 https |
+| **B. 部署瘦身 / 动态插件平台**（原 F 线） | 瘦内核 + 按配置从 registry/CAS 拉服务工件，不再一个全量 bundle | esbuild 默认把全部服务打进固定 `solo.js`（~7.9MB）；**构建时切片 `--services` + 移除 `@solana/web3.js`/死依赖已先行落地**（§4.3-A/§4.4）；生产单进程 `monolith` 模式与动态拉取见 [`production-driven-roadmap.md`](./production-driven-roadmap.md) 6a |
 
 ---
 
@@ -61,7 +61,7 @@ server-attested 执行）。2026-07-03 拆分把能「只加不破」的项全�
 ### 2.2 B 线 · 部署瘦身 / 动态插件平台
 - **真·动态拉取插件平台（v2 主体）**：瘦内核 + 按配置从 registry/CAS 拉服务工件，告别固定全量 bundle。详见 §4.3-B。
 - **多产物（中间档）**：内核 + 每服务各打一个 bundle，base 按配置 `dynamic require`。详见 §4.3-C。
-- 🔨 **（v1.1.x 可先行，不占 v2）构建时切片 `--services` + 内核依赖瘦身**（换 `@solana/web3.js`、清死依赖）：
+- ✅ **（`v1.1.x` 已先行落地，不占 v2）构建时切片 `--services` + 内核依赖瘦身**（换 `@solana/web3.js`、清死依赖）：
   详见 §4.3-A / §4.4 + [`BACKLOG.md`](./BACKLOG.md) §4。
 
 ### 2.3 裁决台账（出主线的项，历史记录不删）
@@ -125,11 +125,9 @@ server-attested 执行）。2026-07-03 拆分把能「只加不破」的项全�
 
 不需要总控箱；不新增服务、实体、方法名；对 `api/router/` 零改动。
 
-**frame 唯一要加的：`gateway.webhook.send` 一个 solo 目标模式**（只加不破，v1.x，`BACKLOG.md` §3）——
+**frame 新增的：`gateway.webhook.send` `target: 'solo'` 目标模式（✅ 已于 `v1.3.3`–`v1.3.5` 落地，配合 `library/peer-relay.js` 与 `fulfillment` `peer_rpc_with_callback`）**——
 JSON-RPC 信封（`request_id` 取 `idempotencyKey`，一键贯穿发方账本与收方去重）· `Authorization: ApiKey` 头 ·
-解析 ingress 回执（`duplicate` / 422 held 如实透出）· 放行同机 loopback 的 Router 目标（同机多箱是 §3.4-④ 立的第一里程碑，
-现有闸会拦死第一跳）· 信封 `meta.hop` 环路刹车。现状是**同一 frame 的出口与入口不说同一种话**（gateway 发裸 JSON + HMAC，
-ingress 收 JSON-RPC + ApiKey），两个 SOLO 箱子今天不能直插。
+解析 ingress 回执（`duplicate` / 422 held 如实透出）· 放行同机 loopback 的 Router 目标 · 信封 `meta.hop` 环路刹车。此前同一 frame 的出口与入口不说同一种话（gateway 发裸 JSON + HMAC，ingress 收 JSON-RPC + ApiKey），现已双向闭合。
 
 **§3.1–§3.6 原文的地位**：mesh Ed25519 签名 / `aud` / nonce / 外网格 principal / capability 预检 / 独立 bridge 服务，
 全部**收窄为「跨运营方档」条件依赖**，与 §2.3 actor-claim、§3.4-④ fieldmask 同一个重启条件——**出现跨运营方联邦**。
@@ -141,9 +139,7 @@ ingress 收 JSON-RPC + ApiKey），两个 SOLO 箱子今天不能直插。
 - §3.6 **#8**（重复执行）：ingress `(source, request_id)` SET NX + gateway 投递账本 `idempotencyKey`。
 - §3.6 **#1**（`aud`）：per-pair 秘密下隐式成立（发给 B 的信封 C 验不过）；一箱一把公钥时才需显式 → 跨运营方档。
 
-**未按构造成立、要做的**：§3.6 **#5** 环路刹车 → 信封 `meta.hop`（随 solo 模式一起做；消息语义下 A→B→A 只可能由 B 的
-订阅者**显式**再投回造成，没有 RPC 式自动转发扇出，一个计数就够）。**版本握手** → 靠 `BACKLOG.md` §3「bundle 运行时自报版本」，
-落地后 ping 自然带出，不是 bridge 自己的机制。**#3** callee 钉定 → TLS 证书，跨机公网 https 两侧已有。
+**未按构造成立、已随 `v1.3.3` 补齐的**：§3.6 **#5** 环路刹车 → 信封 `meta.hop`（`MAX_SOLO_HOPS = 3`）；**版本握手** → `deploy/gen-entry.js` 播种 `global.__SOLO_BUNDLE_VERSION__` 并由 `library/health.js` `/health.bundle` 暴露；**#3** callee 钉定 → TLS 证书，跨机公网 https 两侧已有。
 
 **语义改动**：§3.5「同步转发为默认」→ **「投递为默认」**。每次跨箱交互的终点是落到某一箱的 ingress 存档
 （[`v2-bridge-interaction.md`](./v2-bridge-interaction.md) §2 存档确认制、§7 不做同步跨箱调用链）——交互规格本来就这么写，
@@ -534,16 +530,14 @@ bot 在这里的角色是**权限模板**而非身份（`spec-passport-identity-
 - **B. 真·动态拉取插件平台（大 = v2 主体）**：瘦内核 + 按配置从 registry/CAS 拉服务工件。要：每服务独立打包 + 分发机制 +
   **工件完整性签名（正好接 A 线 mesh-key）** + 版本。SOLO 有 CAS（SHA-256）能当工件仓、bundle 已字节可复现 + `SHA256SUMS`。
 
-### 4.4 内核依赖瘦身（与切片正交，v1.1.x 可先行）
-- 🔴 **`@solana/web3.js`（14 MB!）只为在 `library/auth.js` + `library/router-auth.js` 里解析 Ed25519 `PublicKey`** →
-  换成已在依赖里的 `tweetnacl`/`bs58`（`bs58.decode` 出 bytes 直接喂 nacl verify）。这是**内核**依赖，胖了**每一个**部署 = 最大单点收益。
-  复杂度低，但 crypto 敏感 → 靠现有 `auth-handshake.test.js` 兜。**注意 `router-auth.js` 在 `api/library/`、不在受保护的 `router/`，不需授权。**
-- 🟠 agent 的 `openai`（9.8MB）+ `@google/generative-ai` 在 bundle 里且只 agent 用 → 切片不含 agent 时自然省掉。
-- ⚪ 死依赖 `xlsx/jimp/jsqr/jszip/multer`（全仓无 `require`）可清——但它们只瘦 `node_modules`、**不在 bundle 里**，不解决 `solo.js` 大小。
+### 4.4 内核依赖瘦身（✅ 已先行落地，历史记录保留）
+- ✅ **`@solana/web3.js`（14 MB!）已移除** → 已替换为 `tweetnacl` + `bs58`（`router/handlers/keypair.js`、`library/auth.js`、`library/router-auth.js`），全仓零 `require`。
+- 🟠 agent 的 `openai`（9.8MB）+ `@google/generative-ai` 在 bundle 里且只 agent 用 → `build.sh --services` 切片不含 agent 时自然省掉。
+- ✅ 死依赖 `xlsx/jimp/jsqr/jszip/multer` 已从 `api/package.json` 清除。
 
-### 4.5 顺手翻出的破绽（清理项）
-- `api/monolith-entry.js` 已 **stale**：只列 9 个服务，缺 nexus/notification/ingress/approval（CLAUDE.md 还指它当本地全栈入口）。
-- `api/package.json` 的 `"start": "node deploy/launcher.js"` 指向**不存在的文件**（死引用）。
+### 4.5 顺手翻出的破绽（✅ 已清理，`BACKLOG.md` §4.4）
+- ✅ `api/monolith-entry.js` 已补齐全部 14 个服务（含 nexus/notification/ingress/approval/mcp）。
+- ✅ `api/package.json` 的 `"start"` 已修正为 `"node monolith-entry.js"`。
 
 > **版本归属**：A（切片）+ §4.4 内核依赖瘦身 + §4.5 清理 = **"只加不破"，v1.1.x 可先行**（已登记 [`BACKLOG.md`](./BACKLOG.md) §4）；
 > C/B（多产物 / 动态拉取插件平台）= **v2 主体**。

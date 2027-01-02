@@ -65,7 +65,7 @@ node api/autocheck/checker.js api/router --rules=bind-address,floating-promise
 | **工程结构** | 必须包含 `index.js`, `config.js`, `handlers/introspection.js` |
 | **安全规范** | 必须使用 Ed25519 握手，禁止明文存储敏感信息 |
 | **RPC 协议** | 必须遵循 JSON-RPC 2.0，方法名需符合 `service.entity.action` 约定 |
-| **数据一致性** | 强制使用 Entity Factory 模式，必须实现逻辑软删除 (`is_deleted`) |
+| **数据一致性** | 强制使用 Entity Factory 模式（或显式 `// SAFE: external-store` / `// SAFE: singleton`），校验 `softDelete` 声明与 `status: 'DELETED'` 行为一致性及大载荷/`retention` 分页安全 |
 | **性能与稳定** | 检测未清理的定时器、内存泄漏风险、浮动 Promise、未限制的并发 |
 | **可观测性** | 禁止使用 `console.log`（必须使用内置 Logger），必须补全 `returns` 描述 |
 | **时间字段** | 时刻一律 epoch ms（例外须在 `entities.js` 标 `format: 'iso'`）；禁止对数值时刻字段调 `Date.parse()`；时间字段应走 `clock.now()` |

@@ -1,7 +1,7 @@
 # 报表协议 (Report Protocol)
 
 > [!WARNING]
-> **实现状态：未实现（设计草案）。** 本文档描述的报表 DSL 执行引擎在当前代码中**没有任何对应实现**（见 `todo.md` P3）。代码里现有的 `system.report` 是一个 AI 反馈收集接口（`api/router/handlers/report.js`），与本协议描述的报表 DSL 无关，请勿混淆。判断“什么已实现”以 `CLAUDE.md` §2 真实服务清单为准。
+> **实现状态：未实现（设计草案）。** 本文档描述的报表 DSL 执行引擎在当前代码中**没有任何对应实现**（见 [`../../planning/BACKLOG.md`](../../planning/BACKLOG.md)）。代码里现有的 `system.report` / `system.report.{list,update}` 是 AI 运行时反馈工单收集接口（`api/router/handlers/report.js`），与本协议描述的报表 DSL 无关，请勿混淆。判断“什么已实现”以 `CLAUDE.md` §2 真实服务清单为准。
 
 ---
 
@@ -68,11 +68,11 @@ interface ReportDefinition {
 
 ---
 
-## 3. 动态参数与数据源 (Source & Params)
+## 4. 动态参数与数据源 (Source & Params)
 
 支持通过 `${params.key}` 语法注入运行时参数。
 
-### 3.1 数据源定义
+### 4.1 数据源定义
 ```json
 "source": {
   "service": "user",        // 目标微服务
@@ -86,12 +86,12 @@ interface ReportDefinition {
 }
 ```
 
-### 3.2 默认参数策略
+### 4.2 默认参数策略
 如果运行时未提供参数，引擎将抛出 `MISSING_PARAM` 错误，除非配置了 `defaults` (TBD)。
 
 ---
 
-## 4. 处理流水线 (Pipeline)
+## 5. 处理流水线 (Pipeline)
 
 引擎按照数组顺序线性执行算子 (Stream Processing)。
 

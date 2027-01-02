@@ -30,9 +30,9 @@ Solo Approval Protocol (SAP) 定义了一套标准化的异步审批与核实协
 | `id` | `uuid` | 协议实例唯一标识 |
 | `target` | `string` | 目标实体表达式 (格式: `service:entity:id`) |
 | `payload` | `Operation[]` | 具体的变更操作数组 |
-| `state` | `enum` | 状态机标识: `INIT` / `DISPATCHED` / `PENDING` / `DONE` / `REJECTED` / `EXPIRED`（`status` 被实体工厂保留给软删生命周期,故状态机用 `state`） |
-| `expiresAt` | `number?` | 可选过期时间戳（epoch ms，由 `expiresInSec` 派生；读取或操作时若已超时自动惰性转为 `EXPIRED`） |
-| `evidence` | `object` | 包含 `request` / `verify` / `confirm` / `reject` 各阶段时间戳、操作人、摘要及 Ed25519 签名信息的存证对象 |
+| `state` | `enum` | 状态机标识: `INIT` / `DISPATCHED` / `DONE` / `REJECTED` / `EXPIRED`（`status` 被实体工厂保留给软删生命周期,故状态机用 `state`） |
+| `expiresAt` | `number?` | 可选过期时间戳（epoch ms，由 `expiresInSec` 或匹配 `policy` 派生；读取或操作时若已超时自动惰性转为 `EXPIRED`） |
+| `evidence` | `Evidence[]` | 按阶段追加的存证**数组**，每项记录 `{ stage, actor, payloadHash, timestamp, method, publicKey, signature, reason? }` |
 
 ### 3.2 操作原子 (Operation)
 `payload` 中的每一个元素描述一个具体的属性变更：
@@ -73,9 +73,9 @@ stateDiagram-v2
 - `approval.record.get/list`: 标准的查询接口，支持按 `target`、`state` 定向筛选。
 
 ### 5.2 多重签名闸门（`approval.gate.*`）
-- `approval.gate.open`: 针对任意 `{ subject, digest, requiredSigners?, expiresInSec? }` 开启 m-of-n 多签闸（若配置了匹配 `subject` 的 `policy`，自动以策略的 `requiredSigners` 为下限）。
-- `approval.gate.sign`: 审批人签名（禁止发起人自签、禁止同一人重复签；支持校验 `user.key.public` Ed25519 签名），凑齐 `requiredSigners` 后状态由 `PENDING` 转为 `APPROVED`。
-- `approval.gate.reject`: 任一有权限审批人驳回闸门（`PENDING` → `REJECTED`）。
+- `approval.gate.open`: 针对任意 `{ subject, digest, requiredSigners?, expiresInSec? }` 开启 m-of-n 多签闸，初始状态为 **`OPEN`**（若配置了匹配 `subject` 的 `policy`，**策略的 `requiredSigners` 作为强制安全下限 `max(caller, policy)`**，调用方只可调高不可降低）。
+- `approval.gate.sign`: 审批人签名（禁止发起人 `submitterUid` 自签、禁止同一人重复签；支持校验 `user.key.public` 当前激活 Ed25519 签名），凑齐 `requiredSigners` 后状态由 `OPEN` 转为 `APPROVED`。
+- `approval.gate.reject`: 任一有权限审批人驳回闸门（`OPEN` → `REJECTED`）。
 - `approval.gate.get/list`: 查询多签闸门状态与已收集的签名列表。
 
 ### 5.3 审批策略配置（`approval.policy.*`）
@@ -88,17 +88,9 @@ stateDiagram-v2
 为了确保协议的**松耦合**，SAP 不强制绑定特定的权限微服务（如 `Authority`），而是定义了一套标准的“权限提供者 (Permission Provider)”接口规范。
 
 ### 6.1 权限归口与 `core/user` 集成
-SAP 默认深度集成 Solo 系统的中心化身份体系：
-- **无感校验**：`Approval` 服务通过请求上下文（Context）中的 `user.permit` 对象进行权限判断。该对象由 `router` 在握手阶段从 `core/user` 缓存中提取并注入。
-- **权限定义**：在 `user.permit.services` 中定义对 `approval.record` 相关方法的访问权。
-- **针对 Target 的动态鉴权**：
-  - `Approval` 服务会验证用户的 `permit` 是否包含对目标实体（如 `commodity:product`）的“审批权”。
-  - 这种设计避免了 `Approval` 服务去主动调用 `Authority`，实现了**运行时解耦**。
-
-### 6.2 Authority 的角色定位（可选组件）
-在 SAP 架构中，`Authority` 服务被定位为“管理平面”而非“执行逻辑”：
-- **管理态**：`Authority` 负责在后台配置复杂的权限逻辑，并将结果推送到 `core/user` 的 `permit` 中。
-- **运行态**：`Approval` 服务仅与 `core/user` 的数据打交道。如果系统中没有 `Authority`，直接通过 `core/user` 修改 `permit` 依然能跑通审批流。
+SAP 深度集成 Solo 系统的中心化身份与网关鉴权体系：
+- **Router 方法级守门**：谁能调用 `approval.record.*` / `approval.gate.*` 由 Router `checkAccess` 根据 `user.permit.services.approval` 统一拦截；`approval.policy.{set,delete}` 与 `approval.token.*` 在服务层额外强制校验 `isAdmin`。
+- **职责分离（SoD）**：`Approval` 服务在自身逻辑层强制校验三方独立主体（`applicant ≠ verifier ≠ confirmer`）及多签互异性（`signer ≠ submitterUid`），无需感知目标业务服务的内部 Schema（注：历史规划中的 `Authority` 服务已裁撤收归 `core/user`，见 [`authority.md`](./authority)）。
 
 ### 6.3 AI 辅助决策 (AI Decision Support)
 - **预审机器人**：AI 根据 `payload` 的对比值进行风险测评（如：价格跌幅预警）。
@@ -113,16 +105,16 @@ SAP 默认深度集成 Solo 系统的中心化身份体系：
 - **签名内容 (Data to Sign)**：
   - `approval.record.*`：对阶段规范化摘要 `stageDigest = sha256("${target}\n${stage}\n${payloadHash}")`（hex 字符串 UTF-8 字节流）进行签名（可通过 `user.key.sign` 或客户端私钥生成）。
   - `approval.gate.sign`：对闸门绑定的 `gate.digest`（UTF-8 字节流）进行签名。
-- **存证结构 (Evidence Structure)**：
+- **存证单项结构 (`record.evidence[i]`)**：
   ```json
   {
-    "by": "uid-verifier",
-    "at": 1700000000000,
+    "stage": "request | verify | confirm | reject",
+    "actor": "uid-verifier",
     "payloadHash": "sha256-hex-of-canonical-payload",
-    "digest": "sha256-hex-of-target-stage-payloadHash",
-    "publicKey": "Base58 编码的公钥（server-attested 模式为 null）",
-    "signature": "Base58 编码的 Ed25519 签名（server-attested 模式为 null）",
-    "attestedBy": "ed25519 | server"
+    "timestamp": 1700000000000,
+    "method": "solana:ed25519 | server-attested",
+    "publicKey": "Base58 编码的当前激活公钥（server-attested 模式为 null）",
+    "signature": "Base58 编码的 Ed25519 签名（server-attested 模式为 null）"
   }
   ```
 - **验证逻辑**：`Approval` 服务经 `relay` 调 `user.key.public({ uid })` 获取当前激活公钥，通过 `nacl.sign.detached.verify` 校验签名合法性，确立不可否认性。
@@ -138,7 +130,7 @@ SAP 默认深度集成 Solo 系统的中心化身份体系：
 ### 7.2 多重签名与过期 (Multi-sig & Expiry)
 > 🟢 **已实现**：由 `approval.gate.{open,sign,reject,get,list}` 与 `record.request({ expiresInSec })` 提供。
 
-- **多签支持**：`approval.gate` 支持 m-of-n 逻辑（`requiredSigners`，如 3 人中有 2 人独立签名才转为 `APPROVED`），且强制校验签名人互异且不等于发起人 `openedBy`。
+- **多签支持**：`approval.gate` 支持 m-of-n 逻辑（`requiredSigners`，如 3 人中有 2 人独立签名才由 `OPEN` 转为 `APPROVED`），且强制校验签名人互异且不等于发起人 `submitterUid`。
 - **生存期管理**：`record` 与 `gate` 均支持 `expiresInSec`（派生 `expiresAt`），超时后自动转入 `EXPIRED` 终态，拒绝后续 `verify` / `confirm` / `sign`。
 
 ---

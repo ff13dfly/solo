@@ -1,21 +1,20 @@
 # Agent 上下文组装协议 (Agent Context Assembly Protocol)
 
 > [!NOTE]
-> **实现状态:v1 已落地(2026-06-05)。** 核心三件套已在 `api/core/nexus/` 实现并通过 e2e:
-> `context.guard`(JsonLogic 触发判断)+ `context.data_fetchers`(DAG 声明式拉只读数据)+
-> `context.system_prompt_template`(`{{event.*}}/{{fetch.*}}/{{agent.*}}` 插值渲染)。
-> 事件到达 → nexus 在投递前装配 → 产出 Context Payload 进 Agent inbox。
-> **`context.autorun=true` 时再闭合一步**:nexus 把渲染好的 prompt 直接交给 `agent` 服务的 LLM
-> (`agent.chat`)、产出回填 `context.output`,实现 event→装配→**LLM**→产出 全链路(§11)。
-> 判断引擎复用 `api/library/jsonlogic.js`(与 fulfillment 共享)。
+> **实现状态：`v1.4.10` 已落地。** 核心四件套已在 `api/core/nexus/` 实现并通过 e2e：
+> `context.guard`（JsonLogic 触发判断）+ `context.data_fetchers`（DAG 声明式拉只读数据）+
+> `context.system_prompt_template`（`{{event.*}}/{{fetch.*}}/{{sentinel.*}}/{{output.*}}` 插值渲染）+
+> `context.emit`（声明式事件回投）。
+> 事件到达 → nexus 在投递前装配 → 产出 Context Payload 进 Sentinel inbox（或经 `gateway.webhook.send` 出站投递）。
+> **`context.autorun` 开启时再闭合一步**：nexus 把渲染好的 prompt 作为 `instruction`、装配数据作为 `context` 直接交给 `agent.decide`（指令与数据物理隔离），结构化决策回填 `context.output`（§11）。
+> 判断引擎复用 `api/library/jsonlogic.js`（与 fulfillment、orchestrator 共享）。
 >
-> **本版与原草案的两点接地修正**(原草案早于 ADR 1.4.1 写就):
-> 1. **授权不再依赖 `authority.role.get`**(authority 服务不存在)。改为:配置时**只读后缀**静态闸 +
->    运行时经 **nexus 服务账号**(`library/relay.js`)发起、Router `checkAccess` 用其 permit 动态兜底。见 §5.1。
-> 2. **投递:inbox 轮询(模式 C)+ autorun 内建闭环已通**;webhook/sse 这两种**外部** Agent runtime 出口尚未就绪(`gateway.webhook.send` 缺失,见 README / toFix)。
+> **本版与原草案的两点接地修正**（原草案早于 ADR 1.4.1 写就）：
+> 1. **授权不再依赖 `authority.role.get`**（`authority` 服务已裁撤）。改为：配置时**只读后缀**静态闸 + Per-Sentinel `system.*` Bot permit 预审，运行时经 `relay.callAs(botToken, ...)` 发起、Router `checkAccess` 动态兜底。见 §5.1。
+> 2. **投递：inbox 轮询（模式 C）、`autorun` 内建闭环与 `webhook` 出站（`gateway.webhook.send`）均已跑通**；`sse` 通道尚未实现并在 `nexus.sentinel.broadcast` / `notification.config.set` 处显式 fail-closed 拒绝（`-32602`）。
 >
-> 示例中的 `crm` 等业务服务**不存在**(SOLO 是纯框架,见 `CLAUDE.md` §2),仅作声明式配置形态的示意。
-> **未尽事项**(按 Agent 各自 bot token 执行 fetch、webhook/sse 投递、`agent.update` 改 context)见 §11.2。
+> 示例中的 `crm` 等业务服务**不存在**（SOLO 是纯框架，见 `CLAUDE.md` §2），仅作声明式配置形态的示意。
+> **未尽事项**：仅剩 §10 人机协同（协同会话 Token / 权限叠加 / 双归因审计）仍为草案（见 §11.2）。
 
 ---
 
@@ -54,7 +53,7 @@ Nexus Role Schema（见 `api/core/nexus/README.md` §4）定义了 Agent 的身�
 |------|------|
 | **可组合** | 复用 Solo 已有的 RPC 方法，无需专属数据通道 |
 | **声明式** | 由 `role_schema.context` 配置驱动，不写代码 |
-| **权限内** | 所有 fetcher 方法必须在 Agent 的 `authority_role` 授权范围内，创建时静态校验 |
+| **权限内** | 所有 fetcher 方法（及开启 `autorun` 时的 `agent.decide`）必须是只读后缀且落在该 Sentinel 绑定的 `authorityRole`（`system.*` Bot）`permit` 范围内，创建/更新时预审 + 运行时 Router `checkAccess` 兜底 |
 | **只读约束** | 组装过程只调用读操作，不产生副作用 |
 | **透明可审计** | 组装步骤记录在 Nexus 事件日志中 |
 
@@ -76,20 +75,17 @@ Agent 收到 Context Payload，开始工作
 
 ## 2. Role Schema 扩展
 
-在 Nexus Role Schema 基础上新增可选字段 `context`：
+在 Nexus Sentinel Schema（`nexus.sentinel.create` / `update`）中支持可选字段 `context`：
 
 ```json
 {
-  "role_id": "bot:workflow_auditor",
   "name": "工作流安全审核 AI",
   "description": "审核 PENDING_REVIEW 工作流，结构校验 + 风险分级",
-  "authority_role": "bot:workflow_auditor",
-  "event_subscriptions": ["EVENT:WORKFLOW:STATUS:PENDING_REVIEW"],
-  "reachability": {
-    "mode": "webhook",
-    "url": "http://internal-auditor/webhook",
-    "secret": "..."
-  },
+  "authorityRole": "system.workflow_auditor",
+  "track": "external",
+  "eventSubscriptions": ["EVENT:WORKFLOW:STATUS"],
+  "reachability": "webhook",
+  "webhookUrl": "https://internal-auditor.example.com/webhook",
 
   "context": {
     "system_prompt_template": "你是工作流安全审核员，专责审核 PENDING_REVIEW 状态的工作流。\n\n待审工作流：\n{{fetch.workflow}}\n\n提交人：{{fetch.submitter.name}}（{{fetch.submitter.email}}）",
@@ -98,14 +94,12 @@ Agent 收到 Context Payload，开始工作
       {
         "key": "workflow",
         "method": "orchestrator.workflow.get",
-        "params": { "id": "{{event.workflow_id}}" },
-        "result_path": "data"
+        "params": { "id": "{{event.payload.workflow_id}}" }
       },
       {
         "key": "submitter",
-        "method": "authority.user.get",
-        "params": { "userId": "{{fetch.workflow.created_by}}" },
-        "result_path": "data",
+        "method": "user.profile",
+        "params": { "uid": "{{fetch.workflow.created_by}}" },
         "depends_on": ["workflow"],
         "on_error": "fallback",
         "fallback": { "name": "未知用户" }
@@ -145,9 +139,10 @@ Agent 收到 Context Payload，开始工作
 
 | 命名空间 | 来源 | 示例 |
 |---------|------|------|
-| `event` | 触发此次组装的事件 Payload | `{{event.workflow_id}}` |
+| `event` | 触发此次组装的 Router 事件信封（业务载荷在 `event.payload.*`） | `{{event.payload.workflow_id}}` |
 | `fetch` | 已完成的 data_fetcher 结果 | `{{fetch.workflow.name}}` |
-| `agent` | 本 Agent 的档案字段 | `{{agent.name}}`, `{{agent.role_id}}` |
+| `sentinel` | 本 Sentinel 的档案字段（`id` / `name` / `authorityRole`） | `{{sentinel.name}}`, `{{sentinel.authorityRole}}` |
+| `output` | `context.autorun`（`agent.decide`）返回的结构化决策（供 `context.emit` 模板引用） | `{{output.decision}}` |
 
 ### 3.1 路径语法
 
@@ -200,7 +195,7 @@ Nexus 根据 `depends_on` 构建有向无环图（DAG），同层无依赖的 fe
 [risk_score]              ← 依赖 risk_config
 ```
 
-循环依赖在 `nexus.agent.create` 校验阶段检测并拒绝。
+循环依赖在 `nexus.sentinel.create` / `update` 校验阶段检测并拒绝。
 
 ---
 
@@ -209,27 +204,27 @@ Nexus 根据 `depends_on` 构建有向无环图（DAG），同层无依赖的 fe
 ```
 事件到达 Nexus Stream Consumer
         ↓
-查路由表 → 找到目标 Agent 档案，读取 role_schema.context
-        ↓（context 不存在则跳至最后一步）
-① 解析事件 Payload → 建立 {{event.*}} 命名空间
+查路由表 → 找到目标 Sentinel 档案，读取 sentinel.context
+        ↓（context 不存在则直接将扁平事件信封原样投递至 notification）
+① 执行 guard（若声明且为假则整条跳过）→ 建立 {{event.*}} / {{sentinel.*}} 命名空间
         ↓
-② 按 DAG 顺序执行 data_fetchers
-   · Nexus 系统账号经 Router 调用各 RPC 方法
+② 按 DAG 顺序执行 data_fetchers（单 fetcher 超时 NEXUS_FETCHER_TIMEOUT_MS 默认 8s）
+   · 经 relay.callAs(sentinelBotToken) 调用各只读 RPC 方法
    · 同层 fetcher 并行，层间串行
    · 将 result_path 提取的结果挂载到 {{fetch.<key>}} 命名空间
         ↓
-③ 渲染 system_prompt_template（变量插值）
+③ 渲染 system_prompt_template（变量插值；缺失路径渲染为空串 ""）
         ↓
-④ 组装 Context Payload（见 §6）
+④ 若开启 autorun：调 agent.decide → 结果入 context.output；若满足 context.emit → 经 event.emit 回投事件总线
         ↓
-委托 notification 投递（Webhook / SSE）
+⑤ 组装 Context Payload（见 §6）→ 委托 notification 写入 Inbox 并按规则（如 Webhook）投递
 ```
 
 ### 5.1 执行权限（已接地：双层授权）
 
-> **接地修正**：原草案靠 `authority.role.get(authority_role)` 取 `allow_methods` 做配置时子集校验。但 **authority 服务不存在**（ADR 1.4.1：bot 账号统一走 `user.bot.*`）。v1 改为下面的**双层**模型——配置时纯静态闸 + 运行时 Router 动态兜底，不依赖任何不存在的服务。
+> **接地修正**：原草案靠 `authority.role.get(authority_role)` 取 `allow_methods` 做配置时子集校验。但 **authority 服务不存在**（ADR 1.4.1：bot 账号统一走 `user.bot.*`）。v1 改为下面的**双层**模型——配置时纯静态闸 + Bot permit 预审，运行时 Router 动态兜底，不依赖任何不存在的服务。
 
-**① 配置时（`nexus.agent.create`，纯函数静态校验，`api/core/nexus/logic/context.js#validateContext`）**
+**① 配置时（`nexus.sentinel.create` / `update`，静态校验 + Bot permit 预审）**
 
 ```
 nexus.agent.create 的 context 校验：
@@ -326,9 +321,9 @@ data_fetchers 与 `autorun`（`agent.decide`）的 RPC 调用优先使用 **Sent
 
 | 场景 | 处理 |
 |------|------|
-| 模板渲染失败（变量路径不存在且无 fallback） | 组装失败，事件进死信队列 |
-| DAG 执行超时（单个 fetcher 超过 5 秒） | 视为 RPC 调用失败，按 `on_error` 处理 |
-| Nexus 系统账号 Token 失效 | 组装失败，告警，事件进死信队列 |
+| 模板插值变量路径不存在 | `interpolate()` 安全渲染为空字符串 `""`（不抛错）；fetcher 结果为 `null` 则按该 fetcher 的 `on_error` 处置 |
+| DAG 执行超时（单个 fetcher 超过 `NEXUS_FETCHER_TIMEOUT_MS`，默认 8 秒） | 视为 RPC 调用失败，按 `on_error` 处理 |
+| Sentinel 专属 `system.*` Bot Token 缺失或失效 | 组装失败（不静默回退高权账号），事件留 PEL 退避重试，超限进 `NEXUS:DLQ` |
 
 ### 7.3 投递可靠性：成功才 ack + 退避重试 + 死信（✅ 已实现）
 
@@ -347,45 +342,40 @@ data_fetchers 与 `autorun`（`agent.decide`）的 RPC 调用优先使用 **Sent
 
 | 风险 | 缓解措施 |
 |------|----------|
-| fetcher 越权读取 | 创建时静态校验 method ∈ authority_role.allow_methods |
-| fetcher 触发写操作 | 创建时检查方法动作后缀；Nexus 账号的 permit 也仅授读方法 |
-| Prompt Injection | `system_prompt_template` 由管理员在 `nexus.agent.create` 时写入，不接受用户输入 |
-| fetch 结果注入模板 | `{{fetch.key}}` 整体插值时对 `}}` 转义，防止注入闭合插值语法 |
-| 横向数据获取 | fetcher params 只可引用 `{{event.*}}`、`{{fetch.*}}`、`{{agent.*}}`，不能硬编码其他 Agent 的 ID |
-| Payload 传输安全 | Webhook 投递附带 HMAC-SHA256 签名（Nexus `reachability.secret`）；SSE 通道已有 Bearer 鉴权 |
+| fetcher 越权读取 | `create`/`update` 预审 `data_fetchers`（及 `autorun` 时的 `agent.decide`）⊆ 该 Sentinel `system.*` Bot 的 `permit`，运行时经 `relay.callAs` 受 Router `checkAccess` 动态强制 |
+| fetcher 触发写操作 | 配置期静态强制只读后缀（`get/list/query/search/count/resolve/info`） |
+| Prompt Injection | `system_prompt_template` 由管理员在 `nexus.sentinel.create`/`update` 时写入；`autorun` 调用 `agent.decide` 时将 `instruction` 与装配 `context` 物理分离 |
+| fetch 结果注入模板 | `{{fetch.key}}` 单趟插值替换（不递归二次展开返回值里的 `{{...}}`） |
+| 横向数据获取 | fetcher params 只可引用 `{{event.*}}`、`{{fetch.*}}`、`{{sentinel.*}}`，无跨 Sentinel 状态共享 |
+| Payload 传输安全 | Webhook 投递支持 `gateway.webhook.send` HMAC-SHA256 签名与 SSRF 防护；`sse` 未实现，配置时 fail-closed 拒绝 |
 
 ---
 
 ## 9. 完整示例
 
-### 9.1 工作流审核 Agent（多步骤依赖）
+### 9.1 工作流审核 Sentinel（多步骤依赖）
 
 ```json
 {
-  "role_id": "bot:workflow_auditor",
   "name": "工作流安全审核 AI",
   "description": "审核 PENDING_REVIEW 工作流，结构校验 + 风险分级",
-  "authority_role": "bot:workflow_auditor",
-  "event_subscriptions": ["EVENT:WORKFLOW:STATUS:PENDING_REVIEW"],
-  "reachability": {
-    "mode": "webhook",
-    "url": "http://internal-auditor/webhook",
-    "secret": "s3cr3t"
-  },
+  "authorityRole": "system.workflow_auditor",
+  "track": "external",
+  "eventSubscriptions": ["EVENT:WORKFLOW:STATUS"],
+  "reachability": "webhook",
+  "webhookUrl": "https://internal-auditor.example.com/webhook",
   "context": {
     "system_prompt_template": "你是工作流安全审核员。\n\n待审工作流（JSON）：\n{{fetch.workflow}}\n\n提交人：{{fetch.submitter.name}}\n\n请输出 PASS / LOW / MEDIUM / HIGH 并附说明。",
     "data_fetchers": [
       {
         "key": "workflow",
         "method": "orchestrator.workflow.get",
-        "params": { "id": "{{event.workflow_id}}" },
-        "result_path": "data"
+        "params": { "id": "{{event.payload.workflow_id}}" }
       },
       {
         "key": "submitter",
-        "method": "authority.user.get",
-        "params": { "userId": "{{fetch.workflow.created_by}}" },
-        "result_path": "data",
+        "method": "user.profile",
+        "params": { "uid": "{{fetch.workflow.created_by}}" },
         "depends_on": ["workflow"],
         "on_error": "fallback",
         "fallback": { "name": "未知用户" }
@@ -395,28 +385,27 @@ data_fetchers 与 `autorun`（`agent.decide`）的 RPC 调用优先使用 **Sent
 }
 ```
 
-### 9.2 CRM 跟进建议 Agent（并行获取）
+### 9.2 CRM 跟进建议 Sentinel（并行获取，示意业务服务）
 
 ```json
 {
-  "role_id": "bot:crm_advisor",
   "name": "客户跟进建议 AI",
-  "authority_role": "bot:crm_advisor",
-  "event_subscriptions": ["EVENT:CRM:OPPORTUNITY:STALE"],
-  "reachability": { "mode": "sse" },
+  "authorityRole": "system.crm_advisor",
+  "track": "internal",
+  "eventSubscriptions": ["EVENT:CRM:OPPORTUNITY:STALE"],
+  "reachability": "polling",
   "context": {
     "system_prompt_template": "你是销售顾问助手。\n\n商机信息：{{fetch.opportunity}}\n\n客户历史活动（最近 5 条）：{{fetch.activities}}\n\n请给出具体的下一步跟进建议。",
     "data_fetchers": [
       {
         "key": "opportunity",
         "method": "crm.opportunity.get",
-        "params": { "id": "{{event.opportunity_id}}" },
-        "result_path": "data"
+        "params": { "id": "{{event.payload.opportunity_id}}" }
       },
       {
         "key": "activities",
         "method": "crm.activity.list",
-        "params": { "opportunityId": "{{event.opportunity_id}}", "limit": 5 },
+        "params": { "opportunityId": "{{event.payload.opportunity_id}}", "limit": 5 },
         "result_path": "items"
       }
     ]
@@ -426,19 +415,20 @@ data_fetchers 与 `autorun`（`agent.decide`）的 RPC 调用优先使用 **Sent
 
 > `opportunity` 与 `activities` 无依赖关系，Nexus 并行执行，减少等待时间。
 
-### 9.3 无 context 的简单事件 Bot
+### 9.3 无 context 的简单事件 Sentinel
 
 ```json
 {
-  "role_id": "bot:event_logger",
   "name": "事件记录 Bot",
-  "authority_role": "bot:event_logger",
-  "event_subscriptions": ["EVENT:SALE:ORDER:CREATED"],
-  "reachability": { "mode": "webhook", "url": "http://logger/hook", "secret": "..." }
+  "authorityRole": "system.event_logger",
+  "track": "external",
+  "eventSubscriptions": ["EVENT:SALE:ORDER:CREATED"],
+  "reachability": "webhook",
+  "webhookUrl": "https://logger.example.com/hook"
 }
 ```
 
-此时 Agent 收到的 Payload 中 `context.system_prompt` 为空字符串，`context.data` 为 `{}`。
+未声明 `context` 时，Nexus 不包装 `{ event, context }` 外壳，直接将扁平解析后的标准事件信封投递至该 Sentinel 的 Inbox / Webhook（与 §6 说明一致）。
 
 ---
 
@@ -500,10 +490,10 @@ Agent 的 `authority_role` 通常被严格限制在最小权限集（只读、�
 
 ### 10.4 协同会话 Token（权限叠加）
 
-人加入时，`authority` 服务签发一个**短生命周期的协同会话 Token**：
+人加入时，由 `core/user`（原草案写 `authority`，已收归 `user`）签发一个**短生命周期的协同会话 Token**：
 
 ```
-authority.collab.create({ agent_id, collaborator_id: userId, session_id })
+user.collab.create({ sentinel_id, collaborator_id: userId, session_id })
   → 返回 collab_token（TTL 30 分钟，可续期）
 ```
 
@@ -582,7 +572,7 @@ Agent + 协同人（workflow_manager）可用：
 | Agent 任务完成 | Agent 返回终态信号，Nexus 自动结束协同会话 |
 | 人被强制踢出 | 管理员调用 `nexus.collab.revoke` |
 
-会话结束时 `authority` 吊销 `collab_token`，后续调用被 Router 拒绝。
+会话结束时 `core/user` 吊销 `collab_token`，后续调用被 Router 拒绝。
 
 ### 10.8 安全约束
 
@@ -606,7 +596,7 @@ Agent + 协同人（workflow_manager）可用：
 | `{{namespace.path}}` 插值（支持 `event` / `fetch` / `sentinel` / `output`） | 同上 `interpolate()` |
 | JsonLogic 判断引擎（`guard` / `emit_when`，§2.1） | `api/library/jsonlogic.js`（与 `fulfillment`、`orchestrator` 共享同一原语） |
 | 动态流发现与事件投递接入点 | `api/core/nexus/logic/stream.js#discoverStreams` + `deliverEvent` |
-| **每-Sentinel 专属 Bot Token 最小权限执行** | `api/core/nexus/logic/identity.js`（`nexus.sentinel.token.set/status/clear`）+ `relay.callAs` |
+| **每-Sentinel 专属 Bot Token 最小权限执行** | `api/core/nexus/logic/identity.js`（`nexus.sentinel.token.set` + `nexus.sentinel.get` 返回 `identity` 状态）+ `relay.callAs` |
 | **`autorun` 结构化决策闭环（装配 → `agent.decide` → `context.output`）** | `stream.js#deliverEvent`：将 `prompt` 作为 `instruction`、装配数据作为 `context` 调用 `agent.decide`（指令与数据物理隔离），结果写入 `context.output` |
 | **`context.emit` 声明式动作回投** | `stream.js#deliverEvent` + `context.js#buildEmittedEvent`：满足 `emit_when` 时自动经 `event.emit` 发射下游事件（带 `parent_event_id` 与幂等 `event_id`） |
 | `context` 字段声明与在线更新 | `api/core/nexus/handlers/introspection.js`（`nexus.sentinel.create` / `nexus.sentinel.update`） |

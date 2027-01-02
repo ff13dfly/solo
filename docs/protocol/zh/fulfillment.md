@@ -50,11 +50,10 @@
   "suspension": null,
   "pending_callbacks": [
     {
-      "tokenId": "fltk_9f8a7b6c5d4e",
+      "tokenId": "cbt_9f8a7b6c5d4e",
       "allowedEvents": ["payment_received", "payment_failed"],
       "expectedTransitionId": "FL-20260311-001-T1",
-      "issuedAt": 1741660462000,
-      "issuedBy": "uid-admin",
+      "createdAt": 1741660462000,
       "expiresAt": 1741664062000
     }
   ],
@@ -62,8 +61,8 @@
     {
       "transition_id": "FL-20260311-001-T0",
       "state": "DRAFT",
-      "event": "created",
-      "reason": "INITIAL",
+      "event": null,
+      "reason": "CREATED",
       "user": "uid-admin",
       "stamp": 1741660412000
     },
@@ -83,12 +82,12 @@
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `tokenId` | string | 回调令牌公开标识（`fltk_...`），明文 `flcb_...` 仅在签发时返回一次，Redis 仅存 SHA-256 |
+| `tokenId` | string | 回调令牌公开标识（`cbt_<12-hex>`），明文 `flcb_...` 仅在签发时返回一次，Redis `FULFILLMENT:CBTOKEN:<sha256>` 仅存哈希与 `issuedBy` |
 | `allowedEvents` | string[] | 允许该令牌触发的 `transition.event` 白名单 |
-| `expectedTransitionId` | string\|null | 绑定的乐观锁轮次 ID（实例若已离开该轮次则回调自动失效） |
-| `issuedAt` | number | 签发时间戳（epoch ms） |
-| `issuedBy` | string | 签发者 uid |
+| `expectedTransitionId` | string\|null | 绑定的乐观锁轮次 ID（实例若已离开该轮次则回调自动失效；`suspend → resume` 自动重绑新轮次） |
+| `createdAt` | number | 签发时间戳（epoch ms） |
 | `expiresAt` | number | 过期时间戳（epoch ms） |
+| `dispatchAmbiguous` | boolean? | `peer_rpc_with_callback` 遇不确定网络/网关超时而保留在途令牌时标为 `true` |
 
 **`suspension` 字段说明（仅在 `fulfillment.instance.suspend` 挂起于 `ASSIST_REQUIRED` 期间非空，`resume` 后清空为 `null`）：**
 
@@ -110,14 +109,13 @@
 |------|------|------|
 | `transition_id` | string | 实例内单调递增的跃迁序号（如 `FL-xxx-T0`、`FL-xxx-T1`），用于 `_tasks` 幂等键派生与 `expectedTransitionId` 乐观并发锁 |
 | `state` | string | 进入该记录时的目标状态 |
-| `event` | string | 触发本次状态变更的事件名（初始创建为 `created`，协办挂起为 `assist_requested`，恢复为 `resume`） |
-| `reason` | string? | 初始创建（`INITIAL`）、超时收割（`TIMEOUT` 或自定义）、强推（`override`）、挂起（`suspend`）的原因说明 |
+| `event` | string\|null | 触发本次状态变更的事件名（初始创建为 `null`，协办挂起为 `assist_requested`，恢复为 `resume`） |
+| `reason` | string? | 初始创建（`CREATED`）、超时收割（`TIMEOUT` 或自定义）、强推（`override`）、挂起（`suspend`）的原因说明 |
 | `resolution` | string? | `resume` 恢复时记录的人工排障结论 |
 | `forced` | boolean? | `fulfillment.instance.override` 管理员强制跳过条件推进时标记为 `true` |
 | `reaped` | boolean? | `fulfillment.instance.reap` 超时自动收割推进时标记为 `true` |
-| `viaCallbackToken` | string? | 经 `fulfillment.instance.callback` 令牌推进时记录消费的 `tokenId` |
 | `meta_update` | object? | 本次跃迁随 `metaUpdate` 传入的增量快照（已递归剔除 `callbackToken` 等敏感键），供事后审计回放当跳守卫输入 |
-| `user` | string | 操作者 uid |
+| `user` | string | 操作者 uid（经 `fulfillment.instance.callback` 推进时记为 `"callback:cbt_..."`） |
 | `stamp` | number | Unix 时间戳（毫秒） |
 
 ### 2.2 履约配置模板 (Fulfillment Profile)
@@ -162,8 +160,10 @@
         {
           "type": "task",
           "service": "notification",
-          "method": "inbox.send",
+          "method": "notification.send",
           "params": {
+            "targetId": "ops",
+            "type": "fulfillment.deposit_confirmed",
             "title": "订金已确认",
             "instanceId": { "var": "instance.id" },
             "sourceId": { "var": "instance.sourceId" }
@@ -224,10 +224,10 @@
 | 字段 | 说明 |
 |------|------|
 | `service` | 目标服务名（须在 Router `setting.task` 白名单中授权 `allowFrom: ['fulfillment']`） |
-| `method` | RPC 方法名（可写短名 `inbox.send` 或全名 `notification.inbox.send`） |
+| `method` | 完整 RPC 方法名（如 `notification.send`；`_tasks` 与静态 Lint 规则 4 均要求写带服务前缀的完整名） |
 | `params` | 调用参数，支持 JsonLogic 变量注入（`var`、`cat`、`+`） |
 | `timeoutMs` | 可选（`1000..120000` 毫秒整数，默认 `5000`，亦可由目标方法自省表 `taskTimeoutMs` 或 Router `TASK_TIMEOUT_MS` 配置）。Router 派发 `_tasks` 时签入 `req.context === 'task'`，并检查响应体 `resp.data?.error`：确定性协议/鉴权/参数拒单不重试，直接写入 `ERROR:QUEUE:router`（`code: 'TASK_RPC_REJECTED'`）；瞬态故障退避重试后写入 `TASK_ERROR` |
-| `delayMs` / `notBefore` | 可选（同时适用于 `type: "task"` 与 `kind: "peer_rpc_with_callback"`）。`delayMs` 支持 `0..7d` 毫秒常量或 JsonLogic 表达式（如 `{ "var": "instance.meta.cooldownMs" }`），`notBefore` 支持绝对时间戳或 JsonLogic 表达式（如推迟至次日 `08:05 CST` 开窗执行）。当有效延迟 `> 0` 时，动作进入持久化 `FULFILLMENT:DELAYED` 有序集并绑定当前 `transition_id`：冷却期间若实例被 `cancel`、`suspend` 或推进至下一跳，到期时自动静默丢弃（零孤儿回调）；`stateTtls` 超时扫描（`reap`）自动豁免合法延迟等待期并以实际发射时刻起算 `ttlMs` |
+| `delayMs` / `notBefore` | 可选（同时适用于 `type: "task"` 与 `kind: "peer_rpc_with_callback"`）。`delayMs` 支持 `0..7d` 毫秒常量或 JsonLogic 表达式（如 `{ "var": "instance.meta.cooldownMs" }`），`notBefore` 支持绝对时间戳或 JsonLogic 表达式（如推迟至次日 `08:05 CST` 开窗执行）。当有效延迟 `> 0` 时，动作进入持久化 `FULFILLMENT:DELAYED` 有序集并绑定当前 `transition_id`，由服务内置 `FULFILLMENT_DELAY_TICK_MS` 定时器（须先供给 `system.fulfillment` relay token）或管理员/服务 Bot 显式调用 `fulfillment.instance.flush({ limit?, dryRun? })` 排空派发：冷却期间若实例被 `cancel`、`suspend` 或推进至下一跳，到期时自动静默丢弃（零孤儿回调）；延迟 `peer_rpc_with_callback` 在实际到期派发刻才签发新鲜 `flcb_` 令牌；`stateTtls` 超时扫描（`reap`）自动豁免合法延迟等待期并以实际发射时刻起算 `ttlMs` |
 
 **`kind: "peer_rpc_with_callback"` 专属字段：**
 
@@ -239,7 +239,7 @@
 | `callback.ttlMs` | 可选，回调令牌有效期（毫秒，默认 60 分钟，上限 7 天） |
 | `paramsFromMeta` | 可选，从 `instance.meta[paramsFromMeta]` 读取业务派单参数并与 `params` 合并，在顶层自动注入 `idempotencyKey`（注：SOLO Router `validateParams` 仅校验已声明参数而不拒绝额外字段；对端方法若需幂等应在 `introspection.js` 中显式声明 `idempotencyKey`，未声明则会被安全忽略）与 `upstream: { instanceId, profileId, sourceId, transitionId, expectedTransitionId, callbackToken, tokenId, allowedEvents, expiresAt, callbackUrl }` |
 | `resultMetaKey` | 可选，合法非敏感字段名。投递成功时将对端返回值（经 `stripSensitiveMeta` 脱敏）原子写回 `instance.meta[resultMetaKey]`（如保存 Steward `bridgeId`/`jobId`）；投递失败时写入 `{ ok: false, error }` |
-| `onError` | 可选，`{ event?: string, metaKey?: string, reasonCode?: string }`。当对端 `endpoint` 未配置或 RPC 投递失败时，引擎立即作废并清理刚签发的 `flcb_` 令牌，将 `{ method, endpoint, code, message, at }` 写入 `meta[metaKey]`，并在当前跃迁锁内携带 `expectedTransitionId` 自动触发 `onError.event`（支持填 Profile 中从目标态出发的事件名，或填内置 `'suspend'` 直接断点挂起至 `ASSIST_REQUIRED`）。此外，含该类动作的 `transition` 响应会附带 `_peerDispatch: [{ actionIndex, method, ok, result?, error? }]` 供调用方即时观测 |
+| `onError` | 可选，`{ event?: string, metaKey?: string, reasonCode?: string }`。当对端 `endpoint` 未配置、命中**确定性拒绝**（如 `-32600..-32604`、`-32000..-32029`、`ECONNREFUSED`/TLS/鉴权失败）或显式配置了 `onError.event` 跳变时，引擎立即作废并清理刚签发的 `flcb_` 令牌，将脱敏 `{ method, endpoint, code, message, at }` 写入 `meta[metaKey]`，并在当前跃迁锁内携带 `expectedTransitionId` 自动触发 `onError.event`（支持填 Profile 中从目标态出发的事件名，或填内置 `'suspend'` 直接断点挂起至 `ASSIST_REQUIRED`）。**不确定超时保留（`v1.4.2+`）**：当未配置 `onError.event` 且对端返回不确定网络/网关超时（如 `-32099`、HTTP `408`/`502`/`503`/`504`、`ETIMEDOUT`/`ECONNRESET`）时，引擎**保留**在途 `flcb_` 令牌并标记 `pending_callbacks[].dispatchAmbiguous = true`，防止对端实际已受理而稍后回调被误判失效。此外，含该类动作的 `transition` 响应会附带 `_peerDispatch: [{ actionIndex, method, ok, result?, error? }]` 供调用方即时观测 |
 
 **`kind: "barrier_checkin"` 专属字段（`v1.8` 已实现）：**
 
@@ -569,15 +569,32 @@ TTL:   无（持久化）
 为避免把 Profile 写成不可调试的「JSON 编程语言」，双层职责划分如下：
 
 - **由 SOLO `fulfillment.profile` 纯 JSON 声明承载**：状态图、条件与证据门禁、活跃单防重、共享资源车道（互斥租约、冷却限流、连带挂起）、跨栈令牌签发与 `peer_rpc_with_callback` 投递、不可逆副作用锁（`once`、`nonRepeatable`）、超时收割、挂起的确定性分诊与有界续跑、批次扇入汇聚。
-- **保留在业务微服务中的无状态领域原子 RPC**（被 `prepare` 或 `actions` 调用）：节点公钥密码学信封封装（如 RSA-OAEP `sealedInputs`）、报表 / 税局 ZIP / PDF 解析与多维对账拆单、业务数据库（PostgreSQL 等）账本写入、图像几何测比与像素处理。这些方法**不得**再自建平行状态字段、裸 Redis 互斥锁 / 等待队列 / 冷却时间戳，或自定义哨兵 Stream 消费者。
+- **留给业务微服务的无状态领域原子 RPC**：这些方法**不得**再自建平行状态字段、裸 Redis 互斥锁 / 等待队列 / 冷却时间戳，或自定义哨兵 Stream 消费者。
+
+### 3.5 声明式 ZSET 二级索引、轻量投影与锁续租重建（`v1.4.9` / `v1.4.10` 已实现）
+
+为避免按主体/店铺/活跃态查询履约列表时退化为全量 `mGet` 扫描与反序列化大体积 `history`（生产实测 `history` 占单据字节 ~72%）：
+
+1. **Profile 声明式元数据索引（`profile.indexMetaFields`）**：
+   - 可选字符串数组（最多 8 个顶层安全标量 `meta` 键，如 `["bookId", "companyId", "storeId"]`，支持 `string <= 256`、有限 `number`、`boolean`）。
+   - **排除在 `execDigest` 之外**（与 `state_meta`、`idPrefix`、`name` 相同）：在已 `APPROVED` 的 Profile 上增删 `indexMetaFields` **不会**使 `approvedDigest` 失效或冻结在途单据。
+   - 引擎在所有实例写路径（`create` / `transition` / `suspend` / `resume` / `update` / `peer` 回写 / `prepare.onError`）的同一 `optimisticUpdate` `MULTI`（`onMulti`）内原子维护按 `createdAt` 排序的 `FULFILLMENT:IDX:{ALL,ACTIVE,PROFILE:<pid>,ACTIVE:<pid>,STATE:<pid>:<state>,META:<pid>:<field>:<sha256-32>}` ZSET；当 `stateGuards[*].terminal` 变更时自动标记 `ACTIVE_STALE:<pid>` 回退安全读路径。
+2. **`fulfillment.instance.list` 快查与投影参数**：
+   - `activeOnly: true`：直读 `ACTIVE` ZSET（自动剔除内置终态与 `stateGuards[*].terminal` 业务终态），使工作台活跃轮询与 `reap` 复杂度降为 `O(活跃单数)`；
+   - `metaFilter: { <field>: <scalar> }`：须同时传 `profileId` 且每个键均已在 `profile.indexMetaFields` 声明（否则返 `-32602`），单条件直走 `ZREVRANGE` `O(log N + limit)`，多条件走流水线 `zScore` 交集；
+   - `includeHistory: false`：响应中剥离 `history` 数组并补齐 `historyCount` 与 `lastTransitionId`；
+   - `metaFields: string[]`（最多 32 个键）：仅投影指定 `meta` 子集；
+   - 支持客户端断连 `req.signal`（`library/abort.js`），中途断开连接时在分片边界提前中止并返回 `-32007`。
+3. **幂等索引回填与重建（`fulfillment.instance.reindex { profileId?, chunkSize? }`）**：
+   - 仅限 `admin` 或 `system.fulfillment` 调用；通过 `withLock(..., { retries: 0, autoExtend: true })` 保证全局单飞（并发调用返 `-32009 CONFLICT`），重建期间自动续期 `FULFILLMENT:IDX:REBUILDING` 标记使在线读请求无缝回退全扫（零半成品脏读），并在收尾执行二阶段并发写对账后置 `GLOBAL_READY`。
 
 ---
 
 ## 4. 安全与约束
 
 ### 4.1 租户隔离与权限过滤
-- **行级租户隔离（`$owner`）**：当调用方携带受限 Passport 约束（`constraints.$owner`）时，`instance` 的创建、读取、列表、推进、挂起、恢复与幂等索引均严格限制在该 `$owner` 作用域内。
-- **管理面权限门禁**：`fulfillment.profile.{create,update,delete,restore,destroy,approve,reject}`、`fulfillment.instance.{override,reap}` 在 RPC 入口强制校验 `isAdmin`。
+- **行级租户隔离（`$owner`）**：当调用方携带受限 Passport 约束（`constraints.$owner`，支持单值 `{ field, value }` 与数组多值 `{ field, values: [...] }`）时，`instance` 的创建、读取、列表（含二级索引快路径）、推进、挂起、恢复与幂等索引均严格限制在该 `$owner` 作用域内；畸形或空 `$owner` 一律 fail-closed 拦截。
+- **管理面权限门禁**：`fulfillment.profile.{create,update,delete,restore,destroy,approve,reject}`、`fulfillment.instance.override`、`fulfillment.barrier.reap` 与 `fulfillment.token.*` 强制校验 `isAdmin`；`fulfillment.instance.{reap,flush,reindex}` 允许 `isAdmin || isSystemFulfillment`。
 
 ### 4.2 软删除一致性（🟡 草案·未实现）
 当 `sourceId` 对应的外部业务实体被删除时，未来规划支持根据配置自动将关联履约实例置为 `CANCELLED` 并记录 `reason: SOURCE_DELETED`（当前版本需由上游业务主动调用 `fulfillment.instance.cancel`）。
@@ -602,11 +619,11 @@ TTL:   无（持久化）
 
 ### 6.1 决策与执行分层（`ai: true` vs `ai: false`）
 在 SOLO·AI 架构中，履约引擎严格区分只读感知与状态推进：
-- **只读与候选生成方法（`ai: true`）**：`instance.{create,get,list}`、`profile.{get,list}` 允许 AI Agent 自主调用以感知状态与上下文。
-- **状态写操作与治理方法（`ai: false`）**：`instance.{transition,cancel,hold,suspend,resume,reap,override,update,token.issue,callback}` 及 `profile.{create,update,delete,restore,destroy,generate,submit,approve,reject}` 均设为 `ai: false`，禁止 LLM 在自由对话中擅自推进状态机；外部自动化哨兵须通过明确授权的 RBAC 方法白名单或单次 `callbackToken` 触发。
+- **只读与候选生成方法（`ai: true`）**：`instance.{create,get,list}`、`profile.{get,list}`、`barrier.get`（以及 `ping`）允许 AI Agent 自主调用以感知状态与上下文。
+- **状态写操作与治理方法（`ai: false`）**：`instance.{transition,cancel,hold,suspend,resume,reap,flush,reindex,override,update,token.issue,callback}`、`profile.{create,update,delete,restore,destroy,generate,submit,approve,reject}`、`barrier.{create,checkin,reap}` 及 `fulfillment.token.{set,status,clear}` 均设为 `ai: false`，禁止 LLM 在自由对话中擅自推进状态机；外部自动化哨兵须通过明确授权的 RBAC 方法白名单或单次 `callbackToken` 触发。
 
 ### 6.2 AI 介入合约 (AI Hook Contract)（🟡 草案·未实现）
-> **状态说明**：以下 `ai_hooks` 结构为协议预留设计，当前版本（`v1.3.3`）尚未在 `instance.js` 内置执行器，AI 协同目前通过 `EVENT:FULFILLMENT:TRANSITIONED` 事件总线触发 `nexus`（Agent 上下文组装协议）或外部哨兵实现。
+> **状态说明**：以下 `ai_hooks` 结构为协议预留设计，当前版本（`v1.4.10`）尚未在 `instance.js` 内置执行器，AI 协同目前通过 `EVENT:FULFILLMENT:TRANSITIONED` 事件总线触发 `nexus`（Agent 上下文组装协议）或外部哨兵实现。
 `ai_hooks` 定义了 AI 介入的触发时机、调用方式和结果处置方式。
 
 **触发（trigger）：**

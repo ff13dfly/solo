@@ -22,7 +22,12 @@ module.exports = {
             "url": { type: "string", description: "Absolute object-store (OSS/CDN) URL" },
             "thumbnails": { type: "object", description: "Map of size (sm/md/lg) → thumbnail URL, for images" },
             "owner": { type: "string", description: "Uploader UID (per-asset authorization; null = legacy/unowned)" },
-            "visibility": { type: "string", description: "Access tier: public | internal (any authenticated) | private (owner/admin only)" },
+            "visibility": { type: "string", description: "Access tier: public | internal (any authenticated) | private (owner/admin/system.* bot only)" },
+            "delegateDelete": { type: "string", description: "Optional principal UID permitted to delete this asset on behalf of owner" },
+            "expiresAt": { type: "datetime", format: "iso", description: "Optional ISO-8601 expiry timestamp for temporary ttlSec assets" },
+            "kind": { type: "string", description: "Optional asset kind ('external' for URL-only placeholder assets)" },
+            "externalUrl": { type: "string", description: "External HTTP(S) URL when kind === 'external'" },
+            "sizeVerified": { type: "boolean", description: "False on kind === 'external' placeholder rows" },
             "createdAt": { type: "datetime", format: "iso", description: "Upload timestamp（ISO-8601 字符串，非 epoch ms —— 见 handlers/introspection.js 顶部说明；format 标注让 Portal 仍按时刻渲染，同时把\"存什么\"说清楚）" }
         }
     }

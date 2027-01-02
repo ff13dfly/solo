@@ -24,17 +24,17 @@ Nexus 是路由的**决策层**：知道哪个 Agent 订阅了什么事件、当
 ### 统一路由模型（两个轨道共用）
 
 ```
-微服务需要 AI 能力
+微服务需要查询谁订阅了某条事件流
   ↓
 nexus.sentinel.resolve({ event: 'EVENT:WORKFLOW:STATUS:PENDING_REVIEW' })
-  ↓ 返回 { agentId, reachability, endpoint }
+  ↓ 返回 { sentinels: [{ sentinelId, name, track, reachability }] }
   ↓
-按 reachability 分发：
+事件总线上 nexus stream consumer 按 reachability 自动路由：
 
-  built-in  → 进程内直接调用（Agent 作为库内嵌在调用方服务中）
-  rpc       → callRpc(endpoint, payload)（Agent 作为独立微服务）
-  webhook   → 委托 notification.send → Webhook 投递到外部进程
-  sse       → 委托 notification.send → SSE 推送到在线 Adapter
+  built-in  → 宿主进程内嵌处理（stream consumer 跳过外部投递）
+  polling   → 装配 context（可选）→ notification.send 落 Agent Inbox（消费方调 notification.inbox.list 拉取）
+  webhook   → 装配 context（可选）→ notification.send → gateway.webhook.send 主动推送外部端点 / 群机器人
+  sse       → 预留（当前 broadcast 显式 fail-closed 拒收 -32602）
 ```
 
 两个轨道的区别只在最后一跳的传输方式，路由决策本身统一走 nexus。轨道一（内部 AI）和轨道二（外部 AI）都能热拔插，无需改代码。
@@ -66,23 +66,31 @@ nexus.sentinel.resolve({ event: 'EVENT:WORKFLOW:STATUS:PENDING_REVIEW' })
 // ❌ 错误：硬编码，无法热拔插
 await callRpc('security_auditor.analyze', payload);
 
-// ✅ 正确：运行时解析，nexus 决定路由
-const { agentId, reachability, endpoint } = await callRpc('nexus.sentinel.resolve', {
+// ✅ 正确：运行时解析，nexus 返回所有活跃订阅者
+const { sentinels } = await callRpc('nexus.sentinel.resolve', {
   event: 'EVENT:WORKFLOW:STATUS:PENDING_REVIEW',
 });
-// 再按 reachability 分发
 ```
 
-**微服务发布领域事件时，通过 Redis Streams XADD，让 Nexus stream consumer 驱动路由。**
+**微服务发布领域事件时，经 Router `event.emit` 或 RPC 返回值 `_event` 夹带（切勿绕过 Router 裸写 `redis.xadd`），让 Nexus stream consumer 驱动路由。**
 
 ```js
-// orchestrator workflow 完成时
-await redis.xadd('EVENT:WORKFLOW:STATUS', '*',
-  'workflow_id', id,
-  'status', 'PENDING_REVIEW',
-  'message_id', uuid(),
-);
-// nexus 消费后自动路由到订阅了这个 stream key 的 Agent
+// 方式 A：同步 RPC 返回时夹带 _event（Router 自动校验白名单、盖 event_id/trace_id 信封戳并 XADD）
+return {
+  ...businessResult,
+  _event: {
+    stream: 'EVENT:ORDER:STATUS',
+    type: 'order.paid',
+    payload: { orderId },
+  },
+};
+
+// 方式 B：后台 worker 经 relay 主动发射
+await relay.call('event.emit', {
+  stream: 'EVENT:ORDER:STATUS',
+  type: 'order.paid',
+  payload: { orderId },
+});
 ```
 
 两种接入方式可以组合使用：同步 AI 调用用 `resolve`，异步事件通知用 XADD。
@@ -136,7 +144,7 @@ portal/system Nexus Sentinels → CREATE → BROADCAST
 
 管理员操作顺序：
 
-1. 在 portal/system **Bot Accounts** 页创建 bot 账号（`user.bot.create`），uid 取 `system.nexus.sentinel.<标识>`，配置最小 permit（枚举该 Sentinel 要读的 `service.method`）
+1. 在 portal/system **Bot Accounts** 页创建 bot 账号（`user.bot.create`），uid 取 `system.nexus.sentinel.<标识>`，配置最小 permit（枚举该 Sentinel `data_fetchers` 要读的只读 `service.method`；若开启 `context.autorun`，还必须包含 `agent: ['agent.decide']`）
 2. `user.bot.issue.token` 签发该 bot 的 token
 3. 在 portal/system **Nexus Sentinels** 页注册 Agent 档案（`nexus.sentinel.create`），`authorityRole` 填上一步那个 `system.*` uid，连同事件订阅、触达方式
 4. **（§1.2 per-Sentinel 身份）** 把第 2 步的 token 通过 `nexus.sentinel.token.set({ authorityRole, token, expiresAt })` 注入 Nexus —— 此后该 Sentinel 的 `data_fetchers` 经 `relay.callAs` 以**它自己的 bot 身份**发起，Router 按这个 bot 的窄 permit 兜底，审计也归属到它。注入后 Nexus 会按需自动续签（`user.token.refresh`）
@@ -230,20 +238,12 @@ Nexus 不处理网络 I/O，所有 Webhook 重试、指数退避、死信入队�
 
 | 功能 | 状态 |
 |------|------|
-| `nexus.sentinel.create / list / get / disable` | ✅ 已实现 |
-| `nexus.sentinel.heartbeat` | ✅ 已实现 |
-| `nexus.sentinel.resolve`（运行时路由解析） | ✅ 已实现 |
-| `nexus.sentinel.broadcast`（显式推送投递配置） | ✅ 已实现 |
-| `nexus.schedule.create / get / list / update / delete`（定时任务 CRUD，admin） | ✅ 已实现 |
-| Stream consumer（读取 + reachability 路由 + ACK）| ✅ 已实现 |
-| 时间驱动调度器（`logic/scheduler.js`：进程内 setInterval，从 `NEXUS:SCHEDULE` zset 弹出到期项，触发 `emit_event` / `run_command`，event.md §6.2）| ✅ 已实现 |
-| `notification.send` → Agent inbox 写入 | ✅ 已实现 |
-| Nexus relay token（`system.nexus` bootstrap）| ✅ 已实现（见 `docs/runbook/bot-bootstrap.md`） |
-| §1.2 per-Sentinel 身份（`authorityRole`=`system.*` → `data_fetchers` 经 `relay.callAs` 走该 Sentinel 自己的 bot permit + 审计归属；配置时预审；`disable` 软吊销）| ✅ 已实现（手动发证：`nexus.sentinel.token.set` 注入；硬吊销由 admin `user.token.revoke`） |
-| 上游事件发布（orchestrator XADD `EVENT:WORKFLOW:STATUS/RESULT` + Router `event.emit`）| ✅ 已实现（orchestrator runner.js + router `event.emit`/`_event`，event.md §4） |
-| Agent 下游消费（SSE / polling / webhook）| ❌ 未实现，pipeline 出口断开 |
-| Webhook 投递模式（notification 侧）| ❌ 未实现 |
-
-路由管道的中间段（stream consumer → notification inbox）结构已通，上游入口也已接通：orchestrator 在 workflow 完成/失败后 XADD `EVENT:WORKFLOW:RESULT/STATUS`，Router 提供 `event.emit` / `_event` 主动发布通道（供 nexus 调度器、orchestrator worker 等后台循环使用，event.md §4）。下游消费（Agent 侧 SSE / polling / webhook）尚未实现，pipeline 出口仍断开。
-
-下一步优先级：补齐 Agent 下游消费端，使路由管道端到端可测。
+| `nexus.sentinel.create / update / list / get / disable / enable / delete` | ✅ 已实现 |
+| `nexus.sentinel.heartbeat / resolve / broadcast` | ✅ 已实现（`sse` 在 `broadcast` 显式 fail-closed 拒收） |
+| `nexus.schedule.create / get / list / update / delete` | ✅ 已实现（支持 `recurrence_ms` + 5 段 `cron` / `timezone` / `active_window` / `misfire_policy`） |
+| Stream consumer + 声明式 `context`（`guard` / `data_fetchers` DAG / `autorun` `agent.decide` / `emit` 回抛） | ✅ 已实现（含重试与 `nexus.dlq.list/retry`） |
+| 时间驱动调度器（`logic/scheduler.js`：`emit_event` / `run_command` / `call_method`） | ✅ 已实现 |
+| 总线可观测与自动化总控（`nexus.event.streams/recent`、`nexus.trace.get`、`nexus.control.pause/resume/status`） | ✅ 已实现 |
+| Nexus 共享与专席身份（`nexus.token.*` + §1.2 `nexus.sentinel.token.set` `relay.callAs`） | ✅ 已实现（`deploy/seed-bots.js` 自动播发共享 bot） |
+| 下游触达（模式 C `notification.inbox.*` 轮询 + 模式 A `gateway.webhook.send` 主动推送/群机器人） | ✅ 已实现 |
+| SSE 长连推送（模式 B） | ⏸️ 未实现（显式拒收，防静默丢消息） |

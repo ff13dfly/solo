@@ -11,8 +11,8 @@ workflow 映射成 MCP tool，供外部 MCP 客户端发现和调用。它是一
 不做鉴权、不持有自己的服务身份，调用方自带的 bot session token 原样透传给 Router，
 `checkAccess` 是唯一执行点。
 
-**关键：真正的接口不在自省里。** `methods` 自省列出的 `ping`/`methods`/`entities`
-只是 Router 面（`POST /jsonrpc`）的服务发现握手，对使用本服务毫无意义。实际工作全在
+**关键：真正的接口不在自省里。** `methods` 自省列出的 `ping`/`methods`/`entities`（加标准系统端点 `events`/`guide`）
+只是 Router 面（`POST /jsonrpc`）的服务发现握手，对外部 MCP 客户端而言不直接调用。实际工作全在
 **另一条外部路由 `POST /mcp`** 上（标准 MCP JSON-RPC），它不经 Router 转发、由调用方
 自带的 token 鉴权，所以刻意不在自省里声明——下面讲的就是它。
 
@@ -58,7 +58,8 @@ token 通过 HTTP 头 `Authorization: Bearer <token>` 携带。
   任何 permit 含 `orchestrator.workflow.list` 的 bot 看到的都是**同一份**全量 ACTIVE 列表。
 - `tools/list` 缺 token → 401；token 失效或无 `orchestrator.workflow.list` 权限 →
   502（上游 RelayError）。二者要分清：401 是没带，502 是带了但不通。
-- **无分页游标**：`tools/list` 一次最多取 200 个 workflow（MVP），超出不翻页。
+- **无分页游标与前 200 条过滤边界**：`tools/list` 调用 `orchestrator.workflow.list({ limit: 200 })` 拉取前 200 个非 `DELETED` workflow 后再过滤 `status === 'ACTIVE'`——若系统内 `PENDING_REVIEW`/`DEPRECATED`/`REJECTED` 草稿过多挤占前 200 条，排在后面的 ACTIVE workflow 会被截断。
+- **返回值敏感字段自动脱敏**：`tools/call` 在把 workflow run 结果序列化进 `content[0].text` 之前，会递归清洗密码/密钥类敏感键名（`redactSensitive`）。
 - **单请求/响应 HTTP**，不是 MCP 完整 spec 的 session/SSE streamable-HTTP 变体。
 - 本服务满足不了你的任务时，把缺口提到 `system.report`（用法见 Router guide §6），
   不要静默放弃或绕野路子。

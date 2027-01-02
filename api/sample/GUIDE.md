@@ -30,7 +30,7 @@
 
 | 模式 | 怎么调 | 返回 | 成本 |
 |------|--------|------|------|
-| offset（默认） | `{ limit, offset }`，**不带 `cursor` 键** | `{ items, total }` | O(集合全量)——每次都要把整个索引拉进内存排序再切片 |
+| offset（默认） | `{ limit, offset }`，**不带 `cursor` 键** | `{ items, total, truncated? }` | O(集合扫描上限 `maxScanSize`，超限返 `truncated: true`)——建议配合 `indexFields` + `where` 走 ZSET 二级索引快路径 |
 | cursor（推荐） | 首页 `{ limit, cursor: null }`，之后把上一页的 `nextCursor` 传回 | `{ items, nextCursor }` | O(limit)——只读一个 ZRANGE 窗口 |
 
 ```jsonc

@@ -1,11 +1,12 @@
 # 显示协议 (Display / View-Manifest Protocol)
 
 > [!NOTE]
-> **实现状态：分层落地中（第③层与第②-B层已实现）。**
+> **实现状态：主体已实现（三层合并与单行计算引擎均已落地，仅跨服务 `display.lint` 与审批冻结为草案）。**
 > - ✅ **已实现**：
->   - 第③层「个人偏好」—— operator 的 `localStorage`（视图模式 `solomind:view_modes` + 字段显隐/排序 `solomind:list_fields`）；字段值渲染走 `portal/operator` 的 `rendererRegistry`；字段 schema 来自各服务 introspection；整服务自定义逃生舱 = `ExtensionRegistry`。
->   - 第②-B层「`administrator` 部署级覆盖存储」—— `api/core/administrator` 已实现 `setting.display.{list,get,set,delete}`（持久化于 Redis）。
-> - 🟡 **草案·未实现**：第②-A层静态基线清单、`label/format/computed/locked` 完整前端合并引擎、`display.lint` 与审批治理闸门。
+>   - 第②-A层「静态基线清单」与三层合并引擎 —— `portal/operator/src/displayConfig/base.ts`（`STATIC_BASE`）+ `resolve.ts`（`mergeManifest` / `resolveEffectiveFields` / JsonLogic `evalComputed` / `locked` / `format` / `width` / `show`）+ `DisplayConfigProvider.tsx`。
+>   - 第②-B层「`administrator` 部署级覆盖存储」—— `api/core/administrator` 已实现 `setting.display.{list,get,set,delete}`（含服务端结构校验 `validateManifest`，持久化于 Redis `SYSTEM:DISPLAY`）。
+>   - 第③层「个人偏好」—— operator 的 `localStorage`（视图模式 `solomind:view_modes` + 字段显隐/排序 `solomind:list_fields`）；字段值渲染走 `rendererRegistry`；整服务自定义逃生舱 = `ExtensionRegistry`。
+> - 🟡 **草案·未实现**：跨服务 introspection 字段存在性机检 `display.lint`（§5 R1/R3）与审批摘要冻结门禁。
 >
 > 示例中的 `market` / `commodity` 等为业务举例，SOLO 本身不含这些服务（判断"什么已实现"以 [`CLAUDE.md`](../../../CLAUDE.md) §2 为准）。
 

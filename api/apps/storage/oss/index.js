@@ -93,15 +93,9 @@ function createStorageProvider(storageConfig = {}, deps = {}) {
 
     /**
      * The URL seam apps/storage uses for resolve()/list()/multi(). Branches:
-     *   access==='public' + driver has publicUrl  → stable UNSIGNED URL (anyone holding
-     *                                               the URL can download the bytes)
-     *   otherwise                                 → signed, expiring URL (presignGet)
-     *
-     * @attention `visibility` on an asset governs the RPC face only (who may OBTAIN a URL
-     *   via resolve/get). Byte-level protection is decided HERE by `access`, not by
-     *   visibility — an `internal` asset's bytes are anonymously downloadable in public
-     *   mode. Capability-URL model (same as S3 presign); the boot warning below makes the
-     *   combination explicit. See docs/feedback/done/storage-visibility-semantics.md.
+     *   opts.visibility && opts.visibility !== 'public' → signed, expiring URL (presignGet)
+     *   access === 'public' + driver has publicUrl      → stable UNSIGNED URL (for visibility === 'public')
+     *   otherwise                                       → signed, expiring URL (presignGet)
      */
     driver.resolveUrl = (key, opts = {}) => {
         if (opts && opts.visibility && opts.visibility !== 'public') {
@@ -136,10 +130,9 @@ function createStorageProvider(storageConfig = {}, deps = {}) {
     if (driver.access === 'public') {
         const warn = (deps.logger && typeof deps.logger.warn === 'function')
             ? deps.logger.warn.bind(deps.logger) : console.warn;
-        warn('[storage] STORAGE_ACCESS=public — resolve/list return stable UNSIGNED urls: ' +
-             'anyone holding a url can download the bytes anonymously, regardless of the asset\'s ' +
-             '`visibility` (which gates the RPC face only). For byte-level isolation set ' +
-             'STORAGE_ACCESS=private (signed, expiring urls).');
+        warn('[storage] STORAGE_ACCESS=public — visibility="public" assets return stable UNSIGNED urls ' +
+             '(visibility="internal"|"private" assets still mint expiring signed urls). To require signed ' +
+             'expiring urls for ALL assets including public ones, set STORAGE_ACCESS=private.');
     }
     if (provider === 'local' && process.env.NODE_ENV === 'production') {
         const localCfg = storageConfig.local || {};

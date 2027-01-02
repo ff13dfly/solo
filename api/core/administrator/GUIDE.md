@@ -29,15 +29,15 @@
 ## 配方三：服务级配置热覆盖
 
 1. `setting.config.schema { service }` — 先看目标服务声明了哪些 override key；未发布 schema 时返回 `null`。
-2. `setting.config.set { service, key, value }` — 写一个 override。**value 一律按字符串存**（内部 `String(value)`），数字/布尔取回时也是字符串，自己转。
+2. `setting.config.set { service, key, value }` — 写一个 override。**请求入参 `value` 在传输层必须是字符串**（schema 声明 `type: 'string'`，Router 参数校验开启 enforce 模式时会拒收非字符串）；取回时也是字符串，由消费侧自行解析数字/布尔。
 3. `setting.config.get { service }` — 返回**裸 hash map** `{ key: value, ... }`（不是 `{ overrides }` 包裹）；无覆盖返回 `{}`。
 4. `setting.config.del { service, key }` 删单个；`setting.config.list {}` 返回**裸数组**——有覆盖的服务名列表。
 
 ## 坑与约定
 
-- **`admin.password.reset` 会物理删除 seed.json**：把凭据写进 Redis 后立即自毁引导种子，**没有自助找回**。忘密码只能手工（redis-cli 删记录 + 重投 seed），改密前务必记牢新密码。
-- **`admin.self.lock` 是收工动作，不是临时静音**：把当前会话缩到 60s 并**关闭 administrator 的 HTTP 端口**；关掉后没有任何 RPC 能重启监听，只能靠外部脚本（`deploy/admin-up.sh`）。别在还要继续操作时调它。
-- **isAdmin 硬门（纵深防御）**：`setting.config.*` / `setting.automation.*` / `setting.display.set`/`delete` / `admin.log.clear` 在 handler 里二次校验 `permit === 'admin'`，非 admin 即便 Router 放行也会 `UNAUTHORIZED`。
+- **`admin.password.reset` 会吊销既有管理员会话并自毁同名 `seed.json`**：把凭据写进 Redis（单管理员约束：若 Redis 已存在其他管理员账号名则拒绝 `-32005`）、吊销 `USER:SESSIONS:__admin__` 中的全部活跃会话，并在 `seed.username === username` 时立即物理删除 `seed.json`，**没有自助找回**。忘密码只能手工（redis-cli 删记录 + 重投 seed），改密前务必记牢新密码。
+- **`admin.self.lock` 是收工动作，不是临时静音**：把当前会话缩到 60s（同时清掉其他活跃管理员会话）并**关闭 administrator 的 HTTP 端口**；关掉后没有任何 RPC 能重启监听，只能靠外部脚本（`deploy/admin-up.sh`）。别在还要继续操作时调它。
+- **isAdmin 硬门（纵深防御）**：`admin.password.reset` / `admin.log.error` / `admin.log.clear` / `setting.config.*` / `setting.index.schema` / `setting.automation.*` / `setting.display.set`/`delete` 在 handler 里二次校验 `permit === 'admin'`，非 admin 即便 Router 放行也会被拒绝。
 - **返回形状不规整**：`setting.config.get`=裸 map、`setting.config.list`=裸数组、`setting.config.schema` / `setting.index.schema` 未发布时=`null`——introspection 里这几个刻意没有 `returns_schema`，别当有固定包裹键。
 - 时间字段都是 **ISO-8601 字符串**（loginAt / updatedAt / lockedAt），不是时间戳数字。
 - 挑战 TTL 60s、会话 30 分钟滑动续期。

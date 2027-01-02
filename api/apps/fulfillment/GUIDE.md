@@ -130,6 +130,17 @@ await call('setting.task.update', { whitelist: wl }); // ← 整体替换，不�
   5. **确定性挂起分诊与进程内屏障打卡（`profile.assistPolicy` + `kind: "barrier_checkin"`）**：`assistPolicy` 按 `whenReasonCodeIn` / `condition` 驱动 `FULFILLMENT:DELAYED` 有界自动续跑（引擎自管防篡改计数 `instance.assist.autoResumes` + 必带 `resumeEvent` 重派）；`barrier_checkin` 按实例创建时冻结的 `$owner` 作用域进程内直调 `barrier.checkin`，支持 `flcb_` 回调与 `reap` 超时路径精准扇入汇聚。
 - **父子履约终局联动配方（禁 `while (true)` 轮询子单）**：父单编排 1 个或 N 个子履约时，**不要在业务算子里 `while (true)` 轮询 `instance.get`**。标准范式：① 父单在扇出前调 `fulfillment.barrier.create({ barrierKey, expectedCount: N, ttlMs, onSettled: { target: 'fulfillment', instanceId: parentId, event: 'children_settled', failedEvent: 'children_failed', timeoutEvent: 'children_timed_out' } })`（1:1 子单传 `expectedCount: 1` 即可）；② 建子单时把 `batchBarrierKey` 写入子单 `meta`；③ 子单 Profile 在所有终态跃迁挂一条 `kind: "barrier_checkin"` 动作（`barrierKey: { "var": "instance.meta.batchBarrierKey" }`、`itemId: { "var": "instance.id" }`、`outcome: "DONE" | "FAILED"`）。任一子单到达终态即进程内原子打卡，全部齐套（或 `barrier.reap` 超时）由引擎唯一一次推进父单。
 - **异步启动标准范式（禁进程内 `setImmediate` 野任务）**：`fulfillment.instance.create` 固定落在 `DRAFT` 不派 `_tasks`。需要「落库后立即异步开跑且重启可自愈」时，采用两步标准配方：① `fulfillment.instance.create({ sourceId, profileId, idempotent: true, meta })` 幂等建单；② 立即调 `fulfillment.instance.transition({ id, event: 'start' })` 推入 `DISPATCHED` 并由该跃迁的 `actions` 经 Router `_tasks` 异步驱动下游；③ 在 Profile 的 `stateTtls.DISPATCHED` 配置超时重试/兜底事件，确保服务在 `_tasks` 尚未投递前重启也能由 `reap` 自动接管，零进程内孤儿任务。
+- **跨箱直连动作（`peer_rpc_with_callback`）与模糊超时保令**：动作声明 `kind: 'peer_rpc_with_callback'` 时，引擎自动签发绑定当前跃迁的一次性 `flcb_` 回调令并发起跨箱调用（支持 `resultMetaKey` 同步回写对端受理回执、`onError: { event, metaKey? }` 同步派发失败自愈跳转）；若跨箱 HTTP 请求发生**超时/断连等结果未知（ambiguous）错误**，引擎会**保留**已签发的 `flcb_` 令牌不提前撤销，防止对端实际已收单执行完回推时报 `-32003`。
+- **延迟动作与 `system.fulfillment` 令牌前置**：动作带 `delayMs` / `notBefore`（以及 `assistPolicy` 自动续跑、`reap` 超时产 `_tasks`）依赖后台循环经 `relay.call('fulfillment.instance.flush' / 'reap')` 穿过 Router 才能真正派发 `_tasks`——部署时**必须**已播发 `RELAY:TOKEN:fulfillment`（`deploy/seed-bots.js` 自动完成）；注意 `barrier.reap` 无内置定时器，若用 `barrier` 超时兜底需由管理员或 `nexus.schedule` 定期调用。
+- **v1.8 静态 Lint 附加硬约束**：① 使用 `transition.transientKeys` 时目标态 `to` 必须配置 `stateTtls[to]`（防下游掉线后零落盘瞬态口令丢失导致永久卡单）；② `concurrency.lane` 建议显式关注 `maxHoldMs` / `queueTimeoutMs` 租约上限；③ 条件不满足抛 `-32602` 时 `err.data` 会携带结构化诊断（`reason: 'CONDITION_NOT_MET'` 等）供调用方精确分支。
+
+## 分页与二级索引（v1.4.9+）
+
+- **`fulfillment.instance.list`（无界集合）**：默认 `limit: 50`（最大 `1000`），返回 `{ items, total }`，按 `createdAt DESC` 排序，并接入 `req.signal` 客户端断连中止保护：
+  - **二级索引快路径（O(log N + limit)）**：Profile 声明 `indexMetaFields: ['shopId', 'batchNo']`（最多 8 个标量键，不计入审批 `approvedDigest`）后，`instance.list` 传 `{ profileId, metaFilter: { shopId: 'S01' } }`、`{ activeOnly: true }`、`{ state }` 或 `{ profileId }` 均直走 ZSET 索引窗口切片，无需全表反序列化；存量历史实例升级后跑一次管理员幂等维护 RPC `fulfillment.instance.reindex {}` 即可补齐索引。
+  - **列表瘦身投影**：列表轮询推荐传 `includeHistory: false`（剥离完整 `history[]`，仅附 `historyCount` 与 `lastTransitionId`）及 `metaFields: ['shopId', 'error']` 按需白名单裁剪 `meta`，避免大单据列表把 MB 级历史数组反复拉过 Router。
+- **`fulfillment.profile.list`（有界集合）**：支持 `{ limit?, offset? }`（默认 50），返回 `{ items, total }`。
+
 - **时间戳是 epoch 毫秒数字**（`stateChangedAt`/`createdAt`），不是 ISO 字符串；例外：`hold` 的
   `expectedResume` 参数按 ISO 8601 字符串传。
 - **外键 `{targetService}Id`**：`profileId` 指模板；`sourceId` 是外部订单号，刻意不带命名空间（来自任意上游）。

@@ -58,6 +58,7 @@
 | `stateGuards` | ❌ | **可执行状态守卫**：`{ FAILED: { terminal: true }, C1_SUBMIT: { nonRepeatable: true } }`。`terminal: true` 触发释放 `activeKey` 与 `lane`；`nonRepeatable: true` 阻断跨态重入（报 `-32602 NON_REPEATABLE_STATE`，豁免同态自环与 `resume`） |
 | `concurrency` | ❌ | **双层并发护栏**：① `activeKey`（字符串或 JsonLogic，建单时按 `($owner, profileId)` 冻结防重，冲突报 `-32009 ACTIVE_KEY_CONFLICT`）；② `lane`（物理共享资源车道，见 §3.3） |
 | `assistPolicy` | ❌ | **确定性挂起分诊**：按 `whenReasonCodeIn` + JsonLogic `condition` 判定 `auto_resume`（配 `delayMs: 1000..86400000` + 必填 `resumeEvent`）或 `hold`，顶层防篡改计数 `instance.assist.autoResumes`（人工 `resume` 自动归零） |
+| `indexMetaFields` | ❌ | **声明式 ZSET 二级索引**（`v1.4.9+`）：最多 8 个顶层安全标量 `meta` 键（如 `["companyId", "storeId"]`），**不计入 `approvedDigest`**（调整索引不冻结已批模板）；配合 `instance.list({ profileId, metaFilter, activeOnly, includeHistory: false, metaFields })` 实现 `O(log N + limit)` 快查与轻量投影，存量单据升级后调一次 `fulfillment.instance.reindex` |
 | `state_meta` | ❌ | 纯 UI 展示元数据 `{ STATE: { label, group, terminal? } }`，不计入 `approvedDigest` |
 
 ### 3.2 单条 `transition` 与三类动作（`actions[]`）
@@ -103,7 +104,10 @@
 1. **开通 `_tasks` 出口白名单（读-改-写，禁直接覆盖）**：Router 出厂只放行 `notification` 与 `gateway`。若 `actions` 派给本栈其他服务，须用管理员账号执行 `setting.task.get` → 追加目标服务与方法 → `setting.task.update`（直接传单条会把默认白名单抹掉）。
 2. **授予 `transition.prepare` 最小权限（如用到 `prepare`）**：在 `deploy/bot-permits.js` 给 `'system.fulfillment'` 显式添加精确方法名（严禁 `'*'` 通配），运行 `node deploy/seed-bots.js` 同步令牌；被调业务方法须从 `params._fulfillment.owner` 核验租户归属。
 3. **开启超时与延迟驱动**：在 `.env` 配置 `FULFILLMENT_REAP_INTERVAL_MS=30000`（`FULFILLMENT_DELAY_TICK_MS` 默认 `2000` 已开启），或由 `nexus.schedule` 定期调用 `fulfillment.instance.reap` / `flush`。
-4. **排障直读结构化错误**：若 `transition` 报 `-32602 Condition not met`，直接查看 `error.message` 与 `error.data.missingMetaKeys`——引擎会直接列出当前所处 `fromState`、评估的候选目标态以及条件中缺失（`undefined`/`null`/`""`）的 `meta` 键名。
+4. **幂等建单、快查投影与排障诊断**：
+   - **建单防重**：调用 `fulfillment.instance.create` 时传 `idempotent: true`（按 `$owner + profileId + sourceId` 原子去重，重投返回 `{ ...existing, deduplicated: true }`）；
+   - **列表快查**：工作台轮询或按业务维度查列表优先传 `activeOnly: true` / `metaFilter`（须先在 Profile 声明 `indexMetaFields` 并对历史数据跑一次 `fulfillment.instance.reindex`）及 `includeHistory: false`（省去 ~70% 审计历史载荷）；
+   - **条件排障**：若 `transition` 报 `-32602 Condition not met`，直接查看 `error.message` 与 `error.data.missingMetaKeys`——引擎会直接列出当前所处 `fromState`、评估的候选目标态以及条件中缺失（`undefined`/`null`/`""`）的 `meta` 键名。
 
 ---
 

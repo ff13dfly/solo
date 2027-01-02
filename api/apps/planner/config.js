@@ -50,9 +50,9 @@ module.exports = {
                 "planner.todo.update": ["update todo content or metadata"],
                 "planner.todo.delete": ["soft delete a todo"],
                 "planner.todo.list": ["list todos matching criteria"],
-                "planner.todo.schedule": ["schedule a todo"],
+                "planner.todo.schedule": ["Phase 2 stub: schedule a todo (currently returns status=PENDING)"],
                 "planner.todo.sync": ["bulk synchronize local todos with the server"],
-                "planner.todo.analyze": ["request AI analysis of a project's status"]
+                "planner.todo.analyze": ["Phase 2 stub: request AI analysis of a project's status (currently returns status=PENDING)"]
             }
         },
         zh: {
@@ -72,16 +72,16 @@ module.exports = {
                 "planner.agenda.get": ["根据 ID 获取日程详情"],
                 "planner.agenda.update": ["更新现有日程"],
                 "planner.agenda.delete": ["删除日程项"],
-                "planner.agenda.list": ["列出用户或特定日期范围的日程"],
+                "planner.agenda.list": ["列出当前用户的日程"],
                 "planner.agenda.sync": ["将本地日程批量同步至服务器"],
                 "planner.todo.create": ["创建新的长期待办 (Markdown)"],
                 "planner.todo.get": ["获取待办详情及内容"],
-                "planner.todo.update": ["更新待办内容 or 元数据"],
+                "planner.todo.update": ["更新待办内容或元数据"],
                 "planner.todo.delete": ["软删除待办"],
                 "planner.todo.list": ["列出所有符合条件的待办事项"],
-                "planner.todo.schedule": ["排期待办事项"],
+                "planner.todo.schedule": ["Phase 2 占位桩：排期待办事项（当前固定返回 status=PENDING）"],
                 "planner.todo.sync": ["将本地待办任务批量同步至服务器"],
-                "planner.todo.analyze": ["请求 AI 对项目状态进行态势分析"]
+                "planner.todo.analyze": ["Phase 2 占位桩：请求 AI 对项目状态进行分析（当前固定返回 status=PENDING）"]
             }
         }
     },

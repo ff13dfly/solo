@@ -57,7 +57,7 @@ const methods = [
     },
     // qwen/mock return { extracted_params, confidence, hint, action } (+ clarification on qwen).
     // Legacy ['workflow_id','current_params','missing_fields','response'] were ALL fictional.
-    { name: 'agent.focus', params: [{ name: 'workflow_id', type: 'string', maxLength: 64, pattern: 'id' }, { name: 'current_params', type: 'object' }, { name: 'missing_fields', type: 'array' }, { name: 'user_input', type: 'string', maxLength: 4000 }, { name: 'model', type: 'string', optional: true, maxLength: 128 }], returns: ['extracted_params', 'confidence', 'hint', 'action'], returns_schema: [
+    { name: 'agent.focus', params: [{ name: 'workflow_id', type: 'string', maxLength: 64, pattern: 'id' }, { name: 'current_params', type: 'object' }, { name: 'missing_fields', type: 'array' }, { name: 'user_input', type: 'string', maxLength: 4000 }, { name: 'memory', type: 'string', optional: true, maxLength: 16000 }, { name: 'workflow_name', type: 'string', optional: true, maxLength: 128 }, { name: 'workflow_desc', type: 'string', optional: true, maxLength: 2000 }, { name: 'synonyms', type: 'object', optional: true }, { name: 'required_inputs', type: 'array', optional: true }, { name: 'model', type: 'string', optional: true, maxLength: 128 }], returns: ['extracted_params', 'confidence', 'hint', 'action'], returns_schema: [
         // NONE required: qwen/mock return all four, but gemini.focus() is an unfinished stub
         // (providers/gemini.js — returns undefined), and gemini is the factory default/fallback,
         // so that reachable path omits every key. (The stub is a separate code bug, flagged.)
@@ -71,7 +71,7 @@ const methods = [
     // qwen generateCases success → { success, workflow_id, cases, prompt }; error → { success:false, error }.
     // Legacy ['cases','workflowId'] were wrong: the key is `workflow_id` (snake_case), and neither
     // cases nor workflow_id exists on the error path. Only `success` is guaranteed.
-    { name: 'agent.case.generate', params: [{ name: 'workflow_id', type: 'string', maxLength: 64, pattern: 'id' }, { name: 'count', type: 'number', optional: true }, { name: 'model', type: 'string', optional: true, maxLength: 128 }], returns: ['success'], returns_schema: [
+    { name: 'agent.case.generate', params: [{ name: 'workflow_id', type: 'string', maxLength: 64, pattern: 'id' }, { name: 'id', type: 'string', optional: true, maxLength: 64, description: 'Optional alias for workflow_id' }, { name: 'count', type: 'number', optional: true }, { name: 'model', type: 'string', optional: true, maxLength: 128 }], returns: ['success'], returns_schema: [
         { name: 'success', type: 'boolean', required: true },
         { name: 'workflow_id', type: 'string' },  // success path only (snake_case — NOT 'workflowId')
         { name: 'cases', type: 'array' },          // success path only
@@ -81,7 +81,7 @@ const methods = [
     // Shape diverges hard: qwen identifyPurpose returns an object ({id} or candidate) or
     // { candidates }; gemini.identifyPurpose returns a BARE STRING. No common object key is
     // guaranteed. Legacy ['intent','confidence','reason'] were fictional. No required keys.
-    { name: 'agent.purpose', params: [{ name: 'text', type: 'string', optional: true, maxLength: 4000 }, { name: 'image', type: 'string', optional: true }, { name: 'model', type: 'string', optional: true, maxLength: 128 }], returns: [], returns_schema: [
+    { name: 'agent.purpose', params: [{ name: 'text', type: 'string', optional: true, maxLength: 4000 }, { name: 'image', type: 'string', optional: true }, { name: 'memory', type: 'string', optional: true, maxLength: 16000 }, { name: 'phase', type: 'number', optional: true }, { name: 'context', type: 'object', optional: true }, { name: 'noWorkflow', type: 'boolean', optional: true }, { name: 'model', type: 'string', optional: true, maxLength: 128 }], returns: [], returns_schema: [
         { name: 'id', type: 'string' },          // qwen single-candidate fallback
         { name: 'candidates', type: 'array' },    // qwen/gemini two-phase result
         { name: 'services', type: 'array' },      // qwen/gemini phase-1 result
@@ -120,8 +120,8 @@ const methods = [
     // { success, data, metadata }. Only success + metadata are common. Legacy
     // ['intent','entities','description'] were fictional.
     { name: 'agent.image.parse', params: [
-        { name: 'image', type: 'string', optional: true, maxLength: 10485760, description: 'Primary image (base64, Data URI, or public HTTP(S) URL; optional when images[] is provided)' },
-        { name: 'images', type: 'array', optional: true, description: 'Multi-image inputs (base64, Data URI, public URL, or { data|image, mimeType?, role? })' },
+        { name: 'image', type: 'string', optional: true, maxLength: 10485760, description: 'Primary image (base64 or Data URI across all providers; public HTTP(S) URL supported by qwen/openai/bitexing; optional when images[] is provided)' },
+        { name: 'images', type: 'array', optional: true, description: 'Multi-image inputs (base64, Data URI, provider-supported public URL, or { data|image, mimeType?, role? })' },
         { name: 'mimeType', type: 'string', optional: true, maxLength: 64, description: 'Optional explicit MIME type for raw base64 inputs (auto-sniffed when omitted)' },
         { name: 'prompt', type: 'string', optional: true, maxLength: 32000, description: 'Custom vision instruction / structured extraction prompt (overrides built-in scene preset)' },
         { name: 'scene', type: 'string', optional: true, maxLength: 64, description: 'Built-in vision prompt preset when prompt is omitted' },
@@ -159,8 +159,8 @@ const methods = [
             { name: 'assetVisibility', type: 'string', optional: true, maxLength: 16, description: "'internal' (default) | 'private' | 'public' when storeAsset:true" },
             { name: 'assetTtlSec', type: 'number', optional: true, description: 'Temporary asset TTL in seconds when storeAsset:true' },
             { name: 'returnBase64', type: 'boolean', optional: true, description: 'Also include Base64 when storeAsset:true (default false)' },
-            { name: 'fulfillmentId', type: 'string', optional: true, maxLength: 64, pattern: 'id', description: 'Optional fulfillment instance ID for AI cost attribution' },
-            { name: 'profileId', type: 'string', optional: true, maxLength: 64, pattern: 'id', description: 'Optional fulfillment profile ID for AI cost attribution' },
+            { name: 'fulfillmentId', type: 'string', optional: true, maxLength: 64, description: 'Optional fulfillment instance ID for AI cost attribution' },
+            { name: 'profileId', type: 'string', optional: true, maxLength: 64, description: 'Optional fulfillment profile ID for AI cost attribution' },
         ],
         returns: ['success'],
         returns_schema: [
@@ -200,8 +200,8 @@ const methods = [
             { name: 'assetVisibility', type: 'string', optional: true, maxLength: 16, description: "'internal' (default) | 'private' | 'public' when storeAsset:true" },
             { name: 'assetTtlSec', type: 'number', optional: true, description: 'Temporary asset TTL in seconds when storeAsset:true' },
             { name: 'returnBase64', type: 'boolean', optional: true, description: 'Also include Base64 when storeAsset:true (default false)' },
-            { name: 'fulfillmentId', type: 'string', optional: true, maxLength: 64, pattern: 'id', description: 'Optional fulfillment instance ID for AI cost attribution' },
-            { name: 'profileId', type: 'string', optional: true, maxLength: 64, pattern: 'id', description: 'Optional fulfillment profile ID for AI cost attribution' },
+            { name: 'fulfillmentId', type: 'string', optional: true, maxLength: 64, description: 'Optional fulfillment instance ID for AI cost attribution' },
+            { name: 'profileId', type: 'string', optional: true, maxLength: 64, description: 'Optional fulfillment profile ID for AI cost attribution' },
         ],
         returns: ['success'],
         returns_schema: [
@@ -225,13 +225,14 @@ const methods = [
         name: 'agent.image.process',
         params: [
             { name: 'image', type: 'string', maxLength: 10485760 },
+            { name: 'scene', type: 'string', optional: true, maxLength: 512, description: 'Background scene prompt for DashScope background generation' },
             { name: 'model', type: 'string', optional: true, maxLength: 128 },
             { name: 'n', type: 'number', optional: true },
             { name: 'storeAsset', type: 'boolean', optional: true },
             { name: 'assetVisibility', type: 'string', optional: true, maxLength: 16 },
             { name: 'assetTtlSec', type: 'number', optional: true },
-            { name: 'fulfillmentId', type: 'string', optional: true, maxLength: 64, pattern: 'id' },
-            { name: 'profileId', type: 'string', optional: true, maxLength: 64, pattern: 'id' },
+            { name: 'fulfillmentId', type: 'string', optional: true, maxLength: 64 },
+            { name: 'profileId', type: 'string', optional: true, maxLength: 64 },
         ],
         returns: ['success'],
         returns_schema: [
@@ -293,8 +294,8 @@ const methods = [
             { name: 'assetVisibility', type: 'string', optional: true, maxLength: 16, description: "'internal' (default) | 'private' | 'public' when storeAsset:true" },
             { name: 'assetTtlSec', type: 'number', optional: true },
             { name: 'returnBase64', type: 'boolean', optional: true },
-            { name: 'fulfillmentId', type: 'string', optional: true, maxLength: 64, pattern: 'id' },
-            { name: 'profileId', type: 'string', optional: true, maxLength: 64, pattern: 'id' },
+            { name: 'fulfillmentId', type: 'string', optional: true, maxLength: 64 },
+            { name: 'profileId', type: 'string', optional: true, maxLength: 64 },
         ],
         returns: ['success'],
         returns_schema: [
@@ -316,7 +317,7 @@ const methods = [
     // success path spreads parsed JSON (categoryId/categoryName/confidence/reason) but these are
     // only present when JSON parsed; error path → { success:false, error, metadata }. So only
     // success + metadata are guaranteed. The four legacy keys are conditional, not required.
-    { name: 'agent.image.classify', params: [{ name: 'image', type: 'string', maxLength: 10485760, description: 'Image as base64, Data URI, or public HTTP(S) URL' }, { name: 'mimeType', type: 'string', optional: true, maxLength: 64 }, { name: 'categories', type: 'array', description: 'Category candidates [{id, label, parentId}]' }, { name: 'provider', type: 'string', optional: true, maxLength: 64, description: "'qwen' | 'gemini'" }, { name: 'lang', type: 'string', optional: true, maxLength: 64 }, { name: 'model', type: 'string', optional: true, maxLength: 128 }], returns: ['success'], returns_schema: [
+    { name: 'agent.image.classify', params: [{ name: 'image', type: 'string', maxLength: 10485760, description: 'Image as base64 or Data URI (public HTTP(S) URL supported by qwen/openai/bitexing)' }, { name: 'mimeType', type: 'string', optional: true, maxLength: 64 }, { name: 'categories', type: 'array', description: 'Category candidates [{id, label, parentId}]' }, { name: 'provider', type: 'string', optional: true, maxLength: 64, description: "'qwen' | 'gemini' | 'ollama'" }, { name: 'lang', type: 'string', optional: true, maxLength: 64 }, { name: 'model', type: 'string', optional: true, maxLength: 128 }], returns: ['success'], returns_schema: [
         { name: 'success', type: 'boolean', required: true },
         { name: 'categoryId', type: 'string' },
         { name: 'categoryName', type: 'string' },
@@ -325,9 +326,9 @@ const methods = [
         { name: 'metadata', type: 'object', required: true },
         { name: 'error', type: 'string' },     // error path
     ], description: 'Classify product image against a category list using VL model', ai: false },
-    // qwen scanLabel → { success, sku, barcode } on EVERY path (sku/barcode set to null when not
-    // found, and even the error catch returns them). No metadata. Only QwenProvider implements it.
-    { name: 'agent.label.scan', params: [{ name: 'image', type: 'string', maxLength: 1048576, description: 'Product label image (base64, Data URI, or public HTTP(S) URL)' }, { name: 'mimeType', type: 'string', optional: true, maxLength: 64 }, { name: 'model', type: 'string', optional: true, maxLength: 128 }], returns: ['sku', 'barcode'], returns_schema: [
+    // qwen/ollama scanLabel → { success, sku, barcode } on EVERY path (sku/barcode set to null when not
+    // found, and even the error catch returns them).
+    { name: 'agent.label.scan', params: [{ name: 'image', type: 'string', maxLength: 1048576, description: 'Product label image (base64 or Data URI; public HTTP(S) URL supported on qwen)' }, { name: 'mimeType', type: 'string', optional: true, maxLength: 64 }, { name: 'prompt', type: 'string', optional: true, maxLength: 4000 }, { name: 'think', type: 'boolean', optional: true }, { name: 'model', type: 'string', optional: true, maxLength: 128 }], returns: ['sku', 'barcode'], returns_schema: [
         { name: 'success', type: 'boolean', required: true },
         { name: 'sku', type: 'string' },       // nullable (null when not found)
         { name: 'barcode', type: 'string' },   // nullable (null when not found)
@@ -366,7 +367,7 @@ const methods = [
     { name: 'agent.stats.token', params: [], returns: ['daily', 'recent'], returns_schema: [
         { name: 'daily', type: 'array', required: true },
         { name: 'recent', type: 'array', required: true },
-    ], description: 'Token usage stats: { daily (last 30 days), recent (last 50 calls) }', ai: false },
+    ], description: 'Token usage stats: { daily (last 30 days), recent (last 10 calls) }', ai: false },
     // tokenLogger.hourly returns a BARE top-level ARRAY (one entry per hour) — not expressible
     // by the flat object-key dialect. No returns_schema; tracked in bareArrayMethods.
     { name: 'agent.stats.hourly', params: [{ name: 'date', type: 'string', required: true, maxLength: 64 }], returns: [], description: 'Hourly usage breakdown for a specific date', ai: false },
@@ -417,7 +418,7 @@ const methods = [
     },
 
     // Relay bot token lifecycle — admin only (for storage.asset direct bridge)
-    { name: 'agent.token.set',    params: [{ name: 'token', type: 'string', required: true, maxLength: 512 }, { name: 'expiresAt', type: 'number', optional: true }, { name: 'sub', type: 'string', optional: true, maxLength: 64 }], returns: ['ok'], returns_schema: [{ name: 'ok', type: 'boolean', required: true }], description: 'Set relay bot token (admin)', ai: false, public: false },
+    { name: 'agent.token.set',    params: [{ name: 'token', type: 'string', required: true, maxLength: 512 }, { name: 'expiresAt', type: 'number', required: true }, { name: 'sub', type: 'string', optional: true, maxLength: 64 }], returns: ['ok'], returns_schema: [{ name: 'ok', type: 'boolean', required: true }], description: 'Set relay bot token (admin)', ai: false, public: false },
     { name: 'agent.token.status', params: [], returns: ['hasToken'], returns_schema: [
         { name: 'hasToken',      type: 'boolean', required: true },
         { name: 'sub',           type: 'string' },

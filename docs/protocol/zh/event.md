@@ -1,11 +1,11 @@
 # 事件与触发总线协议 (Event & Trigger Bus Protocol)
 
 > [!NOTE]
-> **本文状态（`v1.3.3`）：🟢 全面落地并扩展了 `ingress` 入站控制面与 `gateway` ↔ `ingress` 跨箱直连（Solo Bridge）。**
+> **本文状态（`v1.4.10`）：🟢 全面落地，并扩展了 `ingress` 入站控制面、`gateway` ↔ `ingress` 跨箱直连（Solo Bridge）及钉钉/企微/飞书群机器人原生出站投递。**
 >
-> **已实现**：Router `_event` + `event.emit`（含 `MAXLEN ~ 10000` 近似裁剪、`event_id` 幂等去重、因果跳数 `depth <= 16` 防死循环，§4）、Orchestrator run-queue + worker + `run.{retry,revive,trace}` + `event.replay`（§5）、事件匹配器（§6.1）、Nexus 时钟驱动器 + Schedule CRUD + Sentinel 动态流发现（§6.2）、`allowed_triggers` 守门（§7）、人在环状态机（§9）、**`core/ingress`（8070）入站 Webhook 控制面与 `core/gateway` ↔ `core/ingress` 跨箱 Solo Bridge 直连及 `gateway.delivery.*` 出站投递台账（§6.4）**、Portal Event Bus 管理页（§11.2）。
+> **已实现**：Router `_event` + `event.emit`（含 `MAXLEN ~ 10000` 近似裁剪、`event_id` 幂等去重、因果跳数 `depth <= 16` 防死循环，§4）、Orchestrator run-queue + worker + `run.{retry,revive,trace}` + `event.replay`（§5）、事件匹配器（§6.1）、Nexus 时钟驱动器（支持 `recurrence_ms` + 5 段日历 `cron` + `timezone` + `active_window` + `call_method`）+ Schedule CRUD + Sentinel 动态流发现（§6.2）、`allowed_triggers` 守门（§7）、人在环状态机（§9）、**`core/ingress`（`8070`，`ingress.ingest`）入站 Webhook 控制面与 `core/gateway` `gateway.webhook.send`（`webhook` / `solo` / `dingtalk` / `wecom` / `feishu`）及 `gateway.delivery.*` 出站投递台账（§13）**、Portal Event Bus 管理页（§11.2）。
 >
-> **已修正**：Orchestrator runner 曾直接 `redis.xAdd`（绕过 Router），已改为标准信封路径。
+> **说明**：Orchestrator `runner.js` 在输出 `EVENT:WORKFLOW:{STATUS,RESULT,DEAD_LETTER}` 时仍以统一标准信封格式直写 `redis.xAdd`；其余服务与 worker `NEEDS_GRANT` 均经 Router `_event` / `event.emit` 写入。
 >
 > **框架内生事件流**：除 `EVENT:WORKFLOW:*` 外，当前框架内置服务还产出 `EVENT:WEBHOOK:{SOURCE}`（`ingress` 入站）、`EVENT:GATEWAY:DELIVERY`（`gateway` 出站投递结果）、`EVENT:FULFILLMENT:*`（`fulfillment` 状态迁移）及 `nexus.sentinel` 声明式 `context.emit` 自定义流。
 
@@ -79,7 +79,7 @@
 
 所以系统里**必须有一个常驻部件，持有时钟，到点主动发起**——它不可能纯被动等别人调。这个硬核无法被 `_event` 吸收，只能被**收进一个明确的部件**里。本设计把它收进 **nexus**（见 §6.2）。一旦它存在，cron 就被"翻译"成和被动源一样的东西（发 `_event` 或入 run-queue），其余全部统一。
 
-**webhook 入站处理**：本质是"某服务的一个入站方法 + `_event`"。在当前实现中，为了避免各业务服务重复编写外部平台（GitHub / Telegram / Stripe / Generic）验签逻辑，提供了专门的入站验证适配器 `core/ingress`（`ingress.webhook.receive` + `ingress.source.*`）：验签、防重放与幂等通过后，通过在响应中返回 `_event` 统一交由 Router 写入事件流。
+**webhook 入站处理**：本质是"某服务的一个入站方法 + `event.emit`"。当前框架内置入站适配器 **`core/ingress`**（公开 RPC `ingress.ingest({ request_id, data, meta })`，通过 `Authorization: ApiKey <key>` 鉴权 + `ingress.source.*` 源管理）：在完成 `request_id` 幂等去重、`meta.hop <= 3` 环路刹车及 `dataSchema` / 启发式提示注入扫描（违规单扣入 `ingress.review.{list,approve,discard}` 人工复核队列）后，经 `relay.call('event.emit')` 统一交由 Router 写入 `EVENT:WEBHOOK:{sourceId}` 事件流。
 
 ---
 
@@ -224,10 +224,10 @@ Router 收到下游响应
 
 > 安全要求：不是任何服务都能往任何流发任何事件。Router 在写流前查注册表，**未注册的 (source, stream, type) 组合一律拒绝**。这是 `_event` / `event.emit` 共用的同一道关（类比 `_tasks` 白名单 `taskWhitelist`）。
 
-- 存储：Redis（运行时权威）+ config 默认（如 `EVENT:REGISTRY`）。
-- 条目语义：`{ source: 'fulfillment', stream: 'EVENT:ORDER:CREATED', types: ['order.paid', ...] }`。
-- Router 校验：响应里 `_event` 或 `event.emit` 的 `(经认证的 source, stream, type)` 必须命中注册表，否则丢弃 + 记审计。
-- 管理：admin 维护（具体 RPC 待实现时定，参照 `_tasks` 白名单的管理方式）。
+- 存储：Redis `SYSTEM:CONFIG:EVENT_REGISTRY`（运行时覆盖）叠加 `router/config.js` 默认 `eventRegistry`。
+- 条目语义：`{ [source]: { [streamOrGlob]: ['type1', '*'] } }`（如 `'system.fulfillment': { 'EVENT:FULFILLMENT:*': ['*'] }`）。
+- Router 校验：响应里 `_event` 或 `event.emit` 的 `(经认证的 source, stream, type)` 必须命中注册表，否则丢弃 + 计入 `blocked`。
+- 只读巡检：`nexus` 提供管理员接口 `nexus.event.{streams,recent}` 与 `nexus.trace.get` 查看总线实时流与因果链路。
 
 ### 4.7 `event.emit`（D4 主动发事件通道）
 
@@ -347,15 +347,17 @@ nexus 起一个定时 tasker，按固定间隔（如每 30s）轮询**自己的�
 
 ```
 nexus tasker 循环（每 N 秒）:
-  1. 原子捞取到期项                                  // 见下"多实例防重"
-       due = ZPOPMIN(NEXUS:SCHEDULE, until=now)      // 取出 score ≤ now 的日程条目
-  2. 对每条到期日程 entry:
+  1. 捞取并原子摘除到期项
+       due = zRangeWithScores(NEXUS:SCHEDULE, 0, now) → zRem   // 取出 score ≤ now 的日程条目
+  2. 对每条到期日程 entry（若配置了 active_window 且当前不在窗口内，直接顺延至下一窗口起点）:
        a. 按 entry.action 发起触发：
-            kind=run_command → 推 run-command 进 ORCHESTRATOR:RUNQ:PENDING（点对点）
-            kind=emit_event  → 发 _event 进事件流（广播给多方订阅者）
+            kind=call_method → relay.call(method, { ...params, idempotency_key })（单步轻量直调，支持 system.<svc> 命名空间自治）
+            kind=run_command → 经 relay 推入 orchestrator 执行队列（点对点）
+            kind=emit_event  → relay.call('event.emit') 写入事件流（广播给多方订阅者）
        b. 续期判定：
-            entry.recurrence != null → 算下次 fire_at → ZADD 回 NEXUS:SCHEDULE   ← 循环任务"创建下一个"
-            entry.recurrence == null → 不回写，自然消失                          ← 一次性任务
+            entry.cron != null          → 按 5 段日历 cron + timezone 计算严格 > now 的下一时刻 → ZADD 回 NEXUS:SCHEDULE
+            entry.recurrence_ms != null → 计算 > now 的下一时刻 → ZADD 回 NEXUS:SCHEDULE
+            均为 null                   → 一次性任务，不回写 ZSET
 ```
 
 > "发现是循环任务就创建下一个继续推队列"，就是 step 2b 的回写。循环与一次性的唯一区别 = `recurrence` 是否为 null；逻辑完全统一。
@@ -690,8 +692,9 @@ SOLO = 管理多 AI 与人协同工作的微服务框架。本协议须服务于
 
 | 功能 | 状态 | 位置 |
 |------|------|------|
-| 外部 Webhook 入站验签与防重放（GitHub/Telegram/Stripe/Generic → `_event`） | ✅ | `core/ingress/logic/{webhook,source,verifiers}.js` |
-| 出站 Solo Bridge v1（`X-Solo-*` HMAC-SHA256 + 退避死信队列 `gateway.delivery.*`） | ✅ | `core/gateway/logic/{webhook,worker,delivery}.js` |
+| 外部 Webhook 入站接收、去重、环路刹车与 Schema/注入隔离复核（`ingress.ingest` / `ingress.source.*` / `ingress.review.*` / `ingress.log.recent`） | ✅ | `core/ingress/logic/{ingest,source,dedup,review,audit}.js` |
+| 出站多目标 Webhook / Solo Bridge / 群机器人（`gateway.webhook.send`：`webhook` / `solo` / `dingtalk` / `wecom` / `feishu` + 投递台账 `gateway.delivery.*`；重试/DLQ worker 位于 `core/notification/logic/worker.js`） | ✅ | `core/gateway/logic/{webhook,webhook-dingtalk,webhook-wecom,webhook-feishu,delivery}.js` |
+| 总线只读观测（`nexus.event.streams` / `nexus.event.recent` / `nexus.trace.get`） | ✅ | `core/nexus/index.js` |
 
 #### portal/system ✅
 
@@ -706,9 +709,8 @@ SOLO = 管理多 AI 与人协同工作的微服务框架。本协议须服务于
 
 | 问题 | 影响 | 建议 |
 |------|------|------|
-| `recurrence_ms`（ms间隔）vs 原设计 cron 表达式 | 无法表达"每天 02:00"精度，只能固定步长 | 如需 cron 精度，改用 cron 表达式 + `clock.js` 解析 |
-| runner 直写 xAdd（不走 `_event` 搭响应） | 绕过 Router，虽格式已标准化，但仍不经认证/白名单 | 长期应改为搭响应 `_event`；当前直写+标准格式为可接受的折衷 |
-| D10 流 trim（`MAXLEN ~ 10000`） | ✅ 已解决 | `router/handlers/events.js` 与 `orchestrator/logic/runner.js` 均已启用 `MAXLEN ~ 10000` 近似裁剪 |
+| ~~`recurrence_ms` vs cron 表达式~~ | ✅ **已解决（`v1.3.4`/`v1.3.7`）** | `nexus.schedule` 已原生支持 5 段日历 `cron` + `timezone` + `active_window` + `misfire_policy` 及 `call_method` 轻量直调 |
+| `orchestrator/logic/runner.js` 直写 `xAdd` | `EVENT:WORKFLOW:{STATUS,RESULT,DEAD_LETTER}` 采用标准信封直写 Redis Stream，未附 `MAXLEN` trim | Router `handlers/events.js` 已统一启用 `MAXLEN ~ 10000` 近似裁剪；`runner.js` 直写流后续可并入 `MAXLEN` 或改走 `event.emit` |
 
 > **已解决（2026-06-02，actor 正本清源）**：早期 scheduler 把 `trigger_source`/`trigger_id` 塞进事件 payload（因 `event.emit` 把 `actor` 写死成 bot），导致"判断是否定时触发"要解析 payload——范畴混乱。现修复为：`event.emit` 采信调用方声明的 `actor`（`trustEventActor`），scheduler 直接传 `actor: cron:{id}`，runner 写结果事件时 `actor` 优先取 `triggerSource`。provenance 回归信封 `actor`，payload 纯净。（`$context.trigger_source`/`trigger_id` 一直就写入了 `runner.js:124`，供 step 引用。）
 

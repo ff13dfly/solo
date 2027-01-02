@@ -1,7 +1,8 @@
 # QR 路由与解析协议 (QR Routing & Resolution Protocol)
 
 > [!WARNING]
-> **路由前缀注册表为约定示例，非已实现清单。** §3 中列出的 commodity / space / asset / authority 等业务服务在当前代码中**不存在**(SOLO 是纯框架)。QR URL 结构与解析契约本身是框架级设计，但具体业务服务的 `*.qr.resolve` 实现需各业务自行落地。判断以 `CLAUDE.md` §2 为准。
+> **实现状态：🟡 下游业务服务约定草案（SOLO 框架仓内无任何内置实现）。**
+> §3–§7 中列出的 `commodity / space / asset / authority` 业务服务、`*.qr.{create,list,bind,resolve}` RPC 以及 **`client/qr` 前端目录**在当前 SOLO 框架仓库中**均不存在**（`authority` 服务亦已裁撤收归 `core/user`）。本文仅作为下游业务系统自行实现扫码路由时的统一 URL 与接口契约参考；真实框架能力以 [`CLAUDE.md`](../../../CLAUDE.md) §2 为准。
 
 ## 1. 概述
 
@@ -34,7 +35,7 @@ https://{domain}/{prefix}/{qrId}
 | **`p`** | 商品 (Product) | `commodity` | `commodity.qr.resolve` | `/product/:id` |
 | **`s`** | 展位/货架 (Space) | `space` | `space.node.resolve` | `/space/:id` |
 | **`a`** | 资产 (Asset) | `asset` | `asset.qr.resolve` | `/vehicle/:id` |
-| **`u`** | 用户/身份 (User) | `authority` | *(待实现)* | `/user/:id` |
+| **`u`** | 用户/身份 (User) | `user`（业务扩展） | *(下游按需实现)* | `/user/:id` |
 
 > **扩展原则**：新增业务实体时，由架构组分配 1 位字母前缀，同步更新本表、`client/qr` 的 `App.tsx` 路由表，并在对应服务中实现 `*.qr.*` 方法集。
 

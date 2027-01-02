@@ -2,18 +2,17 @@
  * Delivery outcomes on the bus, so a nexus Sentinel can REACT to what actually left the
  * system (before this, `emits` was empty and "nothing was really sent" was invisible).
  *
- * Emitted via the Router `_event` piggyback on the send result (router/handlers/events.js) —
- * no relay/bot token needed. @attention that mechanism rides a SUCCESSFUL result, so a
- * failed send is a FAILED ledger row + log, not an event yet (gateway-gaps G8).
+ * Sent/mocked ride the Router `_event` piggyback on the send result; failed sends emit
+ * via `relay.call('event.emit')` under `system.gateway` after recording the FAILED ledger row.
  */
 const PAYLOAD = {
     channel:           'string — email | sms | webhook',
-    target:            'string — recipient (address / phone / url)',
-    provider:          'string — smtp | api | aliyun | twilio | webhook | mock',
+    target:            'string — recipient (address / phone / redacted url)',
+    provider:          'string — smtp | api | aliyun | twilio | webhook | solo | dingtalk | wecom | feishu | mock',
     providerMessageId: 'string — provider-side id',
     deliveryId:        'string — gateway.delivery.* ledger row (absent if the audit write failed)',
     templateId:        'string|null — template used, if any',
-    status:            "'SENT' | 'MOCKED' — same value as the ledger's deliveryStatus",
+    status:            "'SENT' | 'MOCKED' | 'FAILED' — same value as the ledger's deliveryStatus",
 };
 
 module.exports = {

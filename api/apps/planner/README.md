@@ -28,10 +28,10 @@
 
 | 实体 | ID 长度 | 关键字段 |
 |------|---------|----------|
-| Agenda | 8 位 | userId, title, date, startTime, endTime, todoId, status, ext |
-| Todo | 8 位 | userId, name, content(Markdown), priority, tags[], relatedAgendas[] |
+| Agenda | 8 位（裸 Base58） | title, date, startTime, endTime, content, todoId, status, ext |
+| Todo | 8 位（裸 Base58） | name, content(Markdown), priority, tags[], relatedAgendas[], status, ext |
 
-状态枚举：Agenda 取 `SCHEDULED` / `BUSY` / `DONE` / `CANCELLED`；Todo 取 `PENDING` / `IN_PROGRESS` / `COMPLETED` / `ARCHIVED` / `DELETED`（Todo 软删除走 `DELETED`，见 §7）。
+状态说明：新建时 Entity Factory 默认写入 `status: 'ACTIVE'`；业务语义状态 Agenda 可设为 `ACTIVE` / `SCHEDULED` / `BUSY` / `DONE` / `CANCELLED`，Todo 可设为 `ACTIVE` / `PENDING` / `IN_PROGRESS` / `COMPLETED` / `ARCHIVED` / `DELETED`（Todo 软删除走 `DELETED`，见 §7）。用户隔离直接体现在 Redis 键前缀 `PLANNER:U:{uid}:*`，记录体内不重复强制要求 `userId` 字段。
 
 ## 5. 同步机制
 

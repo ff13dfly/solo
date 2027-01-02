@@ -16,9 +16,10 @@
 
 ## 配方一：配置一个入站源（管理端，拿一次性 API key + stream 名）
 
-1. `ingress.source.create { name, dedupTtlSec?, dataSchema? }`
+1. `ingress.source.create { name, dedupTtlSec?, healthUrl?, dataSchema? }`
    - `name`：唯一，`^[a-zA-Z0-9_-]{1,64}$`。它决定下游 stream 名 = `EVENT:WEBHOOK:{NAME 大写}`。
    - `dedupTtlSec`：去重窗口秒数，不传默认 **86400（24h）**——要能覆盖外部系统的最大重试窗口。
+   - `healthUrl`：可选，listener 健康探针 URL（供运维页展示）。
    - 返回里带 `apiKey`（明文）和 `stream`。**`apiKey` 只在这一次（和 rotate 时）回显，之后永不返回**（只存 SHA-256）。
 2. 把 `apiKey` 带外交给对应 listener；把 `stream` 记下来给下游订阅方。
 3. key 丢了 → `ingress.source.key.rotate { id }` 拿新 key（旧 key 立即失效），不是重建源。
@@ -30,15 +31,15 @@ listener（每个外部对接独立开发，吸收各家格式/验签、归一�
 POST {Router}/jsonrpc   { "method":"ingress.ingest", "params":{ "request_id", "data", "meta"? } }
 Authorization: ApiKey <该源的 key>     ← 走头，不进 RPC params，也不落 Router 审计日志
 ```
-- **`request_id` = 幂等键，必须在同一外部事件的多次重投间保持稳定**（如 GitHub `X-GitHub-Delivery`、
-  Stripe `evt_xxx`，或 listener 自生成的 UUID）。去重键 = `(源, request_id)`，窗口内重复直接短路。
-- **可选 `meta` 信封与跨箱防环**：跨箱投递（SOLO Bridge）会携带 `meta: { hop, origin?, trace_id?, ... }`。`meta.hop` 为非负整数，超 `INGRESS_MAX_FEDERATION_HOPS`（默认 **3**）在抢占去重键前直接返 400（审计 `loop_detected`）；`meta` 同样经过防提示注入扫描，若被扣入人工复核，批准后 `meta` 原样保留。
+- **`request_id` = 幂等键，必须在同一外部事件的多次重投间保持稳定**（受 Router 边界参数规则 `maxLength: 64, pattern: 'id'` 即 `^[A-Za-z0-9_-]{1,64}$` 校验；对端 `gateway.webhook.send { target: 'solo' }` 若遇到含 `:` 等字符的幂等键会自动做 SHA-256 归一化）。去重键 = `(源, request_id)`，窗口内重复直接短路。
+- **可选 `meta` 信封与跨箱防环**：跨箱投递（SOLO Bridge）会携带 `meta: { hop, origin?, trace_id?, ... }`。`meta.hop` 为非负整数，超 `INGRESS_MAX_FEDERATION_HOPS`（默认 **3**）在抢占去重键前直接拒绝（审计记 `status: 400, outcome: loop_detected`）；`meta` 与 `data` 中的所有字符串字段**始终**经过防提示注入启发式扫描（即使未配 `dataSchema` 也生效），若命中则扣入人工复核队列，批准后 `meta` 原样保留。
 - **来源不由 listener 自报**——由 API key 反查（防伪造来源）；`data` 原样透传，ingress 不裁剪不解释。
 - 接受路径发出 `EVENT:WEBHOOK:{源}`，`type: "webhook.received"`，`actor: "webhook:{源}"`，
   `payload: { request_id, data, ...(meta ? { meta } : {}) }`。
-- 返回是 6 条路径的联合，**只有 `ok` 恒有**：接受 `{ok:true, stream, request_id}`；
-  重复 `{ok:true, duplicate:true, request_id}`（不再发事件）；拒绝 `{ok:false, error}`
-  （无效 key / 源停用 / 结构非法 / dataSchema 违规——违规额外带 `violations`）。
+- **传输层返回契约**：经 Router `/jsonrpc` 调用时，HTTP 状态码恒为 `200`，业务结果在 JSON-RPC `result` 中（审计日志里的 `400/401/403/422/502` 为内部 outcome 状态码）：
+  - 接受：`{ ok: true, stream, request_id }`；
+  - 重复：`{ ok: true, duplicate: true, request_id }`（不再发事件）；
+  - 拒绝 / 待审：`{ ok: false, error, violations?, request_id? }`（被 `dataSchema` 或防提示注入扣入复核队列时带 `violations` 数组）。
 
 ## 配方三：下游消费（这条链的终点）
 
@@ -46,13 +47,11 @@ Authorization: ApiKey <该源的 key>     ← 走头，不进 RPC params，也�
 `data`、做领域分类与后继路由。ingress 一律发通用 `webhook.received`，不替下游决策。订阅用的
 stream 名从配方一的 `create`/`get` 返回里取，别自己拼错大小写。
 
-## 配方四（可选）：dataSchema 白名单 + 人工复核
+## 配方四：防提示注入扫描（默认常驻）+ 可选 `dataSchema` 白名单与人工复核
 
-源可 opt-in `dataSchema`（checkParams 扁平方言，`create`/`update` 传；传 `[]`/`null` 清除、回到不透明透传）。
-一旦配置，凡**未声明的字段 / 声明字段类型或 pattern 不符 / string 字段命中注入启发式扫描**，
-**整条投递**被扣进有界复核队列（返回 422），并给 ops 发通知——不是只丢坏字段，也不静默丢弃。
-管理端用 `ingress.review.list` / `ingress.review.approve`（原样发出，绕过 schema，人即是检查）/
-`ingress.review.discard`（永不发出）处理。
+- **防提示注入启发式扫描默认常驻**：即使源未配置 `dataSchema`，ingress 也会对 `data` 与 `meta` 中的字符串字段执行注入模式扫描；命中即整条扣入有界复核队列 `INGRESS:REVIEW`。
+- **可选 `dataSchema` 字段白名单**：源可 opt-in `dataSchema`（`checkParams` 扁平方言，`create`/`update` 传；传 `[]`/`null` 清除白名单校验）。一旦配置，凡**未声明的字段**或**声明字段类型/pattern/长度不符**，**整条投递**同样扣进复核队列（wire 返回 `{ ok: false, error, violations }`，审计记 `422`），并给 `ops` 发通知——不是只丢坏字段，也不静默丢弃。
+- 管理端用 `ingress.review.list` / `ingress.review.approve`（原样发出，绕过 schema，人即是检查）/ `ingress.review.discard`（永不发出）处理。
 
 ## 坑与约定
 

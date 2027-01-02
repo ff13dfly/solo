@@ -25,10 +25,11 @@ const RECORD_RETURN = [
     { name: 'id',          type: 'string',  required: true },
     { name: 'target',      type: 'string',  required: true },
     { name: 'payload',     type: 'array',   required: true },   // Operation[] (op/field/...)
-    { name: 'state',       type: 'string',  required: true },   // SAP: INIT|DISPATCHED|DONE|REJECTED
+    { name: 'state',       type: 'string',  required: true },   // SAP: INIT|DISPATCHED|DONE|REJECTED|EXPIRED
     { name: 'applicant',   type: 'string'  },                   // nullable (ctx.actor || null)
     { name: 'evidence',    type: 'array',   required: true },   // append-only attestation trail
     { name: 'confirmedAt', type: 'number'  },                   // only after confirm()
+    { name: 'expiresAt',   type: 'number'  },                   // optional deadline (explicit expiresInSec or policy)
     { name: 'status',      type: 'string',  required: true },   // ENTITY lifecycle: ACTIVE|DELETED
     { name: 'createdAt',   type: 'number',  required: true },
     { name: 'updatedAt',   type: 'number',  required: true },
@@ -88,9 +89,10 @@ const methods = [
     {
         name: 'approval.record.request',
         params: [
-            { name: 'target',  type: 'string', required: true, maxLength: 64, pattern: 'id' },
-            { name: 'payload', type: 'array' },
-            { name: 'signature', type: 'string', optional: true, maxLength: 128 }   // Ed25519 (bs58) over stageDigest(target,'request',payloadHash)
+            { name: 'target',       type: 'string', required: true, maxLength: 128 },
+            { name: 'payload',      type: 'array',  required: true },
+            { name: 'expiresInSec', type: 'number', optional: true },
+            { name: 'signature',    type: 'string', optional: true, maxLength: 256 }   // Ed25519 (bs58) over stageDigest(target,'request',payloadHash)
         ],
         returns: ['id', 'state', 'target', 'createdAt'],
         returns_schema: RECORD_RETURN,
@@ -141,7 +143,7 @@ const methods = [
     {
         name: 'approval.record.list',
         params: [
-            { name: 'target', type: 'string', optional: true, maxLength: 64, pattern: 'id' },
+            { name: 'target', type: 'string', optional: true, maxLength: 128 },
             { name: 'state',  type: 'string', optional: true, maxLength: 64 },
             { name: 'limit',  type: 'number', optional: true },
             { name: 'offset', type: 'number', optional: true }
@@ -212,8 +214,9 @@ const methods = [
         ai: false
     },
 
-    // ── Policy tier (rules engine, minimal): subject-pattern → gate/record defaults ──
-    // Explicit caller params ALWAYS beat policy; policy only fills blanks. Matching is
+    // ── Policy tier (rules engine, minimal): subject-pattern → gate/record policy ──
+    // policy.requiredSigners acts as a minimum floor on gate.open (caller may only raise it);
+    // policy.expiresInSec fills blanks when caller omits expiresInSec. Matching is
     // exact > longest trailing-'*' glob (same dialect as the Router event registry).
     {
         name: 'approval.policy.set',
@@ -263,9 +266,17 @@ const methods = [
     },
 
     // §7.7 — internal-call relay token lifecycle (admin)
-    { name: 'approval.token.set',    params: [{ name: 'token', type: 'string', required: true, maxLength: 512 }, { name: 'expiresAt', type: 'number' }, { name: 'sub', type: 'string', maxLength: 64 }], returns_schema: [{ name: 'ok', type: 'boolean', required: true }], description: 'Set relay bot token (admin)', ai: false },
-    { name: 'approval.token.status', params: [], returns_schema: [{ name: 'hasToken', type: 'boolean', required: true }], description: 'Relay token status (admin)', ai: false },
-    { name: 'approval.token.clear',  params: [], returns_schema: [{ name: 'ok', type: 'boolean', required: true }], description: 'Clear relay bot token (admin)', ai: false },
+    { name: 'approval.token.set',    params: [{ name: 'token', type: 'string', required: true, maxLength: 512 }, { name: 'expiresAt', type: 'number', required: true }, { name: 'sub', type: 'string', maxLength: 64 }], returns: ['ok'], returns_schema: [{ name: 'ok', type: 'boolean', required: true }], description: 'Set relay bot token (admin)', ai: false },
+    { name: 'approval.token.status', params: [], returns: ['hasToken'], returns_schema: [
+        { name: 'hasToken',      type: 'boolean', required: true },
+        { name: 'sub',           type: 'string' },
+        { name: 'expiresAt',     type: 'number' },
+        { name: 'ttlMs',         type: 'number' },
+        { name: 'lastRefreshAt', type: 'number' },
+        { name: 'needsRotation', type: 'boolean' },
+        { name: 'expired',       type: 'boolean' },
+    ], description: 'Relay token status (admin)', ai: false },
+    { name: 'approval.token.clear',  params: [], returns: ['ok'], returns_schema: [{ name: 'ok', type: 'boolean', required: true }], description: 'Clear relay bot token (admin)', ai: false },
 
     { name: 'ping',     params: [], returns: ['status', 'version', 'uptime'], description: 'Health check', ai: true },
     { name: 'methods',  params: [], description: 'Get service method list', ai: false },

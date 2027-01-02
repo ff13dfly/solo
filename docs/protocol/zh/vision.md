@@ -3,7 +3,7 @@
 ---
 
 > [!WARNING]
-> **实现状态:未实现(设计草案)。** 本文档描述的向量检索(`agent.image.embed`、`commodity.product.searchByImage`、RediSearch VECTOR 索引、`deploy/embed-products.js`)在当前代码中**均无实现**;且 `commodity` 等业务服务不存在(SOLO 是纯框架)。agent 服务真实存在的图像能力是 `agent.image.parse` / `agent.image.classify` 等(见 `api/core/agent/handlers/introspection.js`),但不含向量嵌入。判断以 `CLAUDE.md` §2 为准。
+> **实现状态:未实现(设计草案)。** 本文档描述的向量检索(`agent.image.embed`、`commodity.product.searchByImage`、RediSearch VECTOR 索引、`deploy/embed-products.js`)在当前代码中**均无实现**;且 `commodity` 等业务服务不存在(SOLO 是纯框架)。`agent` 服务真实已实现的图像与视觉能力为 `agent.image.{parse,generate,edit,ps,process,classify}` 与 `agent.label.scan`（覆盖 `gemini`/`qwen`/`openai`/`bitexing`/`ollama`/`solo-peer`，支持 `storeAsset: true` 直传 `storage`；其中 `ps`/`edit` 为通用无损图像编辑合成而非仅去底，详见 `api/core/agent/handlers/introspection.js`），但不含向量嵌入。判断以 `CLAUDE.md` §2 为准。
 
 > **协议版本**: 1.0.0
 > **状态**: 草案 (Draft)

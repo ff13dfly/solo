@@ -13,7 +13,6 @@ const { createAuthHandlers } = require('../../../library/auth');
 
 module.exports = createAuthHandlers(config, {
     publicMethods: [
-        'user.entities',
         'user.register',
         'user.login.request',
         'user.login.verify',

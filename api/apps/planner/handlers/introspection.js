@@ -15,16 +15,30 @@
 //   required  — present on lookup/mutation keys and on required create inputs
 //   maxLength — hard length cap (in addition to the global OOM shield)
 //   pattern   — named format from library/validate PATTERNS ('id' here)
-const ID       = { name: 'id', type: 'string', required: true, maxLength: 64, pattern: 'id' };
-const USER_ID  = { name: 'userId', type: 'string', maxLength: 64, pattern: 'id' };
-const TITLE    = { name: 'title', type: 'string', required: true, maxLength: 128 };
-const NAME     = { name: 'name', type: 'string', maxLength: 128 };
+const ID         = { name: 'id', type: 'string', required: true, maxLength: 64, pattern: 'id' };
+const TITLE      = { name: 'title', type: 'string', required: true, maxLength: 128 };
+const TITLE_OPT  = { name: 'title', type: 'string', maxLength: 128 };
+const NAME_REQ   = { name: 'name', type: 'string', required: true, maxLength: 128 };
+const NAME_OPT   = { name: 'name', type: 'string', maxLength: 128 };
 // date/time values: short bounded strings, no slug pattern (not lowercase-hyphen slugs)
-const DATE     = { name: 'date', type: 'string', required: true, maxLength: 64 };
-const START    = { name: 'startTime', type: 'string', required: true, maxLength: 64 };
-const END      = { name: 'endTime', type: 'string', required: true, maxLength: 64 };
+const DATE       = { name: 'date', type: 'string', required: true, maxLength: 64 };
+const DATE_OPT   = { name: 'date', type: 'string', maxLength: 64 };
+const START      = { name: 'startTime', type: 'string', required: true, maxLength: 64 };
+const START_OPT  = { name: 'startTime', type: 'string', maxLength: 64 };
+const END        = { name: 'endTime', type: 'string', required: true, maxLength: 64 };
+const END_OPT    = { name: 'endTime', type: 'string', maxLength: 64 };
 // markdown body: free text, length only — no pattern so prose stays unconstrained
-const CONTENT  = { name: 'content', type: 'string', maxLength: 4000 };
+const CONTENT    = { name: 'content', type: 'string', maxLength: 4000 };
+const STATUS_OPT = { name: 'status', type: 'string', maxLength: 32 };
+const PRIORITY   = { name: 'priority', type: 'string', maxLength: 32 };
+const TAGS       = { name: 'tags', type: 'array' };
+const EXT        = { name: 'ext', type: 'object' };
+const LIST_PARAMS = [
+    { name: 'limit',   type: 'number' },
+    { name: 'offset',  type: 'number' },
+    { name: 'keyword', type: 'string', maxLength: 256 },
+    STATUS_OPT,
+];
 
 // --- RETURN CONTRACT VOCABULARY (returns_schema) ---
 //
@@ -108,28 +122,28 @@ const DELETE_RETURN = [
 
 const methods = [
     // Infrastructure Methods
-    { name: 'ping', params: [], returns: ['pong'], description: 'Health check' },
-    { name: 'methods', params: [], returns: ['methods'], description: 'Get surface area' },
-    { name: 'entities', params: [], returns: ['entities'], description: 'Get schemas' },
+    { name: 'ping', params: [], returns: ['status', 'service', 'version', 'uptime'], description: 'Health check' },
+    { name: 'methods', params: [], returns: ['methods', 'description'], description: 'Get surface area' },
+    { name: 'entities', params: [], description: 'Get schemas' },
 
     // Agenda Methods
-    { name: 'planner.agenda.create', params: [TITLE, DATE, START, END], returns: ['id', 'status'], returns_schema: AGENDA_RETURN, description: 'Create agenda item', ai: true },
+    { name: 'planner.agenda.create', params: [TITLE, DATE, START, END, CONTENT, STATUS_OPT, EXT], returns: ['id', 'status'], returns_schema: AGENDA_RETURN, description: 'Create agenda item', ai: true },
     { name: 'planner.agenda.get', params: [ID], returns: ['id', 'status'], returns_schema: AGENDA_RETURN, description: 'Get agenda detail', ai: true },
-    { name: 'planner.agenda.update', params: [ID], returns: ['id', 'status'], returns_schema: AGENDA_RETURN, description: 'Update agenda', ai: true },
+    { name: 'planner.agenda.update', params: [ID, TITLE_OPT, DATE_OPT, START_OPT, END_OPT, CONTENT, STATUS_OPT, EXT], returns: ['id', 'status'], returns_schema: AGENDA_RETURN, description: 'Update agenda', ai: true },
     { name: 'planner.agenda.delete', params: [ID], returns: ['success'], returns_schema: DELETE_RETURN, description: 'Delete agenda item (hard delete)', ai: true },
-    { name: 'planner.agenda.list', params: [USER_ID], returns: ['items', 'total'], returns_schema: LIST_RETURN, description: 'List agendas', ai: true },
-    { name: 'planner.agenda.sync', params: [{ name: 'events', type: 'array' }], returns: ['success', 'count', 'idMap'], returns_schema: SYNC_RETURN, description: 'Bulk sync agendas (Local-First)', ai: true },
+    { name: 'planner.agenda.list', params: LIST_PARAMS, returns: ['items', 'total'], returns_schema: LIST_RETURN, description: 'List caller agendas (isolated per authenticated user)', ai: true },
+    { name: 'planner.agenda.sync', params: [{ name: 'events', type: 'array', required: true }], returns: ['success', 'count', 'idMap'], returns_schema: SYNC_RETURN, description: 'Bulk sync agendas (Local-First full reconciliation)', ai: true },
 
     // Todo Methods
-    { name: 'planner.todo.create', params: [NAME, CONTENT], returns: ['id', 'status'], returns_schema: TODO_RETURN, description: 'Create todo (markdown)', ai: true },
+    { name: 'planner.todo.create', params: [NAME_REQ, CONTENT, PRIORITY, TAGS, STATUS_OPT, EXT], returns: ['id', 'status'], returns_schema: TODO_RETURN, description: 'Create todo (markdown)', ai: true },
     { name: 'planner.todo.get', params: [ID], returns: ['id', 'status'], returns_schema: TODO_RETURN, description: 'Get todo detail', ai: true },
-    { name: 'planner.todo.update', params: [ID], returns: ['id', 'status'], returns_schema: TODO_RETURN, description: 'Update todo', ai: true },
+    { name: 'planner.todo.update', params: [ID, NAME_OPT, CONTENT, PRIORITY, TAGS, STATUS_OPT, EXT], returns: ['id', 'status'], returns_schema: TODO_RETURN, description: 'Update todo', ai: true },
     { name: 'planner.todo.delete', params: [ID], returns: ['id', 'status'], returns_schema: TODO_RETURN, description: 'Soft delete todo (returns the updated record, status=DELETED)', ai: true },
-    { name: 'planner.todo.list', params: [], returns: ['items', 'total'], returns_schema: LIST_RETURN, description: 'List all todos', ai: true },
-    { name: 'planner.todo.sync', params: [{ name: 'todos', type: 'array' }], returns: ['success', 'count', 'idMap'], returns_schema: SYNC_RETURN, description: 'Bulk sync todos (Local-First)', ai: true },
+    { name: 'planner.todo.list', params: LIST_PARAMS, returns: ['items', 'total'], returns_schema: LIST_RETURN, description: 'List caller todos (isolated per authenticated user)', ai: true },
+    { name: 'planner.todo.sync', params: [{ name: 'todos', type: 'array', required: true }], returns: ['success', 'count', 'idMap'], returns_schema: SYNC_RETURN, description: 'Bulk sync todos (Local-First full reconciliation)', ai: true },
 
-    { name: 'planner.todo.analyze',  params: [ID], returns: ['status', 'message'], returns_schema: STUB_RETURN, description: 'AI Project analysis (Phase 2 stub: returns status=PENDING)', ai: true },
-    { name: 'planner.todo.schedule', params: [ID], returns: ['status', 'message'], returns_schema: STUB_RETURN, description: 'AI auto-scheduling for a todo (Phase 2 stub: returns status=PENDING)', ai: true }
+    { name: 'planner.todo.analyze',  params: [ID], returns: ['status', 'message'], returns_schema: STUB_RETURN, description: 'AI Project analysis (Phase 2 stub: returns status=PENDING)', ai: false },
+    { name: 'planner.todo.schedule', params: [ID], returns: ['status', 'message'], returns_schema: STUB_RETURN, description: 'AI auto-scheduling for a todo (Phase 2 stub: returns status=PENDING)', ai: false }
 ];
 
 module.exports = methods;

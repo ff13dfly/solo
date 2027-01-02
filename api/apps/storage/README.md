@@ -28,10 +28,9 @@ oss/presign.js  — shared HMAC for the local driver/server presigned URLs
 The storage service **does not serve bytes**. `resolve` / `list` / `multi` return
 **absolute object-store URLs**:
 
-- `access=public` (default) → stable public/CDN URL (`OSS_CDN_BASE/<key>`, or the
+- `visibility='public'` + `access=public` (default) → stable public/CDN URL (`OSS_CDN_BASE/<key>`, or the
   local server's `http://host:<storage-port>/_oss/solo/<key>`).
-- `access=private` → time-bounded signed URL (closes the old unauthenticated
-  `/assets` IDOR hole, B3 / SOLO-SEC-004).
+- `visibility='internal' | 'private'` (under ANY `access` mode), OR `access=private` → time-bounded signed URL (`presignGet`), and `local-oss` enforces signature verification on non-public objects even when `STORAGE_ACCESS=public`.
 
 **URLs are never persisted.** An asset row stores `{key, sha256, …}` only; the URL
 is concatenated at resolve time from the live config. Changing the base config
@@ -48,15 +47,15 @@ proxy. Swapping the host is signature-safe: the presign canonical string contain
 no host. See `docs/feedback/done/local-oss-outward-base-only-covers-public-access.md`.
 
 `GET /file/:id?s=sm|md|lg` is kept only as a **back-compat 302 redirect** to the
-provider URL (it no longer reads disk). The Router's `/assets` static serving is
+provider URL (anonymous redirect allowed only for `visibility='public'`; non-public assets require an HMAC `token` + `expires` query signed with `STORAGE_ROUTE_SECRET`). The Router's `/assets` static serving is
 disabled by default (`ENABLE_STATIC_ASSETS` opt-in).
 
-## Thumbnails (`STORAGE_THUMBNAIL_MODE`)
+## Thumbnails & On-the-Fly Image Processing (`STORAGE_THUMBNAIL_MODE`)
 
-- `pregenerate` (default) — on upload, `sharp` produces sm/md/lg JPEGs and uploads
-  them as separate objects (`<key>_<label>.jpg`). `resolve`/`list` responses include
+- `pregenerate` (default) — on upload, `sharp` produces sm/md/lg thumbnails (transparent PNG/WebP preserved as `.webp`, opaque images as `.jpg`) and uploads
+  them as separate objects (`<key>_<label>.jpg|webp`). `resolve`/`list` responses include
   a `thumbnails` map of direct URLs. `storage.thumbnail.rebuild` regenerates them
-  from the stored original.
+  from the stored original. `local-oss` also supports Aliyun-compatible `?x-oss-process=image/resize,...` with bounded on-disk `.cache/thumb` LRU caching and `ETag`/`304` conditional responses.
 - `off` — originals only (used by unit tests / simulation).
 
 ## Config / env
@@ -64,9 +63,13 @@ disabled by default (`ENABLE_STATIC_ASSETS` opt-in).
 | env | default | meaning |
 |-----|---------|---------|
 | `STORAGE_PROVIDER` | `local` | `local` \| `aliyun` |
-| `STORAGE_ACCESS` | `public` | `public` (CDN) \| `private` (signed) |
+| `STORAGE_ACCESS` | `public` | `public` (unsigned URLs for `visibility='public'` assets) \| `private` (signed URLs for all assets) |
+| `STORAGE_DEFAULT_VISIBILITY` | `internal` | default `visibility` when omitted on `upload` / `presign` / `external` |
+| `STORAGE_MAX_DIRECT_BYTES` | `134217728` (128MB) | max byte size accepted by `storage.asset.presign` direct upload |
+| `STORAGE_REAP_INTERVAL_MS` | `60000` | background sweep interval for expiring `ttlSec` temporary assets |
+| `STORAGE_ROUTE_SECRET` | `LOCAL_OSS_SECRET` | HMAC secret gating `/file/:id` redirects for non-public assets |
 | `STORAGE_THUMBNAIL_MODE` | `pregenerate` | `pregenerate` \| `off` |
-| `STORAGE_SIGNED_URL_TTL` | `1800` | signed URL TTL (s), `private` mode |
+| `STORAGE_SIGNED_URL_TTL` | `1800` | signed URL TTL (s) |
 | `LOCAL_OSS_ENDPOINT` | *(derived)* `http://127.0.0.1:<storage-port>/_oss` | object-store origin. **Setting it means "an external object store runs elsewhere"** — the in-process mount is then skipped |
 | `LOCAL_OSS_SECRET` | `solo-local-oss-dev-secret` | shared HMAC/Bearer secret (server + driver must match). 🔴 The default is a **public constant**; `init.sh` mints a per-project one. With it, asset urls are forgeable and the Bearer lists/bulk-deletes the bucket — so `STORAGE_ACCESS=private` **refuses to start** on the default |
 | `LOCAL_OSS_IN_PROCESS` | *(auto)* | force the in-process mount on/off |

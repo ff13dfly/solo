@@ -63,7 +63,7 @@ async function main() {
     console.log('📦 Creating items + attaching to category...');
     for (const it of ITEMS) {
       const item = await call('sample.item.create', it);
-      await call('sample.category.item.add', { key: cat.key, id: item.id, label: item.name });
+      await call('sample.category.item.add', { key: cat.key, id: item.id, label: { en: item.name, zh: item.name } });
       console.log(`   -> ${item.name} (${item.id})`);
     }
 

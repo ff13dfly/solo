@@ -1,9 +1,9 @@
 # 治理协议总览 (Governance Overview)
 
-> [!WARNING]
-> **本文是"缝合图",不是新协议。** 它的存在是因为 SOLO 的治理层目前**协议先行、实现严重滞后,且各协议之间没有顶层分工**——`approval`、orchestrator 内建审批、`actor-claim`、`permit` 四者各自描述,互不引用,导致逻辑上有重叠和悬空。本文显式回答"谁负责什么、谁调谁、信任根是什么",作为推进治理线(`todo.md`)时的地图。
+> [!NOTE]
+> **本文是"缝合图"，不是新协议。** 它把 `permit`、`footprint` 预审、`approval` 多签审批（含 `fulfillment.profile` 投稿审批）与 `actor-claim` 四道关卡如何构成自洽治理体系缝合成一张图，显式回答"谁负责什么、谁调谁、信任根是什么"。
 >
-> 校对基准:2026-05-29,对照真实代码。判断"已实现 vs 设计"以本文的状态标记 + `CLAUDE.md` §2 + `api/core/orchestrator/AUDIT.md` 为准。
+> **校对基准**：`v1.4.10`（2026-12-31）。当前关卡 ①～③、`fulfillment.profile` 审批锁（`approvedDigest`）、Bot 分级（`botClass: 'internal' | 'integrator'`）以及关卡 ④ 的最小可行档（事件 `actor` 透传 + `require_actor_permit` 预审）**均已落地**；仅跨信任域微服务自有密钥 `X-Actor-Claim` 签名档暂缓至 `v2`（见 `api/core/orchestrator/AUDIT.md` C4）。
 
 ---
 

@@ -47,9 +47,9 @@
 
 ---
 
-## 2. 通信协议 (Communication Protocol)
+## 4. 通信协议 (Communication Protocol)
 
-### 2.1 服务启动 (Handshake)
+### 4.1 服务启动 (Handshake)
 微服务启动并向 Router 握手时，**不再**提交 `categories` 字段。保持握手包的轻量级。
 
 **请求 (Service -> Router)**:
@@ -67,35 +67,29 @@
 }
 ```
 
-### 2.2 动态创建与自动预置 (Dynamic Creation & Auto Provisioning)
+### 4.2 动态创建与自动预置 (Dynamic Creation & Auto Provisioning)
 分类的生命周期通常始于管理员操作，但也支持服务启动时的自动预置。
 
 #### A. 管理员动态创建 (Admin Manual)
-1.  **管理员操作**: 在管理后台点击"新建分类"。
-2.  **原子预留**: 调用 `system.category.reserve`。
-3.  **结果处理**: 成功则创建，失败则报错。
+1.  **管理员操作**: 在管理后台点击"新建分类"（调用 `{service}.category.create`）。
+2.  **原子预留**: `api/library/category.js` 向 Router 发起 `system.category.reserve`。
+3.  **结果处理**: 成功则在本地写入 `{SERVICE}:CONFIG:CATEGORY:{KEY}` 与索引；冲突则报 `-32010 CATEGORY_KEY_CONFLICT`。
 
 #### B. 服务启动自动预置 (Startup Auto-Provisioning)
-适用于系统核心分类（如“用户角色”、“基础标签”）。
+适用于系统核心分类（如 `core/user` 的 `POWER` 等）。
 1.  **配置定义**: 在 `config.js` 的 `seeds.categories` 中定义默认分类结构。
-2.  **启动检查**: 服务启动时（Listen 端口前），检查 Redis 中是否存在该 Key。
-3.  **自动创建**: 若不存在，则自动写入默认配置，并向 Router 尝试 Reserve（这一步通常是隐式的，因为直接写入了 Redis，Router 最终会通过 Redis 共享感知到）。
+2.  **启动检查**: `library/bootstrap.js` 启动时检查本地 Redis 中是否存在该 Key。
+3.  **显式向 Router 登记**: 若不存在，先写入默认配置与 `{SERVICE}:CONFIG:CATEGORY_IDX`，并经本机环回（loopback）显式调用 Router 的 `system.category.reserve` 完成全局登记（Router 对 `isAdmin || isLoopbackRequest` 放行启动预留，**不会**隐式扫描各服务的私有 Redis 键空间）。
 
-**注意**: 自动预置应仅在 `Key` 不存在时执行，避免覆盖运行时修改。
+**注意**: 自动预置仅在 `Key` 不存在时执行，避免覆盖运行时修改。
 
-### 2.3 客户端/其他服务查询
-**请求**: `system.category.locate({ key: "LEVEL" })`
-
-**响应**:
-```json
-{
-  "key": "LEVEL",
-  "ownerService": "crm",
-  "endpoint": "http://crm-service:3000/jsonrpc", 
-  "searchIndex": "idx:crm"  // 约定: idx:{serviceName}
-}
-```
-*   `searchIndex` 采用固定约定 `idx:{serviceName}`，Router 无需额外配置。
+### 4.3 客户端/其他服务查询与标准 RPC 面
+- **Router 全局查询**：
+  - `system.category.locate({ key: "LEVEL" })` → 返回 `{ key, ownerService, endpoint, searchIndex, scope, type, status }`
+  - `system.category.list({ includeDeleted? })` → 列出全局已注册分类元数据（`includeDeleted: true` 仅限管理员）
+- **所属微服务标准分类 RPC**（由 `api/library/category.js` 统一挂载）：
+  - 分类维度：`{service}.category.{create,get,list,update,delete}`（默认 `scope: 'LOCAL', type: 'LIST'`，时间戳为毫秒 epoch ms）
+  - 分类条目：`{service}.category.item.{add,get,update,remove}`（条目字段：`{ id, label: { zh, en }, desc, parentId, meta, createdAt, updatedAt }`）
 
 ### 2.4 软删除与名称重用 (Soft Delete & Reuse)
 
@@ -114,7 +108,7 @@
 
 ---
 
-## 3. 数据结构 (Data Structures)
+## 5. 数据结构 (Data Structures)
 
 ### 3.1 Router 端 (Global Registry)
 *   **Key**: `SYSTEM:REGISTRY:CATEGORIES`
@@ -165,7 +159,9 @@
     ]
     ```
 
-#### keywords 字段定义
+#### keywords 字段定义（🟡 Phase 3 草案·未实现）
+
+> ⚠️ 当前 `api/library/category.js` 仅持久化 `{ id, label, desc, parentId, meta, createdAt, updatedAt }`；下方 `keywords` AI 自动扩充结构为 Phase 3 预留草案，代码中尚未实现。
 
 | 字段 | 类型 | 说明 |
 |:---|:---|:---|
@@ -212,7 +208,7 @@ Workflows 引用分类时，必须使用 Key-Value 结构，其中 Key 必须是
 
 ---
 
-## 4. 层级分类与外部扩展 (Hierarchy & Extensions)
+## 6. 层级分类与外部扩展 (Hierarchy & Extensions)
 
 虽然 Router 的全局分类中心是一个扁平的键值注册表，但本协议通过**前缀命名法**与**元数据扩展**原生支持无限极多层分类及外部系统映射。
 
@@ -254,7 +250,7 @@ Workflows 引用分类时，必须使用 Key-Value 结构，其中 Key 必须是
 
 ---
 
-## 5. RediSearch 集成
+## 7. RediSearch 集成
 
 ### 4.1 索引创建
 ```redis
@@ -271,7 +267,7 @@ FT.CREATE idx:crm
 
 ---
 
-## 5. 错误码规范 (Error Codes)
+## 8. 错误码规范 (Error Codes)
 
 | 错误码 | 名称 | 描述 |
 | :--- | :--- | :--- |
@@ -281,7 +277,7 @@ FT.CREATE idx:crm
 
 ---
 
-## 6. 事件通知 (Event Notification)
+## 9. 事件通知 (Event Notification)
 
 > **在共享 Redis 架构下，此功能为可选扩展。**
 
@@ -297,7 +293,7 @@ FT.CREATE idx:crm
 
 ---
 
-## 7. 总结
+## 10. 总结
 1.  **启动快**: 微服务无需预加载分类。
 2.  **灵活性**: 分类按需注册。
 3.  **一致性**: Router + Redis 保证全局唯一。

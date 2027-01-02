@@ -1,7 +1,11 @@
 # 业务流程协议 (Process Protocol)
 
 > **协议版本**: 1.1.0
-> **状态**: 活跃 (Active)
+> **状态**: 🟡 草案·未实现（下游业务约定）
+
+> [!WARNING]
+> **实现状态：🟡 下游业务服务约定草案（SOLO 框架底座未内置）。**
+> `api/` 14 个核心服务中不存在任何 `*.process.{get,list}` RPC（文中 `asset.*` 为业务示例服务），前端也无内置通用 Process 按钮渲染器（仅 `api/library/process.js` 提供薄辅助校验）。需要长周期后端状态机请直接使用已实现的 [`fulfillment` 履约生命周期协议](./fulfillment)。
 
 ---
 

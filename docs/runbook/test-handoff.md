@@ -10,7 +10,7 @@
 
 ```bash
 # A. dev 栈(带种子:bots/workflows/fulfillment 样例/两只哨兵,redis 无持久化,重启即重置)
-bash deploy/dev.sh          # redis:6699 + 13 服务 + portals(:9200/:9300) + mobile(:9500)
+bash deploy/dev.sh          # redis:6699 + 14 服务 + portals(:9200/:9300) + mobile(:9500)
 
 # B. 测试栈(e2e harness,自动探测复用已起的端口)
 # e2e/jest 的 globalSetup 自动拉起;无需手动。
@@ -32,7 +32,7 @@ export SOLO_E2E_TOKEN=solo-dev-admin   # seed-bots 注入的 allow_all 会话,gl
 | EVENT BUS(默认 RUNS、FAILED/STALLED 筛选、STREAM LOG 真流量) | `…tests/system/event-bus.spec.ts` | **2/2** ✅ |
 | operator profile 盯守区(pin 语义:只挂被锁定的卡) | `cd e2e/ui && SOLO_E2E_TOKEN=solo-dev-admin npx playwright test --project=operator tests/operator/profile-watchers.spec.ts` | **1/1** ✅ |
 | §1.2 身份链 live suite(预审拒绝 + 自有 token fetch + **token 缺失中止不回退→注入后恢复**) | `cd e2e && E2E_PROFILE=full npx jest suites/67-nexus-sentinel-identity --runInBand` | **3/3** ✅(9.9s,对活栈跑;**注意坑 #1**) |
-| CI hermetic 绿集(api) | `cd api && redis-stack-server --port 6379 --daemonize yes --save "" && npx jest -c jest.ci.config.js --ci --runInBand` | 此前全绿(65+ 套;新增 nexus events 4 + sentinel identity 3 + focus 4)。**必须 redis-stack-server**——CI 子集含 RedisJSON/stream 套(orchestrator/storage/nexus/walarchiver),普通 redis-server 会挂死(CLAUDE.md §6) |
+| CI hermetic 绿集(api) | `cd api && TESTPORT=6399 && (lsof -nP -iTCP:$TESTPORT -sTCP:LISTEN \|\| redis-stack-server --port $TESTPORT --daemonize yes --save "" --dbfilename solo-test-$TESTPORT.rdb) && REDIS_URL=redis://localhost:$TESTPORT npx jest -c jest.ci.config.js --ci --runInBand; redis-cli -p $TESTPORT shutdown nosave` | **严禁用 6379**（防污染本机常驻库，且必须显式传 `REDIS_URL`，否则兜底 `6699` 的套件会无限挂死；详见 `CLAUDE.md §6`）。**必须 `redis-stack-server`**（含 RedisJSON/stream） |
 
 ---
 

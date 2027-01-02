@@ -39,9 +39,10 @@ describe('User Service Introspection', () => {
         // shape keeps this robust against maxLength/pattern tweaks while still catching dropped params.
         const itemAdd = introspection.find(m => m.name === 'user.category.item.add');
         expect(itemAdd).toBeDefined();
-        expect(itemAdd.params.map(p => p.name)).toEqual(['key', 'id', 'label']);
-        itemAdd.params.forEach(p => {
-            expect(p.type).toBe('string');
+        expect(itemAdd.params.map(p => p.name)).toEqual(['key', 'id', 'label', 'desc', 'parentId', 'meta']);
+        expect(itemAdd.params.find(p => p.name === 'label').type).toBe('object');
+        expect(itemAdd.params.find(p => p.name === 'meta').type).toBe('object');
+        itemAdd.params.filter(p => p.type === 'string').forEach(p => {
             expect(typeof p.maxLength).toBe('number');
         });
 

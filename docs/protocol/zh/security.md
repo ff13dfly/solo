@@ -94,50 +94,57 @@ Response = SHA256(challenge + LoginHash).toString(Hex)
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│ Step 1: 握手请求                                                 │
+│ Step 1: 握手请求（JSON-RPC 2.0: POST /jsonrpc）                 │
 ├─────────────────────────────────────────────────────────────────┤
-│ Client → POST /login_request { username }                        │
+│ Client → user.login.request { name }                            │
 │ Server ← { challenge, salt, iterations }                        │
 └─────────────────────────────────────────────────────────────────┘
                               ↓
 ┌─────────────────────────────────────────────────────────────────┐
-│ Step 2: 计算签名 (客户端)                                        │
+│ Step 2: 计算响应 (客户端)                                        │
 ├─────────────────────────────────────────────────────────────────┤
-│ LoginHash = PBKDF2(password + username, salt, iterations)        │
-│ Response = SHA256(challenge + LoginHash)                         │
+│ LoginHash = PBKDF2(password + name, salt, iterations)           │
+│ Response  = SHA256(challenge + LoginHash)                       │
 └─────────────────────────────────────────────────────────────────┘
                               ↓
 ┌─────────────────────────────────────────────────────────────────┐
-│ Step 3: 验证 (服务端)                                            │
+│ Step 3: 验证 (服务端，challenge 120s TTL 并经 GETDEL 单次核销)   │
 ├─────────────────────────────────────────────────────────────────┤
-│ Client → POST /login_verify { username, challenge, response }    │
-│ Server: Expected = SHA256(challenge + StoredLoginHash)           │
+│ Client → user.login.verify { name, challenge, response, deviceId? }│
+│ Server: Expected = SHA256(challenge + StoredLoginHash)          │
 │         if (Expected === Response) → 颁发 Session Token          │
 └─────────────────────────────────────────────────────────────────┘
 ### 2.6 内部服务透传协议 (Inter-Service Context Protocol)
 
-当 Router 完成认证并在向后端微服务（下游）转发请求时，会将当前用户的核心上下文通过 `X-Router-Token` 请求头透传。下游微服务通过验证该 Token 的 Ed25519 签名来信任该上下文。
+当 Router 完成认证并在向后端微服务（下游）转发请求时，会将当前主体的压缩上下文通过 Ed25519 签名的 `X-Router-Token` 请求头透传。下游微服务通过 `api/library/auth.js`（底层调用 `parseRouterToken`）验签并强制校验 **`iat` 防重放时间窗**（`ROUTER_TOKEN_MAX_AGE_MS`，默认 `300s`，允许最大 `-60s` 时钟偏移）。
 
-Token 解析后的 JSON Payload 遵循统一的三区结构规范：
+Token 解析后的 JSON Payload 规范如下：
 
 ```javascript
 {
   // --- 1. 基础身份区 (Identity) ---
-  "user": "zhangsan",       // Username 或 UID，未登录时为 "anonymous"
-  
-  // --- 2. 授权管控区 (Security) ---
-  "iss": "router",          // 签发方，固定为 "router"
-  "iat": 1709530000000,     // 签发时间戳，下游可用于防重放
-  "permit": "admin",        // 粗粒度角色身份 ("admin" / "operator" / "user")
-  "constraints": { ... },   // (v1.1.0 新增) 数据级约束，由下游业务自行解释
+  "user": "uid-abc123",     // 主体 UID 字符串（匿名转发时为 "anonymous"）
+  "userName": "张三",       // 控制字符清洗后的显示名（未知/匿名时为 ""）
+  "principalType": "human", // "human" | "system" | "integrator" | "passport" | "guest"
 
-  // --- 3. 扩展元数据区 (Metadata) ---
-  "meta": {                 // (v1.2.0 新增) 业务扩展唯一入口
-    "erpOperatorId": "001", // 示例：关联 ERP 的操作员 ID
-    "dingtalkUser": "d123"  // 示例：关联钉钉的用户 ID
+  // --- 2. 授权与调用语境区 (Security & Context) ---
+  "iss": "router",          // 签发方，固定为 "router"
+  "iat": 1709530000000,     // 签发毫秒时间戳（300s 防重放门禁）
+  "permit": "user",         // 压缩权限：严格二值 "admin" | "user"
+  "context": null,          // Router _tasks 异步派发时为 "task"，常规请求省略/解为 null
+  "constraints": { ... },   // 数据级约束（含 $owner 单值 value 或多值 values[] 行隔离）
+
+  // --- 3. 扩展与链路追踪元数据区 (Metadata) ---
+  "meta": {
+    "trace": "a3f9c1d2b4e50f61", // 全链路追踪 ID
+    "depth": 1,                  // 调用/事件跳数
+    "fulfillmentId": "FL-...",   // 可选：履约单归因染色
+    "profileId": "..."           // 可选：履约 Profile 归因
   }
 }
 ```
+
+> **微服务侧取值红线（`CLAUDE.md §7`）**：`library/auth.js` 将上述字段分别注入 `req.user`（**UID 字符串，绝非对象！**）、`req.userName`、`req.principalType`、`req.permit`、`req.context`、`req.constraints`、`req.meta`，并挂载客户端断连 `req.signal`（`AbortSignal`）。严禁写 `req.user.uid` 或 `req.user.constraints`。
 
 **设计规范与红线：**
 1. **Router 零业务感知**：Router 只负责从 User Redis 中读取 `meta` 对象并原样透传下发，**绝不解析或干预** `meta` 内的任何字段。
@@ -151,7 +158,7 @@ Token 解析后的 JSON Payload 遵循统一的三区结构规范：
 | 特性 | 说明 |
 |------|------|
 | **数据库泄漏免疫** | 仅存储 LoginHash，无法逆向 |
-| **抗重放攻击** | challenge 一次性使用，60 秒过期 |
+| **抗重放攻击** | challenge 120 秒 TTL 并经 `GETDEL` 原子单次消费；`X-Router-Token` 强制 300 秒 `iat` 新鲜度窗口 |
 | **零知识** | 服务器内存中从未出现明文密码 |
 
 ### 2.5 代码参考
@@ -238,12 +245,15 @@ function checkPermission(permit, service, method) {
 以下方法无需权限校验：
 
 ```javascript
+// 生产环境公开方法面（由 autocheck/static/public-surface-check.js 白名单守护）：
 const PUBLIC_METHODS = [
-  'user.register',
-  'user.login_request',
-  'user.login_verify',
-  'system.ping',
-  'system.capabilities'
+  'ping', 'system.guide', 'system.manifest', 'system.report',
+  'admin.login.request', 'admin.login.verify',
+  'user.register', 'user.login.request', 'user.login.verify',
+  'user.session.logout', 'user.token.refresh',
+  'user.passport.verify', 'user.passport.otp.request', 'user.passport.otp.verify',
+  'user.passport.device.issue', 'user.passport.upgrade',
+  'ingress.ingest', 'fulfillment.instance.callback'
 ];
 ```
 
@@ -325,13 +335,13 @@ constraints: {
 微服务读取 `dataScope` 枚举值，并结合 Router 透传的 `X-Router-Token`（基础身份区 `user.uid` 或扩展元数据区 `user.meta`）将其转化为底层数据库查询条件。
 
 ```javascript
-async function listOrders(params, ctx) {
-    const scope = ctx.constraints?.['sale.order.list']?.dataScope || 'OWN'; // 默认最严格
+async function listOrders(params, req) {
+    const scope = req.constraints?.['sale.order.list']?.dataScope || 'OWN'; // 默认最严格
     
     if (scope === 'OWN') {
-        params.creatorId = ctx.user.uid; 
+        params.creatorId = req.user; // req.user 即 UID 字符串
     } else if (scope === 'DEPARTMENT') {
-        params.departmentId = ctx.user.meta.departmentId; 
+        params.departmentId = req.meta?.departmentId;
     }
     // scope === 'ALL' 时不附加隔离条件
 
@@ -353,15 +363,13 @@ async function listOrders(params, ctx) {
 
 #### 配置来源
 
-字段规则配置在 `authority` 的 **Role** 记录上，通过权限同步管道自动下发：
+字段规则配置在 `core/user` 的 **Role** 记录（`user.role.set`）上，经 `user.role.assign` 物化到 `user.permit.constraints`：
 
 ```
-role.constraints 配置（authority）
-    → employee.bind() 触发同步
-    → _tasks: user.permit.update
-    → user.permit.constraints（缓存到用户）
-    → Router x-router-token 透传
-    → req.user.constraints（微服务请求上下文）
+user.role.set 配置 constraints
+    → user.role.assign 物化到 user:<uid>.permit.constraints
+    → Router X-Router-Token 每次请求热同步透传
+    → req.constraints（微服务请求上下文）
 ```
 
 **设计原则**：字段限制是角色维度的业务规则，配置在 Role 上一次覆盖所有同角色用户，无需逐用户设置。用户级例外可直接写入 `user.permit.constraints`。
@@ -430,7 +438,7 @@ async function list(params, user) {
 
 | 层级 | 职责 |
 |------|------|
-| **authority** | 在 Role.constraints 配置 show/hide 规则 |
+| **core/user** | 在 `user.role.*` / `user.permit.update` 配置 show/hide 规则 |
 | **Router** | 透传 constraints，不解析内容 |
 | **微服务 logic 层** | 调用 fieldmask 工具，决定哪些方法需要过滤 |
 
@@ -468,42 +476,51 @@ for (const step of workflow.steps) {
 
 #### 红线三：防范开发者遗忘 (全局数据暴露)
 **隐患**：行级隔离（Data Scope）若强依赖于微服务开发者在每次 DB 查询前“自觉”拼接 `if (scope === 'OWN')`，一旦遗忘将引发全局数据泄露灾难。
-**规范（已在 `api/library/entity.js` 落地）**：Router 网关将外部身份的 `$owner` 约束经 `X-User-Constraints` 下发，`api/library/entity.js`（Entity Factory）通过 `requestContext(req)`（`AsyncLocalStorage`）在数据层自动强制执行行级隔离（`create` 自动盖章归属字段、`get`/`update`/`delete` 越权一律返回 `NOT_FOUND`、`list` 自动过滤他人的行，并在 `update` 中剥离归属字段防篡改过户）。
+**规范（已在 `api/library/entity.js` 落地）**：Router 网关将外部身份的 `constraints.$owner`（支持单值 `{ field, value }` 与多值 `{ field, values: [...] }`）签入 `X-Router-Token`，服务入口调用 `walContext.run(requestContext(req), ...)`，`api/library/entity.js`（默认 `ownable: true`）在数据层自动强制执行行级隔离（`create` 盖章/校验归属、`get`/`update`/`delete`/`destroy` 越权一律返回 `NOT_FOUND`、`list` 与二级索引 `where` 自动过滤他人的行，并在 `update` 中锁定归属字段防篡改过户）。
 
-## 4. 错误码
+## 4. 错误码（唯一真源：`api/library/jsonrpc.js` `CODES`）
 
 | 错误码 | 名称 | 说明 |
 |--------|------|------|
-| `-32600` | Unauthorized | 未登录或 Token 无效 |
-| `-32604` | Forbidden | 无权限访问该方法 |
-| `-32605` | SessionExpired | 会话已过期 |
+| `-32600` | `INVALID_REQUEST` | JSON-RPC 信封格式错误 |
+| `-32601` | `METHOD_NOT_FOUND` | 方法未注册或服务离线 |
+| `-32602` | `INVALID_PARAMS` / `MISSING_PARAM` | 参数缺失、类型或格式校验失败 |
+| `-32604` | `ACCESS_DENIED` | Router 方法级权限门禁拒绝（注：Router `index.js` 下游转发门当前返回 `-32005`） |
+| `-32001` | `AUTH_REQUIRED` / `INVALID_SIGNATURE` | 未登录、Session 过期或挑战响应签名错误 |
+| `-32002` | `NOT_FOUND` | 资源不存在（或跨 `$owner` 不可见） |
+| `-32003` | `UNAUTHORIZED` | 权限级别不足（如要求 `admin`） |
+| `-32004` | `ALREADY_EXISTS` | 唯一标识已存在 |
+| `-32005` | `FORBIDDEN` | 服务/数据级访问禁止 |
+| `-32007` | `RETRY_LATER` / `ABORTED` | 上游限流暂不可用，或客户端断连中止只读查询 |
+| `-32009` | `CONFLICT` | 乐观锁 CAS 冲突、活跃单防重冲突或单飞锁繁忙 |
+| `-32029` | `RATE_LIMIT_EXCEEDED` | 触发速率限制 |
+| `-32099` | `UPSTREAM_ERROR` | 下游服务转发超时或网关不可达 |
 
-## 5. 数据持久化与灾备
+## 5. 数据持久化与灾备（原子 `WAL:STREAM` + 按天归档）
 
 ### 5.1 设计背景
 
-Solo·AI 使用 Redis 作为唯一数据库。Redis 的持久化依赖 RDB 快照，两次快照之间的数据变更在 Redis 崩溃或数据损坏时不可恢复。需要一套写前日志（WAL）机制，使得"上次 RDB 快照 + 日志文件"可重放到最新状态。
+Solo·AI 使用 Redis 作为核心热数据库，配合 AOF/RDB 快照与**同事务原子写前日志流（`WAL:STREAM`）**，确保数据写入与审计账本严格同生共死，并通过磁盘归档文件支持跨故障域恢复与事后审计。
 
 ### 5.2 架构概览
 
 ```
-┌─────────────┐     ┌──────────────┐     ┌───────────────┐
-│  微服务 Logic │────▶│ Entity Factory│────▶│  Redis (主存)  │
-│              │     │ (api/library)│     └───────────────┘
-│              │     │              │            │
-│              │     │  写入成功后    │            │
-│              │     │  ↓            │            │
-│              │     │  磁盘日志写入  │────▶ logs/{hash}.log
-└─────────────┘     └──────────────┘     (不依赖 Redis)
+┌─────────────┐     ┌──────────────────────────────┐     ┌─────────────────────────┐
+│  微服务 Logic │────▶│ Entity Factory (`MULTI/EXEC`) │────▶│ Redis (数据键 + WAL:STREAM)│
+└─────────────┘     └──────────────────────────────┘     └───────────┬─────────────┘
+                                                                     │ `walarchiver.js` 消费组
+                                                                     ▼
+                                                          `logs/YYYY-MM-DD.{log,index}`
+                                                          （`deploy/wal-rotate.sh` 按天压缩冷存）
 ```
 
 **核心原则**：
 
 | 原则 | 说明 |
 |------|------|
-| **先 Redis 后日志** | Redis 写入成功后才写日志，日志永远 ≤ Redis 实际状态 |
-| **日志不阻塞业务** | 日志写失败时记告警，不中断业务请求 |
-| **日志不依赖 Redis** | 日志写入磁盘文件，Redis 崩溃不影响日志完整性 |
+| **同事务原子提交** | 数据变更与 `xAdd WAL:STREAM` 在同一 Redis `MULTI/EXEC` 内原子执行（高频心跳字段可通过 `walIgnoreFields` 豁免写 WAL） |
+| **敏感字段自动脱敏** | `entities.js` / `createEntity` 声明的 `sensitiveFields` 在入流前自动替换为 `'[REDACTED]'` |
+| **独立磁盘副本与水位保护** | `library/walarchiver.js` 异步落盘为按天 `.log`/`.index`（权限 `0600`）并监控磁盘水位；`deploy/wal-rotate.sh` 负责跨时区安全 gzip 轮转 |
 
 ### 5.3 写操作事务性
 
@@ -657,20 +674,21 @@ notification、nexus、orchestrator 等内部服务需要**主动发起**跨服�
 
 **Authority 强制约束**：
 - 创建 bot 账号的 API（`user.bot.create`）拒绝设置 `login_hash`
-- 登录流程（`user.login_request`）检测 `type === 'bot'` 直接返回 `-32600 Unauthorized`
+- 登录流程（`user.login.request`）检测 `type === 'bot'` 直接返回 `-32001` 拒绝挑战登录
 - 签发 API（`user.bot.issue.token`）要求调用方 `permit === 'admin'`
+- `user.bot.{create,update}` 支持 **`botClass: 'internal' | 'integrator'`**（默认 `'internal'`）：内部系统 Bot 为 `'internal'`（`principalType: 'system'`）；跨栈/外部集成专席设为 `'integrator'`（`principalType: 'integrator'`，从 `'internal'` 降级时立即吊销存量会话，且禁止调用 `user.principal.resolve` 或读取他人 `user.profile`）
 
-#### Bootstrap（一次性，人工操作）
+#### Bootstrap（一键幂等播种：`node deploy/seed-bots.js`）
 
 ```
-Admin → user.bot.create({
+Admin / seed-bots.js → user.bot.create({
     uid: 'system.notification',
-    type: 'bot',
-    permit: { services: { gateway: ['gateway.email.send', 'gateway.sms.send'] } }
+    botClass: 'internal',
+    permit: { services: { gateway: ['gateway.email.send', 'gateway.sms.send', 'gateway.webhook.send'], user: ['user.profile'] } }
 })
-Admin → user.bot.issue.token({ uid: 'system.notification' })  → 返回 token
-Admin → notification.setServiceToken(token)
-notification → 将 token 存入 Redis（key: NOTIFICATION:SERVICE_TOKEN）
+Admin / seed-bots.js → user.bot.issue.token({ uid: 'system.notification' }) → 返回 { token, expiresAt }
+Admin / seed-bots.js → notification.token.set({ token, expiresAt, sub: 'system.notification' })
+notification → 经 library/relay.js 写入 RELAY:TOKEN:notification 并自动单飞续签
 ```
 
 #### 运行时（全自动）
@@ -713,7 +731,9 @@ notification → 将 token 存入 Redis（key: NOTIFICATION:SERVICE_TOKEN）
 | nexus | notification.send | system.nexus |
 | orchestrator | 任意服务（workflow 步骤执行） | system.orchestrator |
 
-> **实现状态**：notification、nexus 的调用逻辑当前为 stub（`TODO: ADR-007`），待 `user` 服务实现 `user.bot.create` / `user.bot.issue.token` / `user.token.refresh` 三个接口，并在 `portal/system` 新增 Bot Accounts 管理页后补全。
+> **实现状态（✅ 已全面落地）**：`user.bot.{create,list,get,update,delete,issue.token,suspend,resume}`、`user.token.{refresh,revoke}`、`api/library/relay.js`（`{service}.token.{set,status,clear}`）及 `deploy/bot-permits.js` + `deploy/seed-bots.js`（覆盖全部 9 个生产服务 Bot）与 `portal/system` Bot Accounts 管理页均已投产。
+>
+> **人类账号会话生命周期补充（`v1.3.4`～`v1.4.6`）**：`core/user` 还提供 `user.password.reset({ uid, salt, hash })`（原子换密并吊销全会话）、`user.session.logout({ all?, token? })`（自助登出）、`user.session.status({ uids?, names? })`（只读脱敏在线会话数与剩余 TTL 巡检）、`user.principal.resolve({ uids })`（批量反查显示名与类型），以及管理员按账号开关的节流滑动续期 `slidingSession: boolean` + 硬上限 `maxSessionAgeSec`（Router Lua 原子续期，锁屏 `lockedAt` 自动豁免）。
 
 ### 7.6 残余风险与缓解
 

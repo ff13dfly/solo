@@ -115,6 +115,7 @@ module.exports = {
             methods: {
                 'ping': ['health check'],
                 'entities': ['get entity schema definitions'],
+                'gateway.echo': ['echo input data for connectivity check'],
                 'gateway.smtp.create': ['add a new SMTP account (password encrypted at rest)'],
                 'gateway.smtp.get': ['retrieve SMTP account by ID'],
                 'gateway.smtp.list': ['list all SMTP accounts'],
@@ -140,14 +141,15 @@ module.exports = {
                 'gateway.sms.template.update': ['update SMS template'],
                 'gateway.sms.template.delete': ['delete SMS template'],
                 'gateway.sms.send': ['send SMS via stored template'],
-                'gateway.webhook.send': ['POST a signed JSON payload to an external endpoint'],
+                'gateway.webhook.send': ['POST payload to an external webhook, peer SOLO stack, or DingTalk/WeCom/Feishu group robot'],
                 'gateway.delivery.get': ['get one delivery record by ID'],
                 'gateway.delivery.list': ['list delivery records — what actually went out (SENT/MOCKED/FAILED + receipts)'],
                 'gateway.delivery.update': ['receipt flow-back: advance SENT to DELIVERED/BOUNCED/COMPLAINED'],
                 'gateway.channel.test': ['probe channel credentials via read-only provider endpoint (sends nothing)'],
                 'gateway.token.set': ['admin: inject relay bot token'],
                 'gateway.token.status': ['admin: inspect relay token state'],
-                'gateway.token.clear': ['admin: clear relay token']
+                'gateway.token.clear': ['admin: clear relay token'],
+                'gateway.rmbg.cutout': ['deprecated: remove image background (prefer agent.image.ps)']
             }
         },
         zh: {
@@ -159,6 +161,7 @@ module.exports = {
             methods: {
                 'ping': ['健康检查'],
                 'entities': ['获取实体 Schema 定义'],
+                'gateway.echo': ['回显输入数据（连通性测试）'],
                 'gateway.smtp.create': ['新增 SMTP 账号（密码加密存储）'],
                 'gateway.smtp.get': ['按 ID 获取 SMTP 账号'],
                 'gateway.smtp.list': ['列出所有 SMTP 账号'],
@@ -184,14 +187,15 @@ module.exports = {
                 'gateway.sms.template.update': ['更新短信模版'],
                 'gateway.sms.template.delete': ['删除短信模版'],
                 'gateway.sms.send': ['按模版发送短信'],
-                'gateway.webhook.send': ['向外部端点 POST 带签名的 JSON'],
+                'gateway.webhook.send': ['向外部 Webhook、对端 SOLO 栈或钉钉/企业微信/飞书群机器人投递消息'],
                 'gateway.delivery.get': ['按 ID 获取投递记录'],
                 'gateway.delivery.list': ['列出投递台账——实际发出了什么（SENT/MOCKED/FAILED + 回执态）'],
                 'gateway.delivery.update': ['回执回流：把 SENT 推进到 DELIVERED/BOUNCED/COMPLAINED'],
                 'gateway.channel.test': ['只读探针验证通道凭证（不真发任何东西）'],
                 'gateway.token.set': ['管理员：注入 relay bot token'],
                 'gateway.token.status': ['管理员：查看 relay token 状态'],
-                'gateway.token.clear': ['管理员：清除 relay token']
+                'gateway.token.clear': ['管理员：清除 relay token'],
+                'gateway.rmbg.cutout': ['已废弃：图像抠图（新调用请用 agent.image.ps）']
             }
         }
     }

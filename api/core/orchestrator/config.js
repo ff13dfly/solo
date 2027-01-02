@@ -151,8 +151,8 @@ module.exports = {
             ],
             methods: {
                 "orchestrator.workflow.create": [
-                    "create a new workflow definition",
-                    "requires id, category, name, desc, and steps array"
+                    "create a new workflow definition (starts in PENDING_REVIEW)",
+                    "requires category, name, desc, and steps array (id is optional)"
                 ],
                 "orchestrator.workflow.get": [
                     "retrieve a single workflow by its ID"
@@ -162,14 +162,14 @@ module.exports = {
                     "supports pagination via limit and offset"
                 ],
                 "orchestrator.workflow.update": [
-                    "update an existing workflow's metadata or steps"
+                    "update an existing workflow's metadata or steps (pass revise:true on ACTIVE workflows to open a new PENDING_REVIEW revision)"
                 ],
                 "orchestrator.workflow.delete": [
                     "soft delete a workflow (marks as DELETED)",
                     "workflow can be restored later"
                 ],
                 "orchestrator.workflow.restore": [
-                    "restore a soft-deleted workflow to ACTIVE status"
+                    "restore a DELETED/REJECTED/DEPRECATED workflow to PENDING_REVIEW for re-approval"
                 ],
                 "orchestrator.run": [
                     "execute a workflow with provided input parameters",
@@ -196,8 +196,8 @@ module.exports = {
             ],
             methods: {
                 "orchestrator.workflow.create": [
-                    "创建新的工作流定义",
-                    "需要 id、category、name、desc 和 steps 数组"
+                    "创建新的工作流定义（初始为 PENDING_REVIEW 待审状态）",
+                    "需要 category、name、desc 和 steps 数组（id 可选）"
                 ],
                 "orchestrator.workflow.get": [
                     "根据 ID 获取单个工作流"
@@ -207,14 +207,14 @@ module.exports = {
                     "支持分页 (limit/offset)"
                 ],
                 "orchestrator.workflow.update": [
-                    "更新工作流的元数据或步骤"
+                    "更新工作流的元数据或步骤（ACTIVE 模板改行为需传 revise:true 退回待审）"
                 ],
                 "orchestrator.workflow.delete": [
                     "软删除工作流 (标记为 DELETED)",
                     "可稍后恢复"
                 ],
                 "orchestrator.workflow.restore": [
-                    "恢复已软删除的工作流为 ACTIVE 状态"
+                    "将已删除/拒绝/退役的工作流恢复为 PENDING_REVIEW 待重新审批状态"
                 ],
                 "orchestrator.run": [
                     "使用提供的输入参数执行工作流",

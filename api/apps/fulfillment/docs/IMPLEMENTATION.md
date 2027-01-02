@@ -1,6 +1,10 @@
-# Fulfillment 履约生命周期 — 实施设计文档
+# Fulfillment 履约生命周期 — 早期实施设计归档
 
-> 状态：Phase 1 + Phase 2 核心已实现 | 依赖服务：sale, storage, erp, crm, authority
+> [!WARNING]
+> **历史设计文档提示**：本文为 Phase 1/2 早期设计稿（含 `sale`/`erp`/`crm`/`authority` 假设依赖及已演进的旧字段名）。**当前生产协议、v1.8 声明式原语与真实 API 契约请以 [`../GUIDE.md`](../GUIDE.md)、[`../handlers/introspection.js`](../handlers/introspection.js) 和 [`../../../../docs/protocol/zh/fulfillment.md`](../../../../docs/protocol/zh/fulfillment.md) 为准**：
+> - `transition` 现已正式支持 `metaUpdate`（及别名 `meta`）、`expectedTransitionId`、`prepare`、`transientKeys`、`evidence` 门禁与 `once`/`onceKey` 不可逆幂等锁；
+> - `MetaField.source` 静态 Lint 规范字段为 `{ method: "svc.entity.get", params, pick: "totalAmount" }`（无需拆 `service` + `field`）；
+> - 新增 `suspend`/`resume` 任意态断点栈、`token.issue`/`callback` 一次性 `flcb_` 回调令、`stateTtls`/`reap`、`delayMs`/`flush`、`barrier.*` 扇入屏障与 `indexMetaFields` 二级索引。
 
 ---
 

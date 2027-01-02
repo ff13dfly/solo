@@ -20,13 +20,13 @@ module.exports = {
         }
     },
     "policy": {
-        description: "Approval policy (rules tier): subject-pattern → default requiredSigners/expiry for gates and records. Explicit caller params always win; policies only fill blanks",
+        description: "Approval policy (rules tier): subject-pattern → minimum requiredSigners floor (for gates) and default expiry (for gates and records)",
         softDelete: true,
         sensitiveFields: [],
         fields: {
             "id":              { type: "string",  description: "Policy ID", required: true },
             "subjectPattern":  { type: "string",  description: "Exact subject or trailing-* glob (e.g. 'workflow:*'); '*' alone = catch-all", required: true },
-            "requiredSigners": { type: "integer", description: "Default m for gate.open when the caller omits requiredSigners (1..20)" },
+            "requiredSigners": { type: "integer", description: "Minimum requiredSigners floor m for gate.open (1..20; caller may raise above policy but cannot lower below it)" },
             "expiresInSec":    { type: "integer", description: "Default TTL for gate.open / record.request when the caller omits expiresInSec (≥60)" },
             "description":     { type: "string",  description: "Why this policy exists" },
             "status":          { type: "enum",     options: [STATUS.ACTIVE, STATUS.DELETED], description: "Lifecycle status (entity-factory soft delete)" },

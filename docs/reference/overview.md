@@ -34,7 +34,7 @@
 ```
 
 - **语言/框架**：Node.js + Express 5，CommonJS，单仓库
-- **协议**：JSON-RPC 2.0（所有服务统一入口 Router `/api/rpc`）
+- **协议**：JSON-RPC 2.0（所有服务统一入口 Router `POST /jsonrpc`，同时兼容 `POST /` 与 `POST /api/rpc`）
 - **存储**：Redis（含 RediSearch / RedisJSON）+ 本地磁盘 WAL
 - **加密**：Ed25519 (TweetNaCl)、bs58、PBKDF2、SHA-256
 
@@ -47,15 +47,15 @@
 ### 4.1 职责链
 
 ```
-POST /api/rpc
-  → 1. 解析 JSON-RPC (method, params, id)
-  → 2. 系统方法 (system.*) 本地处理
-  → 3. 认证：Session Token / 公开方法白名单
-  → 4. 路由：按 method 前缀定位目标微服务
+POST /jsonrpc
+  → 1. 解析 JSON-RPC (method, params, id) 与全局请求约束
+  → 2. 速率限制（`SYSTEM:CONFIG:RATE_LIMITS`）
+  → 3. 系统方法 (system.*) 本地处理 / 下游服务路由
+  → 4. 认证：Session Token（含可选节流滑动续期） / 公开方法白名单
   → 5. 权限检查 (checkAccess：permit.services / allow_all)
   → 6. 参数校验 (Validator)
   → 7. 签发 X-Router-Token (Ed25519) 转发下游
-  → 8. 处理响应中的 _tasks 异步任务（见 §4.2）
+  → 8. 处理响应中的 _tasks 异步任务与 _event 事件夹带（见 §4.2）
   → 9. 返回结果 + 记录交互日志
 ```
 
@@ -65,7 +65,7 @@ POST /api/rpc
 - Router Ed25519 公钥**静态注入**各微服务 `.env`，禁止运行时动态获取（防 MITM）
 - **方法级权限已由 Router `checkAccess` 解决**：微服务收到请求时该关已过，无需重复做方法级校验（数据级 `constraints` 仍要下游自校）
 
-> X-Router-Token 里打包的是**压缩**身份载荷，微服务只取 `payload.user`（UID 字符串）、`payload.permit`（`'admin'|'user'`）、`payload.constraints`，**不把整个 payload 当 `req.user`**（见 `CLAUDE.md` §7、`library/router-auth.js`）。
+> X-Router-Token 里打包的是**压缩**身份载荷，微服务经 `library/auth.js` 解出 `req.user`（UID 字符串）、`req.userName`、`req.principalType`、`req.permit`（`'admin'|'user'`）、`req.context`（`'_tasks'` 时为 `'task'`）、`req.constraints`、`req.meta` 与断连 `req.signal`，**不把整个 payload 当 `req.user`**（见 `CLAUDE.md` §7、`library/router-auth.js`）。
 
 ### 4.2 `_tasks` 异步任务分发
 
@@ -76,7 +76,7 @@ POST /api/rpc
   "result": {
     "data": { ... },
     "_tasks": [
-      { "service": "user", "method": "user.permit.update", "params": {...}, "mode": "async" }
+      { "service": "notification", "method": "notification.send", "params": {...}, "timeoutMs": 10000 }
     ]
   }
 }
@@ -122,12 +122,13 @@ POST /api/rpc
 | **router** | 8600 | 唯一网关：鉴权、路由、签名转发、任务分发 |
 | **administrator** | 8680 | 系统后台登录与管理接口（单管理员模型） |
 | **user** | 8710 | 账号注册/登录（SHA-256 挑战-响应,非 Ed25519）、Session、Permit 存储 |
-| **agent** | 8730 | AI 大模型中枢。Capability 路由到 Gemini / Qwen / OpenAI |
-| **nexus** | 8740 | agent 路由 + 事件总线发端 + 时间驱动 scheduler |
-| **notification** | 8040 | 通知投递 worker（退避重试 + 死信队列） |
-| **gateway** | 8020 | 外部通道出站（邮件、短信），一般经 `_tasks` 被内部调用 |
-| **ingress** | 8070 | 外部 webhook 入站适配器（API key 鉴权 + 去重） |
-| **orchestrator** | 8820 | 工作流模板 CRUD 与执行，支持 `$input/$step/$config/$env` 变量注入 |
+| **agent** | 8730 | AI 大模型中枢。Capability 路由到 Gemini / Qwen / OpenAI / Bitexing / Ollama / SoloPeer |
+| **nexus** | 8740 | Sentinel 事件路由 + 时间驱动 scheduler（支持 5 段日历 cron + `call_method`） |
+| **notification** | 8040 | 通知投递 worker（退避重试 + 死信队列 + Webhook URL/密钥脱敏） |
+| **gateway** | 8020 | 外部通道出站（邮件、短信、Webhook、Solo Bridge、钉钉/企微/飞书机器人）及 IMAP 拉信 |
+| **ingress** | 8070 | 外部 webhook 入站适配器（API key 鉴权 + 去重 + `dataSchema`/注入隔离复核） |
+| **mcp** | 8091 | MCP 适配器（`POST /mcp` 将 ACTIVE workflow 暴露为外部 MCP tools） |
+| **orchestrator** | 8820 | 工作流模板 CRUD 与执行，支持 `$input/$config/$step/$context/$now` 变量注入与 Saga 补偿 |
 
 > `agent.chat`、`agent.purpose`、`agent.focus`、`agent.image.parse` 等是 AI 能力的头等公民，在 `router/logic/system.js` 静态注册表中占位，即使 agent 离线，UI 也能感知接口存在。
 
@@ -139,11 +140,11 @@ params.model  >  SYSTEM:CONFIG:AI_MODELS (Redis, TTL 60s)  >  HARDCODED_DEFAULTS
 
 | Capability | 默认模型 |
 |------------|---------|
-| image.parse / audio.transcribe / text.parse / text.translate | `gemini-2.5-flash` |
-| image.classify / label.scan | `qwen-vl-plus` |
-| text.chat / agent.chat / agent.purpose / agent.focus | `qwen-turbo` |
+| image.parse / audio.transcribe / text.parse / text.translate / agent.chat / agent.purpose / agent.focus | `gemini-2.5-flash`（`agent.decide` 默认 `gemini-2.5-flash-lite`） |
+| image.classify / label.scan | `qwen3-vl-plus` |
+| text.chat | `qwen-turbo`（可通过 `QWEN_CHAT_MODEL` / `QWEN_VL_MODEL` 或 `ollama/<model>` 覆盖） |
 
-运营侧 `redis-cli SET SYSTEM:CONFIG:AI_MODELS '{"image.parse":"gemini-3.0-flash"}'`，60 秒内生效，**无需部署**。
+运营侧可调用管理员 RPC `agent.model.set` / `agent.model.reset`（写后即时 bust 进程缓存生效）或在管理台 `Settings → ModelPanel` 就地切换，**无需部署**。
 
 ---
 
@@ -151,10 +152,10 @@ params.model  >  SYSTEM:CONFIG:AI_MODELS (Redis, TTL 60s)  >  HARDCODED_DEFAULTS
 
 | 服务 | 端口 | 定位 | 关键实体 |
 |------|------|------|----------|
-| **storage** | 8750 | CAS 资产存储 + 多尺寸缩略图（`?s=sm/md/lg`） | Asset (SHA-256 指纹) |
-| **fulfillment** | 8050 | 声明式状态机履约引擎（JsonLogic + Profile） | FulfillmentInstance, Profile |
-| **planner** | 8030 | 日程 + 待办（Markdown + AI 拆解 + 本地优先同步） | Agenda, Todo |
-| **approval** | 8060 | SAP 审批协议 MVP（request→verify→confirm→reject），**暂无消费者** | Record, Template, Power, Role |
+| **storage** | 8750 | CAS 资产存储 + 按 `visibility` 动态签名 + 128MB 预签名直传 + 缩略图缓存 | Asset (SHA-256 指纹) |
+| **fulfillment** | 8050 | 声明式状态机履约引擎（JsonLogic + v1.8 收敛原语 + ZSET 二级索引） | FulfillmentInstance, Profile, Barrier |
+| **planner** | 8030 | 日程 + 待办（Markdown + 本地优先同步） | Agenda, Todo |
+| **approval** | 8060 | SAP 审批协议（单签 Record + m-of-n Gate + Subject Policy；消费方：orchestrator 高风险门等） | Record, Gate, Policy |
 
 > 这就是 apps 层的全部（= `deploy/services.json` 的 `apps/*`）。`deploy/services.dev.json` 另有 dev-only 夹具 `collection`(8055) / `market`(8056)，**仅供 e2e/演示，非生产服务**。SOLO 不含任何业务域服务——具体行业实体由使用者基于本框架自行新增。
 
@@ -170,9 +171,9 @@ SOLO 前端不是单一 Web App，而是面向不同场景拆分的**客户端�
 |------|------|--------|
 | **portal/system** | 平台运维（用户、权限、配置、WAL） | 超管 |
 | **portal/operator** | 运营后台：按 introspection 动态渲染各服务实体的 CRUD | 内部员工 |
-| **client/qr** | 扫码落地页：按 URL 前缀字母自动路由 | 任意设备（含匿名） |
+| **client/extension-kit** | Chrome MV3 插件共享通信套件（RPC、持久化队列、会话与端点切换） | 浏览器扩展插件 |
 | **client/mobile** | 员工移动端 | 绑定员工的设备 |
-| **client/desktop** | 桌面 AI 助手（以图识物、快捷查询） | 内部员工 |
+| **client/desktop** | 桌面 AI 助手（快捷查询与工作流） | 内部员工 |
 
 ### 8.2 Operator Portal 的"变色龙"特性
 
@@ -229,18 +230,18 @@ SOLO 前端不是单一 Web App，而是面向不同场景拆分的**客户端�
 | 协议 | 要点 | 实现度 |
 |------|------|--------|
 | **security** | 挑战-响应认证（PBKDF2 200k + SHA256）、三层权限（`allow_all / services / constraints`）、字段级 Field Mask、WAL 灾备 | 已实现 |
-| **workflow** | Workflow JSON Schema、Focus 状态机（无状态，客户端传 context）、变量解析（`$input / $config / $step / $resolved`）、`_tasks` 异步分发 | 已实现 |
+| **workflow** | Workflow JSON Schema、Focus 状态机（无状态，客户端传 context）、变量解析（`$input / $config / $step / $context / $now`）、Saga 逆序补偿、`_tasks` 异步分发 | 已实现 |
 | **category** | 联邦分类："本地所有权 + 全局发现"，Key 大写，Router 为元数据中心 | 已实现 |
-| **fulfillment** | 声明式状态机：`transitions[].condition` 用 JsonLogic，`actions` 触发 workflow，`history` 审计 | 已实现 |
-| **process** | 实体状态驱动 UI：Category 声明 `processId/processService`，前端统一渲染 actions | 已实现 |
-| **passport** | 外部实体设备授权：Anchor + 服务端私 Salt + deviceToken → `Proof = sha256(token+salt)` | 已实现 |
+| **fulfillment** | 声明式状态机：`transitions[].condition` 用 JsonLogic，v1.8 收敛原语、`flcb_` 回调令牌、ZSET 二级索引与 `history` 审计 | 已实现 |
+| **process** | 实体状态驱动 UI：Category 声明 `processId/processService`，前端统一渲染 actions | 🟡 下游约定草案（框架未内置） |
+| **passport** | 外部实体设备授权：Anchor + 服务端私 Salt + deviceToken → `Proof = sha256(token+salt)` + OTP 自助发证 | 已实现 |
 | **config** | 三层：Router 全局（`SYSTEM:CONFIG:*` JSON String）/ 微服务运行时 / 服务结构元信息 | 已实现 |
-| **event** | 两类事件源（`_event` 搭载 + matcher 驱动）+ 一执行器；nexus 时钟、orchestrator matcher、router `event.emit`/`_event` | 已实现 |
-| **memory** | 客户端短期记忆：Operational / Conversation / Correction | 协议 |
-| **approval (YAP)** | 三段式闭环：审核 → 分发 → 核实；强签名为 Phase-2 设计 | MVP（暂无消费者） |
-| **extraction** | AI 信息提取：前端预压缩 Base64 → `agent.image.parse`（`mode='product'`）解析 | 已实现 |
-| **qr** | 各服务自治 QR：URL 前缀字母即归属，统一 `*.qr.resolve` 返回 `{id, targetType, targetId, meta}` | 协议 |
-| **ai-test / report / vision / context** | AI 测试闭环 / Report-as-Code DSL / 以图识图向量检索 / 上下文装配 | **草案/愿景，无实现** |
+| **event** | 事件总线（`_event` 搭载 + `event.emit`）+ 5 段 cron scheduler + orchestrator matcher + nexus Sentinel | 已实现 |
+| **memory** | 客户端短期记忆：Operational / Conversation / Correction | 纯客户端实现（`client/mobile`） |
+| **approval (SAP)** | 单签 Record + m-of-n 多签 Gate + Subject Policy（Ed25519 验签，已接入 orchestrator 高风险门） | 已实现 |
+| **extraction** | AI 信息提取：`agent.image.parse` / `agent.text.parse` 多模态结构化解析 | 已实现 |
+| **context** | Nexus Sentinel 上下文装配（guard / data_fetchers / autorun `agent.decide` / emit） | 已实现 |
+| **qr / ai-test / report / vision** | 下游扫码路由约定 / AI 测试评估 / Report-as-Code DSL / 向量以图识图 | **🟡 草案/愿景，无框架内置实现** |
 
 ---
 
@@ -264,21 +265,21 @@ SOLO 前端不是单一 Web App，而是面向不同场景拆分的**客户端�
 
 ### 11.1 Redis 查询分界线
 
-Redis 没有二级索引，字段过滤必须在取出后由 Node.js 在内存完成。按数据量选方案：
+Entity Factory 原生支持游标分页（`cursor`）、按声明标量字段的等值二级索引（`indexFields` ≤ 8 + `list({ where })`，`O(log N + limit)`）及唯一自然键槽位（`library/slot.js`）。按数据量与查询形态选方案：
 
-| 数据量 | 方案 | 位置 |
+| 数据量 / 查询形态 | 方案 | 位置 |
 |--------|------|------|
-| < 几千 | `SMEMBERS → mGet → applySearch` | `library/search.js` |
-| 几万+ | RediSearch `FT.SEARCH` | 服务本地 `logic/search.js` |
-
-**迁移信号**：单次 list 延迟可感知时，迁 RediSearch。不要提前优化。
+| < 几千（无索引过滤） | 分片 `mGet` + `applySearch` | `library/entity.js` / `library/search.js` |
+| 万级台账（标量等值过滤 / 分页） | `indexFields` + `entity.list({ where })` / `cursor` 游标 | `library/entity-field-index.js` |
+| 几万+ 全文分词检索 | RediSearch `FT.SEARCH`（中文须配 `language: 'chinese'`） | `library/indexer.js` |
+| 50 万+ 多维区间 / JOIN / OLAP 聚合 | 外部数据库（显式声明 `// SAFE: external-store`） | 业务服务自管（需自补 `$owner`/脱敏/WAL） |
 
 ### 11.2 WAL 灾备 (ADR-002)
 
-- `entity.js` 写操作：`MULTI/EXEC`（string 类型原子；RedisJSON 类型顺序执行）
-- 写入成功后调用 `logger.insert({ op, key, before, after, user, stamp })`
-- `sensitiveFields` 自动脱敏（passwordHash / login_hash / secret / token）
-- 恢复路径：最近 RDB 快照 + 按 stamp 重放日志 → `deploy/wal-recover.js`
+- `entity.js` 写操作：将实体写入与 `xAdd WAL:STREAM` 绑进**同一 Redis `MULTI/EXEC` 事务**（String 与 RedisJSON 均原子提交；高频心跳字段可通过 `walIgnoreFields` 豁免写 WAL）
+- `library/walarchiver.js` 消费组异步将 `WAL:STREAM` 归档为按天分片的 `.log` / `.index` 磁盘文件，由 `deploy/wal-rotate.sh` 定时压缩与冷归档
+- `sensitiveFields` 自动脱敏（`[REDACTED]`）
+- 恢复路径：最近 RDB 快照（开启 AOF 时须先清空 `appendonlydir`）+ 按 stamp 重放 WAL 日志（见 `api/library/tests/wal-recovery.test.js`）
 
 ### 11.3 部署版本追踪 (ADR-005)
 
@@ -320,13 +321,13 @@ api/<service>/
 - 外键：`{targetService}Id`（✅ `userId`；❌ `uid`）
 - 实体嵌套：最大 3 层
 
-**必需 API**：`methods`（Agent 能力自省）、`entities`（Agent Schema 自省）、`ping`（Router 心跳）。
+**必需系统方法（共 5 个）**：`ping`（健康心跳）、`methods`（能力自省）、`entities`（Schema 自省）、`events`（事件面声明，只注册不进 introspection）、`guide`（读取服务 `GUIDE.md`，只注册不进 introspection）。
 
 ### 12.2 单进程开发模式 (`monolith-entry.js`)
 
-生产部署是 N 个独立 Node 进程；本地开发则用 `monolith-entry.js`：主进程 `child_process.fork` 拉起所有微服务，共享终端、一套日志、一次 Ctrl-C 全部回收。**协议与生产一致**——调 Router 走网络。（或 `bash deploy/dev.sh`，Redis 起在 6699。）
+生产部署是 N 个独立 Node 进程（或单文件 bundle `solo.v{ver}.js`）；本地源码开发可用 `monolith-entry.js`：主进程 `child_process.fork` 拉起所有微服务，共享终端、一套日志、一次 Ctrl-C 全部回收。**协议与生产一致**——调 Router 走网络。（或 `bash deploy/dev.sh`，Redis 起在 6699。）
 
-新增微服务只需在 `deploy/services.json` 登记端口与模块路径，`monolith-entry` 自动挂载，Router 自动发现。
+新增框架内置服务需在 `deploy/services.json`（`build.sh` / `gen-entry.js` 读取的单一真源）与 `api/monolith-entry.js` 同步登记；下游脚手架项目新增私有服务只需登记在项目自身的 `deploy/services.json`。
 
 ### 12.3 AI-Native 方法论（"Architecture as a Prompt"）
 
@@ -348,7 +349,7 @@ api/<service>/
 | **Portal 零代码表单** | RJSF + introspection → 新实体 0 前端改动（§8.2） |
 | **shared libs** | `jsonrpc / search / fieldmask` 固化样板，handler 层常 < 20 行 |
 | **Seed 机制** (`config.js seeds.*`) | 服务启动自动向 Router 注册分类、配置、示例数据，**部署即可用** |
-| **`deploy/services.json`** | 登记端口+模块路径 → `monolith-entry` 和部署脚本自动接入 |
+| **`deploy/services.json`** | 登记端口+模块路径 → `build.sh` bundle 入口与部署脚本自动接入 |
 | **Hot-swap 运营配置** | `SYSTEM:CONFIG:*` 改 Redis 值 60s 内生效，**无需部署** |
 | **AI-Native 方法论**（§12.3） | Schema + 命名 + ADR → AI 生成代码大幅提速 |
 
@@ -454,8 +455,8 @@ api/<service>/
 | # | 缺口 | 当前状态 | 建议 |
 |---|------|----------|------|
 | B1 | **Field Mask 未全量接入各业务 logic** | 工具库完成；已在 `collection` 接入并有单测 + e2e（suite 35：按用户 constraints 遮蔽 `amount`）验证，模式跑通；其余服务尚未接入 | 逐服务审计 `apply` 是否在返回前调用 |
-| B2 | **Approval (YAP) 无消费者** | 敏感变更暂无强审批闭环（MVP 已建，未接入治理链） | 优先级提到 P0，否则合规与责任追溯断链 |
-| B3 | **Storage 静态目录公网可达** | `/assets/{path}` 裸 URL 无鉴权 | 敏感资产引入签名 URL 或 permit 授权访问 |
+| B2 | ~~**Approval 无消费者**~~ | ✅ **已闭环**：`approval.gate.*` 已接入 `orchestrator` 高风险工作流多签审批门（配 Ed25519 `user.key.*` 与冷静期） | 持续扩展到跨网格配置变更 |
+| B3 | ~~**Storage 静态目录公网可达**~~ | ✅ **已闭环**：`storage` 按资产 `visibility`（默认 `internal`）强制返回限时签名 URL，`local-oss` 与 `/file/:id` 均拒绝非 `public` 无签名读取 | 跨机部署配好非回环 `LOCAL_OSS_OUTWARD_ORIGIN` |
 | B4 | **WAL 日志含 before/after 完整快照** | 靠 entity `sensitiveFields` 才脱敏 | 启动时静态检查每个 entity 必须显式声明 |
 | B5 | **_tasks 下游再校验依赖自觉** | Router 白名单只过滤来源 | `library` 提供 `taskGuard` 强制二次校验 |
 | B6 | **CSRF / 浏览器端风险** | JSON-RPC 走 POST，未见 Origin/Referer 校验 | Router 层补 CSRF，有状态操作校验 Origin |

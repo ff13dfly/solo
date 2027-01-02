@@ -30,6 +30,7 @@ module.exports = {
             user:        { type: 'string',   description: 'Auth username / email address', required: true },
             mailbox:     { type: 'string',   description: 'Default mailbox folder (default INBOX)' },
             options:     { type: 'object',   description: 'Optional TLS / timeout settings' },
+            clientId:    { type: 'string',   description: 'Optional IMAP ID client identifier (required by certain providers such as 163 Mail)' },
             status:      { type: 'enum',     options: ['ACTIVE', 'DELETED'], description: 'Account status' },
             createdAt:   { type: 'datetime', description: 'Creation timestamp' },
             updatedAt:   { type: 'datetime', description: 'Last update timestamp' }
@@ -60,8 +61,8 @@ module.exports = {
         fields: {
             id:                { type: 'string',   description: 'Unique identifier', required: true },
             channel:           { type: 'enum',     options: ['email', 'sms', 'webhook'], description: 'Outbound channel', required: true },
-            target:            { type: 'string',   description: 'Recipient — email address(es), phone, or webhook URL', required: true },
-            provider:          { type: 'string',   description: "Provider that handled it: smtp|api|aliyun|twilio|webhook|mock (null when it failed before reaching one). 'mock' = nothing actually left the system" },
+            target:            { type: 'string',   description: 'Recipient — email address(es), phone, or redacted webhook URL', required: true },
+            provider:          { type: 'string',   description: "Provider that handled it: smtp|api|aliyun|twilio|webhook|solo|dingtalk|wecom|feishu|mock (null when it failed before reaching one). 'mock' = nothing actually left the system" },
             deliveryStatus:    { type: 'enum',     options: ['SENT', 'MOCKED', 'FAILED', 'DELIVERED', 'BOUNCED', 'COMPLAINED'], description: 'Attempt outcome (SENT/MOCKED/FAILED) — receipts advance SENT to DELIVERED/BOUNCED/COMPLAINED via gateway.delivery.update. Distinct from `status`, which is the entity lifecycle', required: true },
             templateId:        { type: 'string',   description: 'Template used, if any' },
             subject:           { type: 'string',   description: 'Email subject (email channel only)' },

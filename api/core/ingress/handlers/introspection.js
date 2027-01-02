@@ -3,8 +3,9 @@
  *
  * @attention Declaration here MUST stay in sync with the handler registration
  *            in index.js (CLAUDE.md §5 red line). All management methods are
- *            admin-only; the inbound /ingest endpoint is NOT an RPC method
- *            (raw HTTP, authenticated by per-source API key) and is not listed.
+ *            admin-only; inbound delivery goes through the public RPC method
+ *            `ingress.ingest` (authenticated via per-source API key in the
+ *            forwarded `Authorization: ApiKey <key>` header).
  */
 
 // --- RETURN CONTRACT VOCABULARY (returns_schema) ---
@@ -75,13 +76,13 @@ const methods = [
     // ({name, type?, required?, pattern?, minLength?, maxLength?}) — whitelists+types
     // the `data` fields ingest.js forwards onto the event bus (toFix.md AI-injection
     // defense). Omitted/[] = opaque pass-through (today's behavior, unchanged).
-    { name: 'ingress.source.create',     params: [{ name: 'name', type: 'string', required: true, maxLength: 128 }, { name: 'dedupTtlSec', type: 'number' }, { name: 'dataSchema', type: 'array' }], returns: ['id', 'name', 'apiKey', 'stream'], returns_schema: [
+    { name: 'ingress.source.create',     params: [{ name: 'name', type: 'string', required: true, maxLength: 128 }, { name: 'dedupTtlSec', type: 'number' }, { name: 'healthUrl', type: 'string', maxLength: 512 }, { name: 'dataSchema', type: 'array' }], returns: ['id', 'name', 'apiKey', 'stream'], returns_schema: [
         ...SOURCE_RETURN,
         { name: 'apiKey', type: 'string', required: true }, // one-time plaintext key; only create + rotate return it
     ], description: 'Register an inbound source; returns one-time API key', ai: false },
     { name: 'ingress.source.get',        params: [{ name: 'id', type: 'string', required: true, maxLength: 64, pattern: 'id' }], returns: ['id', 'name', 'enabled', 'stream'], returns_schema: SOURCE_RETURN, description: 'Get a source (API key never returned; throws NOT_FOUND when missing)', ai: false },
     { name: 'ingress.source.list',       params: [LIMIT, OFFSET, PAGE_LEGACY, PAGE_SIZE_LEGACY], returns: ['items', 'total'], returns_schema: [{ name: 'items', type: 'array', required: true }, { name: 'total', type: 'number', required: true }], description: 'List inbound sources (paginated — prefer limit/offset)', ai: false },
-    { name: 'ingress.source.update',     params: [{ name: 'id', type: 'string', required: true, maxLength: 64, pattern: 'id' }, { name: 'dataSchema', type: 'array' }], returns: ['id', 'name', 'enabled'], returns_schema: SOURCE_RETURN, description: 'Update source fields (name / dedupTtlSec / enabled / healthUrl / dataSchema)', ai: false },
+    { name: 'ingress.source.update',     params: [{ name: 'id', type: 'string', required: true, maxLength: 64, pattern: 'id' }, { name: 'name', type: 'string', maxLength: 128 }, { name: 'dedupTtlSec', type: 'number' }, { name: 'enabled', type: 'boolean' }, { name: 'healthUrl', type: 'string', maxLength: 512 }, { name: 'dataSchema', type: 'array' }], returns: ['id', 'name', 'enabled'], returns_schema: SOURCE_RETURN, description: 'Update source fields (name / dedupTtlSec / enabled / healthUrl / dataSchema)', ai: false },
     { name: 'ingress.source.enable',     params: [{ name: 'id', type: 'string', required: true, maxLength: 64, pattern: 'id' }], returns: ['id', 'enabled'], returns_schema: SOURCE_RETURN, description: 'Enable a source', ai: false },
     { name: 'ingress.source.disable',    params: [{ name: 'id', type: 'string', required: true, maxLength: 64, pattern: 'id' }], returns: ['id', 'enabled'], returns_schema: SOURCE_RETURN, description: 'Disable a source (downstream unaffected)', ai: false },
     { name: 'ingress.source.key.rotate', params: [{ name: 'id', type: 'string', required: true, maxLength: 64, pattern: 'id' }], returns: ['id', 'apiKey'], returns_schema: [{ name: 'id', type: 'string', required: true }, { name: 'apiKey', type: 'string', required: true }], description: 'Rotate API key; returns new key once', ai: false },
@@ -114,7 +115,7 @@ const methods = [
     ], description: 'Human reviewed a held delivery and discarded it — never emitted (throws NOT_FOUND if already resolved)', ai: false },
 
     // Relay token lifecycle (admin) — security.md §7.7
-    { name: 'ingress.token.set',    params: [{ name: 'token', type: 'string', maxLength: 512 }], returns: ['ok'], returns_schema: [{ name: 'ok', type: 'boolean', required: true }], description: 'Set the relay bot token (admin)', ai: false },
+    { name: 'ingress.token.set',    params: [{ name: 'token', type: 'string', required: true, maxLength: 512 }, { name: 'expiresAt', type: 'number', required: true }, { name: 'sub', type: 'string', maxLength: 64 }], returns: ['ok'], returns_schema: [{ name: 'ok', type: 'boolean', required: true }], description: 'Set the relay bot token (admin)', ai: false },
     // relay.status(): { hasToken } always; sub/expiresAt/ttlMs/lastRefreshAt/needsRotation/expired only when a token exists.
     { name: 'ingress.token.status', params: [], returns: ['hasToken'], returns_schema: [
         { name: 'hasToken',      type: 'boolean', required: true },

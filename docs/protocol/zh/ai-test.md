@@ -23,4 +23,4 @@
 
 ## 方向(若推进)
 
-做成一条**评估 / 基准线**(eval/benchmark,非 pass/fail 单测),基于 `workflow-auditor` + `agent.case.generate`,而**不是** tester 微服务。优先级与归属见 [`../planning/BACKLOG.md`](../planning/BACKLOG.md)。
+做成一条**评估 / 基准线**(eval/benchmark,非 pass/fail 单测),基于 `workflow-auditor` + `agent.case.generate`,而**不是** tester 微服务。优先级与归属见 [`../../planning/BACKLOG.md`](../../planning/BACKLOG.md)。

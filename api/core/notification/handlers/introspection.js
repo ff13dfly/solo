@@ -42,7 +42,7 @@ const methods = [
         name: 'notification.send',
         params: [
             { name: 'targetId', type: 'string', required: true, maxLength: 64, pattern: 'id' },
-            { name: 'type',     type: 'string', maxLength: 64 },
+            { name: 'type',     type: 'string', required: true, maxLength: 64 },
             { name: 'payload',  type: 'object' },
             { name: 'sourceId', type: 'string', optional: true, maxLength: 64, pattern: 'id' },
             { name: 'ref',      type: 'string', optional: true, maxLength: 512 }
@@ -69,7 +69,7 @@ const methods = [
     },
     {
         name: 'notification.inbox.ack',
-        params: [{ name: 'ids', type: 'array' }],
+        params: [{ name: 'ids', type: 'array', required: true }],
         returns: ['acked'],
         returns_schema: [{ name: 'acked', type: 'number', required: true }],
         description: 'Mark messages as read',
@@ -79,7 +79,7 @@ const methods = [
         name: 'notification.config.set',
         params: [
             { name: 'targetId', type: 'string', required: true, maxLength: 64, pattern: 'id' },
-            { name: 'rules',    type: 'array' }
+            { name: 'rules',    type: 'array',  required: true }
         ],
         returns: ['targetId'],
         returns_schema: [{ name: 'targetId', type: 'string', required: true }],
@@ -129,9 +129,9 @@ const methods = [
     {
         name: 'notification.token.set',
         params: [
-            { name: 'token',     type: 'string', maxLength: 512 },
-            { name: 'expiresAt', type: 'number' },
-            { name: 'sub',       type: 'string', optional: true, maxLength: 64, pattern: 'id' }
+            { name: 'token',     type: 'string', required: true, maxLength: 512 },
+            { name: 'expiresAt', type: 'number', required: true },
+            { name: 'sub',       type: 'string', optional: true, maxLength: 64 }
         ],
         returns: ['ok'],
         // index.js wraps relay.setToken (which returns undefined) as { ok: true }.

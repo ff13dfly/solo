@@ -2,7 +2,7 @@
 
 > **本文件是唯一"经核实"的入口地图。** 自动加载进每个 session，刻意保持简短、与代码一致。
 > 内容详尽但带有产品愿景色彩的 `docs/reference/overview.md`、`api/README.md` 顶部已加 ⚠️ 标签——读它们时注意区分"已实现"与"设想"。
-> **冲突时以本文件 + 代码为准。** 校对基准：2026-07-05，由 `deploy/check-doc-drift.js`(CI)守护服务清单一致性。
+> **冲突时以本文件 + 代码为准。** 校对基准：2026-12-31（`v1.4.10`），由 `deploy/check-doc-drift.js`(CI)守护服务清单一致性。
 
 ---
 
@@ -28,7 +28,7 @@
 | **approval** | 8060 | apps | SAP 审批协议（request→verify→confirm→reject）；**已有消费者**：orchestrator 高风险审批门（relay `approval.gate.*`）+ collection 退款门（`approval.record.get`，需 3 个独立签名审批人） |
 | **administrator** | 8680 | core | 系统后台 / 单管理员模型 |
 | **user** | 8710 | core | 账号(SHA-256 挑战-响应,非 Ed25519)、Session、Permit 存储 |
-| **agent** | 8730 | core | AI 大模型中枢（Gemini/Qwen/OpenAI），能力路由 |
+| **agent** | 8730 | core | AI 大模型中枢（Gemini/Qwen/OpenAI/Bitexing/Ollama/SoloPeer），能力路由与分层计量 |
 | **nexus** | 8740 | core | Sentinel（事件订阅式 AI 反应体）注册 + 事件路由（事件总线发端） |
 | **storage** | 8750 | apps | CAS 文件存储（SHA-256） |
 | **orchestrator** | 8820 | core | 工作流模板 CRUD + 执行；**审核链已建**：create→PENDING_REVIEW（C1 闸门，自审禁止）+ footprint 预审（H6）+ 按风险路由 approval（低风险快速单签 / 高风险多签门）。内部差距见 AUDIT.md |
@@ -126,12 +126,7 @@ REDIS_URL=redis://localhost:$TESTPORT npx jest -c jest.ci.config.js --ci --runIn
 redis-cli -p $TESTPORT shutdown nosave   # 跑完关掉，别在机器上再留一个常驻测试库
 ```
 
-> 白名单子集当前 **133 套 / 2175 测试**（2026-09-04 实跑全绿，2170 passed + 5 skipped；列表即计数，
-> `node -p "require('./jest.ci.config.js').testMatch.length"`）；此前 2026-08-20 实跑 128 套，稳定绿 127 套（其中
-> `core/gateway/tests/smtp-live.test.js` 是 LIVE 套，没配 `EMAIL_SMTP_*` 就整套 skip）。唯一红的那套
-> 是 `core/agent` 的 **LIVE Gemini 活体测试**——它真打外部模型，**同一份代码连跑两次分别挂 2 例和
-> 3 例**，逐次波动、与改动无关。判据：只要「失败的套 = 1，且它是 agent 的 LIVE 套」就是这个已知项，
-> 别去追。`--runInBand` 是必需的，防 MockRouter 并发 flaky。**这些数字会旧，以实跑输出为准。**
+> 白名单子集当前 **173 套**（列表即计数，`node -p "require('./jest.ci.config.js').testMatch.length"`；其中 162 套纯内存 hermetic、9 套依赖上面起的专用 `redis-stack-server`、2 套含无密钥自动 skip 的可选 LIVE LLM 段）。此前唯一偶发波动的是 `core/agent` 的 **LIVE 云端模型活体测试**——真打外部 API 时逐次波动、与改动无关。`--runInBand` 是必需的，防 MockRouter 并发 flaky。**这些数字会随新套件入列增长，以实跑输出为准。**
 
 ⚠️ 仓库里很多 `*.test.js` 不是 hermetic 的：`core/agent/**` 要外部 LLM API；e2e/rbac/integration 要全栈；部分是 `process.exit` 脚本。CI 用 `jest.ci.config.js` 的**白名单**只跑已验证通过的子集（剩余硬化项见 `BACKLOG.md §5`）。
 
@@ -190,11 +185,14 @@ Router 转发请求时，在 `X-Router-Token` 里打包一个**压缩后的**身
 
 ```js
 // ✅ 正确 — 微服务 auth middleware 已统一封装（library/auth.js + library/router-auth.js）
-req.user        = payload.user;        // UID 字符串（如 'uid-abc123'）
-req.permit      = payload.permit;      // 压缩权限：'admin' | 'user'（字符串）
-req.context     = payload.context;     // 调用上下文：Router _tasks 派发时为 'task'，常规请求为 null
-req.constraints = payload.constraints; // 数据权限约束对象
-req.meta        = payload.meta;        // 路由追踪与履约归因元数据（trace / depth / fulfillmentId）
+req.user          = payload.user;          // UID 字符串（如 'uid-abc123'），匿名公开直通时为 null
+req.userName      = payload.userName;      // 清洗控制字符后的显示名字符串（未知或匿名时为 ''）
+req.principalType = payload.principalType; // 'human' | 'system' | 'integrator' | 'passport' | 'guest' | null
+req.permit        = payload.permit;        // 压缩权限：'admin' | 'user'（字符串）
+req.context       = payload.context;       // 调用上下文：Router _tasks 派发时为 'task'，常规请求为 null
+req.constraints   = payload.constraints;   // 数据权限约束对象（含 $owner 行隔离）
+req.meta          = payload.meta;          // 路由追踪与履约归因元数据（trace / depth / fulfillmentId / profileId）
+req.signal        = abortController.signal;// 客户端中途断连触发的 AbortSignal（供只读长循环 abort.js 使用）
 
 // ❌ 错误 — 曾经的写法，已全部修复（2026-06-01）
 // req.user = payload;   // 把完整 payload 对象赋给 req.user

@@ -46,33 +46,33 @@ In **portal/system → Nexus Agents**, click **+ NEW AGENT**:
 | Field | Notes |
 |-------|-------|
 | Name | Human-readable display name |
-| Authority Role | Links to the bot account from Step 1 (descriptive, not enforced) |
-| Description | What this agent does |
+| Authority Role | Bot account UID from Step 1 (`system.<name>`). **Enforced**: `create`/`update` pre-audits `data_fetchers` (+ `agent.decide` when `autorun` is set) against this bot's permit, and runtime calls run via `relay.callAs` under the token injected via `nexus.sentinel.token.set` (missing token aborts to DLQ without fallback) |
+| Description | What this Sentinel does |
 | Track | `internal` for host-embedded AI, `external` for external processes |
-| Reachability | How events reach this agent (see table below) |
+| Reachability | How events reach this Sentinel (see table below) |
 | Webhook URL | Required if Reachability = `webhook` |
-| Event Subscriptions | One stream key per line, e.g. `EVENT:WORKFLOW:STATUS:PENDING_REVIEW` |
+| Event Subscriptions | One stream key per line, e.g. `EVENT:WORKFLOW:STATUS` (dynamically discovered without restart) |
 
 ### Reachability modes
 
 | Mode | Meaning | Needs BROADCAST? |
 |------|---------|-----------------|
-| `built-in` | Agent is embedded in a host service, triggered by direct function call | No |
-| `polling` | Agent polls its notification inbox | No |
-| `sse` | Events pushed via SSE to an online Adapter | **Yes** |
-| `webhook` | Events delivered to an HTTP endpoint | **Yes** |
+| `built-in` | Sentinel is embedded in a host service, triggered in-process | No |
+| `polling` | Sentinel polls its notification inbox (`notification.inbox.list/ack`) | No |
+| `webhook` | Events delivered to an HTTP endpoint via `gateway.webhook.send` | **Yes** |
+| `sse` | **Unimplemented (fail-closed)**: rejected with `-32602` by `nexus.sentinel.broadcast` and `notification.config.set` | N/A (rejected) |
 
 ---
 
-## Step 3 — Broadcast (sse / webhook only)
+## Step 3 — Broadcast (`webhook` only)
 
-If reachability is `sse` or `webhook`, the agent's delivery config must be
+If reachability is `webhook`, the Sentinel's delivery config must be
 explicitly pushed to the notification service. Without this step, messages
-are stored in the agent's inbox but never actively delivered.
+are stored in the Sentinel's inbox but never actively delivered.
 
-Click **BROADCAST** on the agent row.
+Click **BROADCAST** on the Sentinel row (or call `nexus.sentinel.broadcast`).
 
-Expected result: `Delivery config pushed to notification (sse|webhook)`
+Expected result: `Delivery config pushed to notification (webhook)`
 
 **Why this is a manual step:** BROADCAST writes to notification's config
 store on behalf of nexus. Making it explicit keeps the cross-service
@@ -97,12 +97,12 @@ curl -X POST $ROUTER/jsonrpc \
   -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"notification.config.get\",\"params\":{\"targetId\":\"<agent_id>\"}}"
 ```
 
-Expected for an SSE agent:
+Expected for a webhook Sentinel (URL credentials are automatically redacted in the view):
 
 ```json
 {
-  "targetId": "<agent_id>",
-  "rules": [{ "type": "*", "channel": "sse" }]
+  "targetId": "<sentinel_id>",
+  "rules": [{ "type": "*", "channel": "webhook", "params": { "url": "https://...", "urlFingerprint": "..." } }]
 }
 ```
 
@@ -112,9 +112,9 @@ If `rules` is empty, BROADCAST did not complete — retry Step 3.
 
 ## Day-to-day
 
-- **Swap an agent**: register new agent → BROADCAST if needed → disable old agent. No code changes.
-- **Change webhook URL**: currently requires disabling and re-creating the agent, then re-BROADCAST.
-- **Disable an agent**: click DISABLE on the agent row. Nexus stream consumer stops routing events to it immediately.
+- **Update webhook URL / subscriptions / context in place**: call `nexus.sentinel.update` (preserves ID and history), then re-BROADCAST if `webhookUrl` changed.
+- **Swap a Sentinel**: register new Sentinel → BROADCAST if needed → `nexus.sentinel.disable` old Sentinel. No code changes.
+- **Disable / Re-enable**: click DISABLE (`nexus.sentinel.disable` clears `NEXUS:SUB` subscriptions and soft-drops the cached token; `nexus.sentinel.enable` re-activates).
 
 ---
 

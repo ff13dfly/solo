@@ -21,14 +21,15 @@ bash deploy/scaffold/upgrade.sh /path/to/<project>            # 确认后实跑
 | 动作 | 细节 |
 |------|------|
 | 构建 + 覆盖 bundle | `deploy/build.sh` → `api/publish/solo.v{ver}.js`,写 `.solo-version`,**清旧 bundle** |
-| 整目录替换源码 | `api/{library,sample,autocheck}`(`rm + cp`,上游删的文件会同步删) |
-| 前端 tarball | system / mobile 钉新版 + 清旧;**operator 是源码分发,永不碰** |
-| deploy 脚本检测 | `run.sh`/`precheck.sh`/`admin-up.sh`/`seed-registry.js`:**stock 才覆盖**;项目改过的不动,新 stock 存成 `*.solo-v{ver}.new` 供 diff |
-| 升级后自检 | 版本号、bundle、前端 tarball 一致性逐项核 |
+| 整目录替换源码与扩展套件 | `api/{library,sample,autocheck}` 与 `client/extension-kit/`（若存在 `client/extension/kit/` 同步刷新） |
+| 同步契约文档与守门 Skill | 覆盖 `docs/authoring/{modeling,service,events,workflows,fulfillment}.md` + 示例与 `.claude/skills/solo-service/SKILL.md`；按 `<!-- solo:begin/end -->` 标记块刷新 `CLAUDE.md` 与 `docs/README.md` |
+| 前端 tarball | `portal/publish/system.v{ver}.tar.gz` / `client/publish/mobile.v{ver}.tar.gz` 钉新版 + 清旧；**`portal/operator/` 源码永不碰**（但若启用了预构建 `operator.v{ver}.tar.gz` 会提示重建） |
+| deploy 脚本检测（9 个） | `run.sh`/`precheck.sh`/`admin-up.sh`/`seed-registry.js`/`doctor.sh`/`wal-rotate.sh`/`bot-permits.js`/`seed-bots.js`/`migrate-cursor-index.js`:**stock 才覆盖**;项目改过的不动,新 stock 存成 `*.solo-v{ver}.new` 供 diff |
+| 升级后自检与迁移提示 | 版本号、bundle、前端 tarball 一致性逐项核，并自动扫描 `CHANGELOG.md` 弹出非「无」的 `下游 action` / `BREAKING` 提示 |
 
 > ⚠️ **前端**:默认 `FRONTEND_BUILD=auto`(缺当前版 tarball 才构建)。要把 system/mobile 也升到新版,别用 `skip`;用 `auto`/`force` 让它构建出 `system.v{ver}.tar.gz` / `mobile.v{ver}.tar.gz`。
 
-**永不触碰([Project] 所有)**:`.env` · `.keypair` · `api/seed.json` · `api/apps/` · `portal/operator/` · `client/plugin/` · `deploy/services.json` · `deploy/solo-services.json` · `deploy/seed.json` · `e2e/`。
+**永不触碰([Project] 所有)**:`.env` · `.keypair` · `api/seed.json` · `api/apps/` · `portal/operator/` · `client/plugin/` · `client/extension/`（除 `kit/` 子目录） · `CLAUDE.md`（`solo:end` 之后） · `deploy/services.json` · `deploy/solo-services.json` · `deploy/seed.json` · `e2e/`。
 
 ---
 

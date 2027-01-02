@@ -15,10 +15,11 @@
 |------|---------------|------|
 | **email** | `smtp`（nodemailer，支持 `gateway.smtp.*` 多账号）· `api`（**Resend 兼容 body**）· `mock` | api 通道的 body 形状登记在 `logic/email.js` 的 `API_PROVIDERS`（当前只有 `resend`）。**SendGrid（`personalizations`）/ SES（自有 Action + SigV4）body 形状不同，只改 `EMAIL_API_URL` 不通**，需在 `API_PROVIDERS` 加适配器并设 `EMAIL_API_PROVIDER`。 |
 | **sms** | `aliyun`（Dysmsapi，V3 `ACS3-HMAC-SHA256` 签名，见 `logic/providers/aliyun-sign.js`）· `twilio`（Content Template API）· `mock` | 只能套**提供商侧已审批**的模版码。Twilio 的 `ContentVariables` 是位置键 `{"1":…}`，由模版实体的 `variableOrder` 声明命名→位置映射。 |
-| **webhook** | 出站 HTTP POST（`target='webhook'` 可选 HMAC-SHA256 签名 / `target='solo'` 跨箱 SOLO Bridge / `target='dingtalk' | 'wecom' | 'feishu'` 钉钉·企业微信·飞书群机器人协议适配 + 业务 errcode 分级 + URL/凭据全链路脱敏 + SSRF 闸 + 有界超时） | 机器目标，`url` 来自调用方配置，绝不取自用户资料。 |
+| **webhook** | 出站 HTTP POST（`target='webhook'` 可选 HMAC-SHA256 签名 / `target='solo'` 跨箱 SOLO Bridge / `target='dingtalk' \| 'wecom' \| 'feishu'` 钉钉·企业微信·飞书群机器人协议适配 + 业务 errcode 分级 + URL/凭据全链路脱敏 + SSRF 闸 + 有界超时） | 机器目标，`url` 来自调用方配置，绝不取自用户资料。 |
+| **imap**（入站拉取） | `gateway.imap.{create,get,list,update,delete,test,poll}`（默认隐式 TLS 993，密码静态加密） | 按条件轮询收件箱、提取 OTP 验证码或将附件直接转存 `storage.asset`。 |
 
 > ⚠️ **`provider:'mock'` = 什么都没真发出去**（无凭证时的静默降级）。判断真投递看 `result.provider !== 'mock'`，别只看 `success:true`。
-> 剩余缺口（投递台账 / 回执回流 / 幂等键 / 事件 / 配额 / 附件）见 [`docs/planning/gateway-gaps.md`](../../../docs/planning/gateway-gaps.md)。
+> 投递台账（`gateway.delivery.*`）、回执回流、幂等键（`idempotencyKey`）、投递事件（`EVENT:GATEWAY:DELIVERY`）、通道只读探针（`gateway.channel.test`）与 `storage.asset` 邮件附件均已落地；剩余演进项（如收件人级出站配额频控 G9）见 [`docs/planning/gateway-gaps.md`](../../../docs/planning/gateway-gaps.md)。
 
 ## 目录结构
 
@@ -30,12 +31,17 @@ api/core/gateway/
 ├── handlers/
 │   ├── auth.js         # Router 握手认证
 │   ├── bootstrap.js    # Redis 初始化
-│   └── introspection.js# 方法自省
+│   ├── entities.js     # 实体 Schema（smtp / imap / email_template / sms_template / delivery）
+│   ├── events.js       # EVENT:GATEWAY:DELIVERY 事件契约
+│   └── introspection.js# 方法自省与返回契约
 ├── logic/
-│   ├── index.js        # 编排 + 校验（模版完整性、收件人格式、变量严格模式）
-│   ├── email.js        # 邮件通道（smtp / api：API_PROVIDERS body 适配器 / mock）
+│   ├── index.js        # 编排 + 校验（模版完整性、收件人格式、变量严格模式、幂等锁）
+│   ├── email.js        # 邮件通道（smtp / api：API_PROVIDERS body 适配器 / mock + storage 附件）
 │   ├── sms.js          # 短信通道（aliyun / twilio / mock）
 │   ├── smtp.js         # SMTP 账号实体 + 密码加密 + transporter 缓存
+│   ├── imap.js         # IMAP 账号实体 + 收件箱轮询 / OTP 提取 / 附件转存
+│   ├── delivery.js     # 出站投递台账与回执状态机
+│   ├── probe.js        # gateway.channel.test 只读凭证探针
 │   ├── webhook.js      # 出站 webhook（HMAC 签名 + SOLO Bridge + 群机器人分发 + SSRF 闸）
 │   ├── webhook-dingtalk.js # 钉钉群自定义机器人（加签 Webhook）协议适配器
 │   ├── webhook-wecom.js    # 企业微信群自定义机器人协议适配器
@@ -111,7 +117,11 @@ SMS_TWILIO_FROM=+15551234567
       {
         "service": "gateway",
         "method": "gateway.sms.send",
-        "params": { "phone": "+86138xxxx", "code": "123456" }
+        "params": {
+          "templateId": "tpl_verify_code",
+          "phone": "+8613800138000",
+          "variables": { "code": "123456" }
+        }
       }
     ]
   }

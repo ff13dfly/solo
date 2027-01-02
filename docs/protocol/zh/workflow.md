@@ -84,11 +84,13 @@
       "service": "asset",
       "method": "asset.unit.reserve",
       "params": { "unitId": "$input.roomId" },
-      "compensate": {
-        "service": "asset",
-        "method": "asset.unit.release",
-        "params": { "reservationId": "$step.book_room.result.id" }
-      }
+      "compensate": "release_room"
+    },
+    {
+      "id": "release_room",
+      "service": "asset",
+      "method": "asset.unit.release",
+      "params": { "reservationId": "$step.book_room.result.id" }
     }
   ]
 }
@@ -98,12 +100,12 @@
 
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `id` | string | ✅ | 唯一标识符 |
-| `category` | object | ❌ | 联邦分类标签对象（如 `{ "TYPE": "HR" }`） |
+| `id` | string | ❌ | 唯一标识符（`create` 时可省略，自动生成 6 位 ID） |
+| `category` | string\|object | ✅ | 业务分类（`create` 必填） |
 | `name` | string | ✅ | 人类可读名称 |
 | `desc` | string | ✅ | 详细描述，用于语义搜索 |
-| `status` | string | — | 审批生命周期状态：`PENDING_REVIEW`（新建/编辑可执行字段后默认）→ `DEFERRED_COOLING`（冷却期）→ `ACTIVE` \| `REJECTED` \| `DEPRECATED` |
-| `risk_level` | string | ❌ | `LOW`（C1 单签审批）\| `HIGH`（对接 `approval.gate.*` 多签闸门） |
+| `status` | string | — | 模板审批生命周期状态：`PENDING_REVIEW`（新建/带 `revise: true` 编辑可执行字段后默认）→ `ACTIVE`（高风险审批通过后附 `effective_at` 冷静期时间戳，冷却期内触发的异步 run 记为 `DEFERRED_COOLING`）\| `REJECTED` \| `DEPRECATED` |
+| `risk_level` | string | — | 服务端按步骤 `footprint` 自动推导（非入参）：`LOW`（C1 单签审批）\| `HIGH`（对接 `approval.gate.*` 多签闸门 + 24h 冷静期） |
 | `allowed_triggers` | string[] | ❌ | 允许触发源白名单（`sync` / `event` / `cron`） |
 | `event_subscriptions` | array | ❌ | 订阅的 Redis Stream 事件流与过滤条件 |
 | `require_actor_permit` | boolean | ❌ | 为 `true` 时，事件触发执行前强制校验事件信封 `actor` 的 permit 覆盖全部步骤足迹（fail-closed） |
@@ -134,9 +136,9 @@ Step 有两种类型，由 `type` 字段区分：
 | `params` | object | ✅ | 参数，支持 `$` 路径引用或 JsonLogic `{"var":...}` / `{"cat":[...]}` / `{"+":[...]}` |
 | `condition` | object | ❌ | **JsonLogic 条件对象**（如 `{ "===": [{ "var": "input.type" }, "vip"] }`；传入字符串条件将 fail-closed 报错拦截），为 false 时跳过此步骤 |
 | `result_schema` | array | ❌ | 步骤返回值契约校验规则（配 `strict_result: true` 时不满足即判定步骤失败） |
-| `retry` | object | ❌ | 步骤级重试配置 `{ max_attempts, backoff_ms }` |
-| `compensate` | object | ❌ | Saga 补偿动作 `{ service, method, params }`，后续步骤失败时按逆序回滚已成功步骤 |
-| `idempotency_key` | any | ❌ | 步骤级幂等键模板 |
+| `retry` | number | ❌ | 步骤失败重试次数（整数，默认 `0`，指数退避） |
+| `compensate` | string | ❌ | **Saga 补偿目标 `step.id`（字符串，传对象将报 `-32602`）**：引用本 `steps[]` 中另一条补偿步骤的 `id`；被引用步骤在正向执行中自动跳过，后续步骤失败时按已提交逆序自动执行（带跨重启耐久游标 `compensationProgress`） |
+| `idempotency_key` | string | ❌ | 步骤级幂等键模板（支持 `$` 变量解析） |
 | `ignore_error` | boolean | ❌ | 失败时继续 |
 
 ### 2.4 变量解析
@@ -144,9 +146,9 @@ Step 有两种类型，由 `type` 字段区分：
 | 语法 | 来源 | 示例 |
 |------|------|------|
 | `$input.<path>` | 工作流调用入参 | `$input.startTime` |
-| `$config.<path>` | `defaults` + `input` 合并配置 | `$config.duration` |
+| `$config.<path>` | `defaults` + `input` 合并配置（注：当前 `workflow.create/update` 未持久化 `defaults`，实际等价于 `$input`） | `$config.duration` |
 | `$step.<id>.result.<path>` | 前序 RPC Step 执行结果 | `$step.book_room.result.id` |
-| `$context.<key>` | 触发上下文（`trigger_source` / `trigger_id` / `actor`） | `$context.trigger_source` |
+| `$context.<key>` | 触发上下文（`trigger_source` / `trigger_id` / `actor` / `trigger_actor`） | `$context.trigger_actor` |
 | `$now` / `{"var": "now"}` | 当前时间戳（epoch ms） | `{"+": [{"var": "now"}, 3600000]}` |
 | `{"cat": [...]}` | 字符串拼接算子（`library/jsonlogic.js` `RESOLVE_OPS`） | `{"cat": ["wf-", {"var": "input.id"}]}` |
 
@@ -254,8 +256,9 @@ Client → Service A → Router → [分离 _tasks] → Client
     "_tasks": [
       {
         "service": "notification",
-        "method": "create",
-        "params": { "userId": "u123", "title": "欢迎" }
+        "method": "notification.send",
+        "params": { "targetId": "u123", "type": "welcome", "title": "欢迎" },
+        "timeoutMs": 10000
       }
     ]
   }
@@ -266,10 +269,10 @@ Client → Service A → Router → [分离 _tasks] → Client
 
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `service` | string | ✅ | 目标服务 |
-| `method` | string | ✅ | 调用方法 |
+| `service` | string | ✅ | 目标服务（须在 Router `setting.task` 白名单中放行来源服务） |
+| `method` | string | ✅ | 完整 RPC 方法名（如 `notification.send`） |
 | `params` | object | ✅ | 参数 |
-| `mode` | string | ❌ | `async`(默认) 或 `sync` |
+| `timeoutMs` | number | ❌ | 单次投递超时毫秒数（`1000..120000`，默认 `5000`；`_tasks` 恒为响应返回后异步派发，不支持同步模式） |
 
 ### 4.4 Router 处理逻辑
 
@@ -387,7 +390,7 @@ orchestrator 执行到 agent_consensus step
     "risk_level": "$consensus.multi_audit.decision",
     "verdicts":   "$consensus.multi_audit.verdicts"
   },
-  "condition": "$consensus.multi_audit.agreed === true"
+  "condition": { "===": [{ "var": "consensus.multi_audit.agreed" }, true] }
 }
 ```
 

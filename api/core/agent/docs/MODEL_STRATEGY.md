@@ -1,41 +1,50 @@
 # AI 模型路由与分发策略 (MODEL_STRATEGY)
 
-本文档定义了 `agent` 服务在处理不同业务场景（Capability）时，底层模型（Provider）的选择策略。
+本文档说明 `agent` 服务（`logic/model_config.js` 与 `providers/index.js`）的模型解析优先级、6 类 Provider 拓扑以及 **19 个声明式 Capability 键**的真实内置默认值（`HARDCODED_DEFAULTS`）。
 
-## 策略原则
-1.  **精度优先**：对于核心业务（如向量检索、结构化提取），优先选择高维或逻辑能力强的模型。
-2.  **成本优化**：在精度相当的情况下，优先选择按 Token 计费且单价更低的模型。
-3.  **地缘适配**：针对中文 OCR 或国内特有场景，保留 Qwen 等国内 Provider。
+## 1. 三级解析优先级与 `<provider>/<model>` 语法
 
-## 场景映射矩阵 (Scenario Matrix)
+1. **请求级显式指定 (`params.model`)**：最高优先级。支持裸模型名（如 `gemini-2.5-flash`、`qwen3-vl-plus`、`wan2.6-t2i`）或显式前缀 `<provider>/<model>`（如 `ollama/qwen3.5:9b`、`gemini/gemini-3.1-flash-image`、`solo-peer/ollama/qwen3.5:9b`）。
+2. **运行时覆盖 (`SYSTEM:CONFIG:AI_MODELS`)**：通过管理员 RPC `agent.model.set({ capability, model })` / `agent.model.reset({ capability })` 写入并立即刷新进程缓存（禁止写入未在 `HARDCODED_DEFAULTS` 中声明的野键）。
+3. **代码内置兜底 (`HARDCODED_DEFAULTS`)**：未配置覆盖时的默认映射（见下表）。当 `AI_PROVIDER=ollama` 作为本地默认主脑时，未显式覆盖且本地支持的能力（如 `chat` / `decide` / `text.*` / `image.parse` / `image.classify` / `label.scan`）优先走本地 Ollama，生图/修图（`image.{generate,edit,ps,process}`）自动回退至已配置的云端生图 Provider。
 
-| 功能 (Capability) | 推荐模型 (Primary Model) | 备选模型 (Fallback) | 理由 (Rationale) |
-| :--- | :--- | :--- | :--- |
-| **文本对话 (text.chat)** | `gemini-1.5-flash` | `qwen-turbo` | Flash 系列响应极快，长上下文处理能力强。 |
-| **语义向量 (embedding)** | **`gemini-embedding-2`** | `multimodal-embedding-v1` | **3072维超高精度，且按Token计费，成本约为阿里的 1/10。** |
-| **图片识别 (vision.parse)** | `qwen-vl-plus` | `gemini-2.0-flash` | 千问对中文标签、国内商品细节的识别更加精准。 |
-| **图片分类 (classify)** | `qwen-vl-plus` | `gemini-1.5-flash` | 自动识别商品类目，辅助快速入库。 |
-| **标签/条码识别 (label)** | `qwen-vl-max` | `gemini-2.0-flash` | 处理复杂、模糊或非标的条码/说明书信息。 |
-| **图片生成/修图 (image)** | `gemini-2.5-flash-image` | `wanx2.1-imageedit` | 支持直接生成背景、物体移除，适合电商场景。 |
-| **意图识别 (purpose/focus)**| `gemini-1.5-flash` | `qwen-plus` | 将用户自然语言指令（如“查库存”）转为系统动作。 |
-| **结构化提取 (parse)** | `gemini-2.0-flash` | `gpt-4o-mini` | 逻辑稳定性极强，严格遵循 JSON Schema。 |
-| **文本翻译 (translate)** | `gemini-1.5-flash` | `qwen-turbo` | 跨语言业务数据转换，Gemini 的多语言语感较好。 |
-| **语音识别 (audio)** | `gemini-2.0-flash` | `whisper-large` | 实时性好，多语言自动识别。 |
-
-## 开发与运维场景 (DevOps Scenarios)
-
-| 功能 | 推荐模型 | 理由 |
-| :--- | :--- | :--- |
-| **测试用例生成 (case)** | `gemini-1.5-flash` | 根据工作流 JSON 自动构造模拟业务数据。 |
-| **类目属性建议 (suggest)** | `gemini-1.5-flash` | 根据类目路径预测商品属性 Key。 |
-
-## 技术参数参考 (Technical Specs)
-
-*   **Gemini Embedding 2**: 3072 Dimension, Multimodal Support.
-*   **Qwen Multimodal Embedding V1**: 1024 Dimension, Fixed price per image.
-
-## 动态调整机制
-服务启动后会每 60 秒同步一次 Redis 配置 `SYSTEM:CONFIG:AI_MODELS`。如需临时切换模型（例如某 Provider 宕机），可通过管理后台直接修改 Redis，无需重启 `agent` 服务。
+> [!WARNING]
+> Google 已从 `v1beta` 下线 `gemini-1.5-flash`，SOLO 代码库已全面迁移至 `gemini-2.5-flash` / `gemini-2.5-flash-lite` / `gemini-2.5-flash-image`（或显式调用 `gemini-3.1-flash-image`），切勿在 `agent.model.set` 中配置已下线的 `1.5` 模型名。
 
 ---
-*Last Updated: 2026-04-27*
+
+## 2. 声明式 Capability 映射表（与 `HARDCODED_DEFAULTS` 严格一致）
+
+可通过 `agent.model.list {}` 实时查看各键的 `{ capability, effective, default, override }`：
+
+| Capability Key (`agent.model.*`) | 对应 RPC / 内部消费方 | 代码内置默认值 (`default`) | 常用覆盖 / 备选模型 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `agent.chat` | `agent.chat` | `gemini-2.5-flash` | `qwen-plus` / `ollama/qwen3.5:9b` | 通用对话（`messages` 多轮结构目前在 `gemini` / `ollama` 原生生效） |
+| `agent.decide` | `agent.decide`（`nexus` 哨兵） | `gemini-2.5-flash-lite` | `ollama/qwen3.5:9b` / `qwen-turbo` | 闭合选项（`choices`）高性价比结构化决策，低置信度自动 `escalate: true` |
+| `agent.purpose` | `agent.purpose` | `gemini-2.5-flash` | `qwen-plus` | 自然语言意图与两阶段服务/工作流匹配 |
+| `agent.focus` | `agent.focus` | `gemini-2.5-flash` | `qwen-plus` | 工作流缺参追问提取（注：生产使用建议覆盖为 `qwen-plus`） |
+| `agent.case.generate` | `agent.case.generate` | `gemini-2.5-flash` | `qwen-plus` | 工作流测试用例生成（`QwenProvider` 完整实现） |
+| `text.parse` | `agent.text.parse` | `gemini-2.5-flash` | `ollama/qwen3.5:9b` / `gpt-4o-mini` | 按 `schema` 提取结构化 JSON |
+| `text.translate` | `agent.text.translate` | `gemini-2.5-flash` | `qwen-plus` / `ollama/qwen3.5:9b` | 带业务语境的多语种翻译 |
+| `image.parse` | `agent.image.parse`（含 `mode: 'product'`） | `gemini-2.5-flash` | `qwen3-vl-plus` / `ollama/qwen3.5:9b` | 单图/多图 OCR、视觉问答与结构化 JSON 提取 |
+| `image.classify` | `agent.image.classify` | `qwen3-vl-plus` | `gemini-2.5-flash` / `ollama/qwen3.5:9b` | 商品图像候选类目匹配 |
+| `label.scan` | `agent.label.scan` | `qwen3-vl-plus` | `ollama/qwen3.5:9b` | 标签照提取 `sku` 与 `barcode` |
+| `image.generate` | `agent.image.generate` | `null`（走 Provider 默认，如 `gemini-2.5-flash-image`） | `gemini/gemini-3.1-flash-image` / `qwen/wan2.6-t2i` | 文生图与多参考图融合，支持 `storeAsset: true` 直落 `storage.asset` |
+| `image.edit` | `agent.image.edit` | `null`（走 Provider 默认） | `gemini/gemini-3.1-flash-image` / `qwen/wan2.6-image` | 多参考图修图/换景（不受 `REMOVE_BG_API_KEY` 劫持，默认无损 `postProcess: "none"`） |
+| `image.ps` | `agent.image.ps` | `null`（走 Provider 默认或 `removebg`） | `gemini/gemini-3.1-flash-image` | 图像编辑与抠图合成 |
+| `image.process` | `agent.image.process` | `qwen-bg-gen` | - | DashScope 商品背景生成（仅 `QwenProvider` 实现） |
+| `audio.transcribe` | `agent.audio.transcribe` | `gemini-2.5-flash` | `qwen-audio-turbo` | 语音 Base64 转写文本 |
+| `embedding` | 内部向量化路由 | `gemini-embedding-2` | `multimodal-embedding-v1` | 语义向量计算 |
+| `agent.tensor.embedding` | 多模态向量兼容键 | `gemini-embedding-2` | `multimodal-embedding-v1` | 语义/多模态向量兼容键 |
+| `agent.product.inquiry` | 商品问询增强键 | `gemini-2.5-flash` | `qwen-plus` | 预留的业务问询模型槽位 |
+| `agent.category.attr.suggest` | 类目属性建议键 | `gemini-2.5-flash` | `qwen-plus` | 预留的类目属性预测模型槽位 |
+
+---
+
+## 3. 已接入的 6 类 Provider 拓扑
+
+- **`qwen`（阿里云 DashScope）**：`qwen-turbo`/`qwen-plus`、`qwen3-vl-plus`、`wan2.6-*` / 背景生成；视觉接口原生支持公网 HTTP(S) URL 与 Base64。
+- **`gemini`（Google Gemini / Gemini Image 3）**：`gemini-2.5-flash*`、`gemini-3.1-flash-image`、`gemini-embedding-2`；支持 `GEMINI_BASE_URL` 反代及 `1K`/`2K`/`4K` 多比例无损生图（视觉入参需传 Base64 / Data URI 或 `sourceAssetId`）。
+- **`ollama`（本地原生多模态节点）**：默认对接 `OLLAMA_BASE_URL` 上的 `qwen3.5:9b`（支持 `think` 推理开关与多图 Base64），零云端 Token 成本（计量入 `tier: "local"`）。
+- **`solo-peer`（跨箱 SOLO Agent 委托）**：通过 `solo-peer/<model>` 把请求转发至具备 GPU / Apple Silicon 算力的兄弟 SOLO 节点（计量入 `tier: "peer"`）。
+- **`openai` / `bitexing`**：OpenAI 兼容接口与聚合多模态二级通道。

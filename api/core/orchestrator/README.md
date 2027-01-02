@@ -2,9 +2,12 @@
 
 服务名：`orchestrator` | 端口：`8820`
 
-> ⚠️ 本文档描述**目标设计**。当前代码实现与本文档之间存在已知差距，详见同目录 [`AUDIT.md`](./AUDIT.md)。新功能须按本文档实现，存量代码按审计清单分批补齐。
+> ⚠️ 本文档包含**目标架构蓝图**与**已落地实现说明**。调用与集成时请注意以下 **v1.4.10 代码真源差异**（完整方法签名以 [`handlers/introspection.js`](./handlers/introspection.js) 和 [`GUIDE.md`](./GUIDE.md) 为准）：
+> - **已落地的生命周期与运维 RPC**：`workflow.{create,approve,deny,get,list,update,delete,restore,deprecate,build,snapshot,version,categories}`（改版通过 `workflow.update { id, revise: true, ... }` 升版退回 `PENDING_REVIEW`）以及异步运行面 `run.{enqueue,list,get,grant,abort,retry,revive,trace}`、`event.replay`、`control.{pause,resume,status}`、`token.{set,status,clear}`；
+> - **ACTIVE 实际冻结字段**：当前代码强制冻结 7 个执行行为字段（`steps`、`resolvers`、`allowed_triggers`、`event_subscriptions`、`input_schema`、`strict_result`、`require_actor_permit`）；高风险足迹自动走 `approval` 服务多签 + 冷静期（`effective_at`）；
+> - **Condition / Input Schema / Redis 键实际方言**：`step.condition` 必须是 **JsonLogic 对象**（由 `library/jsonlogic.js` `evaluateCondition` 求值，字符串条件会被 fail-closed 跳过）；`input_schema` 为 `checkParams` 扁平规则数组 `[{ name, type, required?, ... }]`（可选，非强制审批门槛）；版本快照实际存储在 `ORCHESTRATOR:WORKFLOW_V:{id}:{n}`，逐步执行轨迹落盘至按日日志文件并经 `orchestrator.run.trace` 查询；非管理员创建配额默认 `10 次/小时`、全局待审上限 `100`；当前 `defaults` 字段尚未在 `create/update` 中落盘（运行期 `$config.*` 回退为 `$input.*`）。
 >
-> 配套阅读：[`docs/planning/VERSION.md`](../../../docs/planning/VERSION.md)（外部 AI 接入 / 受控执行总体设计，v1.1 受信外部 agent 投稿档）
+> 配套阅读：[`AUDIT.md`](./AUDIT.md) · [`GUIDE.md`](./GUIDE.md) · [`docs/planning/VERSION.md`](../../../docs/planning/VERSION.md)
 
 ---
 

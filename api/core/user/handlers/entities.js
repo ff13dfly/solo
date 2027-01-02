@@ -18,9 +18,11 @@ module.exports = {
             "phone": { type: "string", description: "Mobile phone number" },
             "lang": { type: "string", description: "Preferred language (e.g., zh, en)" },
             "status": { type: "enum", options: ["ACTIVE", "DELETED"], description: "Account lifecycle status" },
-            "create": { type: "datetime", description: "Registration timestamp" },
+            "createdAt": { type: "datetime", format: "iso", description: "Registration timestamp (ISO-8601 string)" },
+            "updatedAt": { type: "datetime", format: "iso", description: "Last profile mutation timestamp (ISO-8601 string)" },
             "last": { type: "datetime", format: "iso", description: "Last login/activity timestamp（ISO-8601 字符串 —— logic/user.js 登录路径写的是 new Date().toISOString()，introspection 的 USER_PROFILE_RETURN 也声明为 string）" },
-            "categories": { type: "object", description: "User-specific category assignments" }
+            "categories": { type: "object", description: "User-specific category assignments" },
+            "meta": { type: "object", description: "Extensible user metadata (shallow-merged on update)" }
         }
     },
     "permit": {
@@ -33,12 +35,12 @@ module.exports = {
     "category": {
         description: "Classification and grouping system",
         fields: {
-            "id": { type: "string", description: "Unique Base58 category ID", required: true },
-            "key": { type: "string", description: "System key (e.g., ROLE)", required: true },
+            "key": { type: "string", description: "System key (e.g., POWER)", required: true },
             "type": { type: "enum", options: ["LIST", "TREE"], description: "Structure type", required: true },
             "desc": { type: "string", description: "Human-readable description" },
             "scope": { type: "string", description: "Visibility scope (GLOBAL/LOCAL)" },
-            "items": { type: "array", description: "List of items in the category" }
+            "items": { type: "array", description: "List of items in the category" },
+            "status": { type: "enum", options: ["ACTIVE", "DELETED"], description: "Category lifecycle status" }
         }
     }
 };

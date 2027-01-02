@@ -70,12 +70,12 @@ Router 入口
    │  ⑤ checkAccess(permit, service, method) → 不在 services 白名单即 FORBIDDEN（方法墙）
    │  ⑥ 签发 X-Router-Token，转发 { user, permit(压缩), constraints(含 $owner) }
    ▼
-目标微服务 logic → library/entity.js
-   │  ⑦ 从请求上下文读 $owner 谓词：
-   │     list   → 读 BY_OWNER:{value} 索引（只出本人 id）
-   │     get/update/delete → 校验 entity[field] === value
-   │     create → 盖 owner 戳 + 入 BY_OWNER 索引
-   │     无谓词但实体声明了 ownerScoped → default-deny
+目标微服务 logic → library/entity.js（默认 ownable: true）
+   │  ⑦ 从请求上下文（walContext ← requestContext(req)）读 constraints.$owner（支持单值 value 或多值 values[]）：
+   │     list / multiGet → 自动过滤仅属于本人作用域的行（含二级索引 where 快路径）
+   │     get/update/delete/destroy → 校验记录归属（不匹配返 NOT_FOUND，不泄露存在性；update 禁止篡改归属字段）
+   │     create → 单值自动盖 owner 戳；多值强制校验入参归属字段 ∈ values[]
+   │     无 $owner 上下文（内部/admin/后台循环） → 不加行过滤；畸形/空 $owner → fail-closed 拒绝
 ```
 
 ---
@@ -87,7 +87,7 @@ Router 入口
 - **`set` / `list` / `get`**：定义/列举/查看角色。`ownerField` 给行隔离谓词模板；`scope`(internal/external/both) 是标签。
 - **`assign({uid, role})`**：把角色的 permit **物化(materialize)** 到**内部用户** `user:{uid}.permit`（+ 记 `user.assignedRole`）。
 - **本质（关键）**：role 只是"设 permit 的工具"。**赋角色时**解析一次 → 物化到主体（内部写 user.permit；外部在 `verify` 时烤进 session）；**请求时只读主体自己那份 permit**（Router Scheme F 直读 `user:{uid}.permit`），**不在运行时查 role → user**，**零 Router 改动**。改角色 → 重新 assign/verify 才生效（admin 侧成本，非每请求）。
-- **授权**：`role.set`/`assign` 是高权方法（定义/授予 permit），按 permit 放行(checkAccess)，admin 谨慎授予。
+- **授权**：`user.role.set` 在服务层硬校验 `isAdmin`；`user.role.assign` 支持管理员或持有显式委派权限的非管理员，但服务层硬拦截非管理员分配 `admin`/`operator` 或含 `setting.*`/`admin.*`/`user.permit.*`/`user.bot.*` 的高权角色（防借角色赋权提权）。
 - 外部应用区分:角色可带 app 前缀/`scope`,passport 实体带 `app` 字段(见 §4.1),"不同外部应用的用户"分得开。
 
 > **⚠️ 两个正交的轴,别混（命名已厘清）**：旧的 tier "role" 已**改名 `power`**,把"role"让给 RBAC。
@@ -112,7 +112,7 @@ Router 入口
 |----|------|------|
 | `resolveSessionUser`（`router/handlers/auth.js:19`） | 认任何 session→permit | 复用。**Scheme F 注意**：它热重读 `user:{uid}.permit`；外部 uid 无此记录 → 自然保留铸入的 permit（`if(userStr)` 已兜住）。要热更共享 external permit，可加 `kind:external` 分支去重读那份共享 permit。 |
 | `checkAccess`（`router/index.js:281`） | 按 permit.services 逐方法 enforce | **复用即方法墙**。system.* admin 方法本就 admin-gated（`router/index.js:163-232`），外部非 admin 够不着。 |
-| 令牌转发（`router-auth.js:78-80`） | 已带 `{user, permit, constraints}` | **复用**。owner 谓词搭 `constraints.$owner` 一并转发；`permit` 仍压缩成 `'admin'/'user'`（下游不需要完整方法表）。 |
+| 令牌转发（`router-auth.js`） | 已带 `{user, userName, principalType, permit, context, constraints, meta}` | **复用**。外部会话自动标为 `principalType: 'passport'`（`_tasks` 注入 `_owner` 时同样降权为 `'passport'`），owner 谓词搭 `constraints.$owner`（支持 `value` 或数组 `values[]`）一并转发；`permit` 仍压缩成 `'admin'/'user'`。 |
 | 身份位 | session 仅 `type:'bot'` 等 | 加 `kind:'external'`，供限流/日志/Scheme-F 分支用（小）。 |
 | 限流（`router/handlers/ratelimit.js`） | 默认 `by:'ip'` | 外部要按人限流则加 `by:'user'` 规则 + identity=anchor-id（小）。 |
 
@@ -166,9 +166,9 @@ Router 令牌(constraints.$owner)
 
 ## 7. 关键约定 / 前提（别误以为"改完三文件就万事"）
 
-1. **行隔离是 per-entity opt-in**：每个要隔离的实体在 `entities.js` **声明 owner 字段**（`ownerScoped` + 字段名）。未声明的实体照旧全局。配置，非逻辑。
-2. **只自动覆盖走 entity.js 的 CRUD**：自定义逻辑/直接读写 Redis 的方法绕过咽喉点，要自 scope。→ **外部尽量只暴露标准 CRUD**。
-3. **owner 谓词必须可靠到达**（§5 的 walContext 管子要通且**默认 deny**）。
+1. **行隔离在 Entity Factory 中默认开启（`ownable: true`，opt-out 而非 opt-in）**：任何走 `createEntity` 的实体只要服务入口包了 `walContext.run(requestContext(req), ...)`，收到 `constraints.$owner` 时自动按 `$owner.field`（单值 `value` 或多值 `values[]`）隔离；仅全局公共字典实体才显式传 `ownable: false` 豁免。
+2. **只自动覆盖走 `entity.js` 的 CRUD**：自定义逻辑/直接读写 Redis 的方法绕过咽喉点，必须自行读取 `getConstraints(req).$owner` 过滤（如 `storage`、`fulfillment` 已自建完整对称校验）。
+3. **owner 谓词必须可靠到达且畸形必拒**：服务入口统一传 `requestContext(req)`（别手写 `{ uid }` 字面量！）；内部无 `$owner` 会话正常访问全表，而携带了残缺/空 `values: []` `$owner` 的会话在 `entity.js` 一律 fail-closed 抛错。
 
 ---
 
@@ -176,10 +176,10 @@ Router 令牌(constraints.$owner)
 
 | 风险 | 缓解 |
 |------|------|
-| 外部穿透到内部方法 | 共享 external permit 即白名单 + checkAccess 结构强制；admin 方法 admin-gated |
-| 外部 A/B 互看数据 | entity.js owner scope（读 BY_OWNER / get·update·delete 验 owner）+ default-deny |
-| 写侧越权（写别人的行） | `update/delete` 前校验 owner；`create` 强制盖戳 |
-| 丢上下文（后台任务）裸跑全表 | `ownerScoped` 实体无谓词 → 拒，绝不回退全局 |
+| 外部穿透到内部方法 | 共享 external permit 即白名单 + checkAccess 结构强制；admin 方法 admin-gated；`integrator` Bot 禁止调 `user.principal.resolve` / 他人 `user.profile` |
+| 外部 A/B 互看数据 | `entity.js` 默认 `ownable: true` 行隔离（含二级索引 `where` 前置校验）+ 跨 owner 统一返 `NOT_FOUND` |
+| 写侧越权（写别人的行） | `update/delete/destroy` 前校验 owner 并锁死归属字段防改写；`create` 单值强制盖戳、多值校验 `∈ values` |
+| 畸形 `$owner` 约束绕过 | `$owner` 缺 `field` 或 `value`/`values` 为空时 `entity.js` fail-closed 拒绝，绝不回退全局 |
 | 服务间调用丢用户身份 | 桥铸的是**按人** session；禁止用"共享身份"代替（见 §10 反模式） |
 | salt 泄露 | passport"本地加盐、垂直验证"——每 anchor 独立 salt，半径小（passport.md §2.2） |
 | **反模式（明确不采用）** | Router 出口过滤（全租户数据越界到 Router 再剔 + 写操作拦不住 + 分页乱）—— 不做 |

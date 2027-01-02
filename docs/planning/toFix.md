@@ -8,7 +8,7 @@
 
 ## ✅ 自上轮已闭(对照核实)
 
-- **operator 切换缝(auto↔manual,2026-06-07)** —— 架构评估 1+2:① **auto→human 通知**:orchestrator worker 因缺权限暂停 run(`PAUSED_AWAITING_HUMAN`)时,除发 `EVENT:WORKFLOW:NEEDS_GRANT` 外,还 `notification.send` 到**共享 ops 收件箱**(fail-soft)→ 暂停的 run 从"只能轮询"变推送。② **运行时自动化暂停**:每服务 `{NEXUS,ORCHESTRATOR}:CONTROL:PAUSED` 开关 + `{service}.control.pause/resume/status`(admin)→ 4 个自动化循环(nexus consumer+scheduler、orchestrator worker+matcher)运行时跳过,**手工 RPC 照常** → 不重启即可降级到人工。fulfillment 无循环不适用。**A 尾巴也已收(2026-06-07)**:③ portal **Automation Control** 页(每服务 pause/resume + 一键全暂停 + Sentinel/调度/DLQ/暂停-run 总览,tsc 绿);④ **/health + /readyz** 探针落到全部 13 个服务(共享 `library/health.js`;修了 gateway/user/orchestrator 把探针挂在全局 auth 之后导致被门禁的 bug → 现为公开;e2e `70` 验证 4 个服务公开可探);⑤ **跨服务聚合/全暂停**:administrator `setting.automation.status/pause/resume`(直写共享 Redis 的两个 control flag,无需 relay)。hermetic(control×2 / scheduler-paused / worker-notify / health×4)+ e2e `70`(/health 公开 + 全 13 服务 boot-smoke + per-service control.status)绿。**遗留**:metrics/`/metrics`(Prometheus)未做;administrator 聚合方法在 e2e harness 不路由(预存 harness 局限,非缺陷 —— 生产经 portal 路由,同 `setting.config.*`)。
+- **operator 切换缝(auto↔manual,2026-06-07)** —— 架构评估 1+2:① **auto→human 通知**:orchestrator worker 因缺权限暂停 run(`PAUSED_AWAITING_HUMAN`)时,除发 `EVENT:WORKFLOW:NEEDS_GRANT` 外,还 `notification.send` 到**共享 ops 收件箱**(fail-soft)→ 暂停的 run 从"只能轮询"变推送。② **运行时自动化暂停**:每服务 `{NEXUS,ORCHESTRATOR}:CONTROL:PAUSED` 开关 + `{service}.control.pause/resume/status`(admin)→ 4 个自动化循环(nexus consumer+scheduler、orchestrator worker+matcher)运行时跳过,**手工 RPC 照常** → 不重启即可降级到人工。fulfillment 无循环不适用。**A 尾巴也已收(2026-06-07)**:③ portal **Automation Control** 页(每服务 pause/resume + 一键全暂停 + Sentinel/调度/DLQ/暂停-run 总览,tsc 绿);④ **/health + /readyz** 探针落到全部 13 个服务(共享 `library/health.js`;修了 gateway/user/orchestrator 把探针挂在全局 auth 之后导致被门禁的 bug → 现为公开;e2e `70` 验证 4 个服务公开可探);⑤ **跨服务聚合/全暂停**:administrator `setting.automation.status/pause/resume`(直写共享 Redis 的两个 control flag,无需 relay)。hermetic(control×2 / scheduler-paused / worker-notify / health×4)+ e2e `70`(/health 公开 + 全 13 服务 boot-smoke + per-service control.status)绿。**遗留**:~~metrics/`/metrics`(Prometheus)未做~~（✅ 已于 §6.5 `library/health.js` 落地）;administrator 聚合方法在 e2e harness 不路由(预存 harness 局限,非缺陷 —— 生产经 portal 路由,同 `setting.config.*`)。
 - **nexus §2.2 emit-event 动作闭环(2026-06-07)**:`context.emit` → 真实 `event.emit` → 总线 → 下游 Sentinel/matcher 消费;e2e `69` full-profile 跑通。详见下方 nexus 节。
 - **nexus agent→Sentinel 改名 + `nexus.sentinel.update`(热重配,保 id/历史)+ §1.2 读路径身份**:`data_fetchers` 经 `relay.callAs` 走每个 Sentinel 自己的 bot token、create 期 fetcher⊆permit 预审(**best-effort**:bot 没被授 `user.permit.get` 时跳过、不挡 create;运行时 Router 仍兜底)、`disable` 软吊销 token。→ 旧 #4(disable 空操作)**已修**;旧 #3(契约过头)随改名对齐。**注**:Sentinel bot 应带 infra-permit `user.token.refresh`(续签)+ `user.permit.get`(开启预审)。
 - **storage→OSS**:driver 化(local/aliyun)、内容寻址 key、SHA256 去重、签名/CDN URL(`apps/storage/logic/asset.js`)。→ 旧"Storage 无签名 URL"**已补签名/CDN**;但**对象级授权仍空**(见 二.storage)。
@@ -70,7 +70,7 @@
 - ✅ **scheduler 失败不再杀循环(2026-06-07)**:action 失败单独 catch + 日志,recurring **仍 reschedule 下一次**(cron 语义,瞬时失败不丢);并删掉 `emit_event` 那个过时的"event.emit not yet in Router"吞错(失败现在透传、可见)。`scheduler.js`、hermetic 测试覆盖。
 - **autorun 仅裸文本 `agent.chat`**:无结构化/tool-call 产出契约,即使有 emit-loop 也难可靠解析成动作。`stream.js`。**minor**(未做)
 - ✅ **写侧身份起步(2026-06-07)**:autorun(`agent.chat`)现按 §1.2 走该 Sentinel **自己的 token**(callAs;permit 须含 `agent.chat`),e2e 67 覆盖。**剩**:`emit` 刻意留 `system.nexus`(registry 按 source 鉴权 + `actor=sentinel:{id}` 归属,非退化);`notification.send` 是投递不计。
-- **`schedule.list()` 用 `keys(prefix*)` 全扫键空间**;scheduler/stream 用裸 `Date.now()` 非可注入时钟(`identity.js` 已用注入式 now)。**minor**
+- ~~**`schedule.list()` 用 `keys(prefix*)` 全扫键空间**;scheduler/stream 用裸 `Date.now()` 非可注入时钟~~ ✅ **已修**：`schedule.list()` 改走 `zRange(NEXUS:SCHEDULE) ∪ sMembers(NEXUS:SCHEDULE:IDS)` + `json.mGet`（零 `keys()`），`scheduler.js` 已接入 `library/clock`。
 
 ### identity / 治理
 - ✅ **bot permit 改了不咬活 session 已修(2026-06-10)**:Router Scheme F 热刷在 `user:{uid}` miss 且 uid 为 `system.*` 时补读 `user:bot:{uid}` → bot 的 permit 编辑即时生效于活 session;顺带:**非 ACTIVE 的 bot 即时降为 guest**(暂停立刻咬住,不等 TTL)。`router/handlers/auth.js`;hermetic `auth.test.js` +3 用例。
@@ -90,7 +90,6 @@
 - ✅ **rate limiter 两洞已修(2026-06-10)**:① Redis 出错/不可用不再 fail-open → 退化为**进程内计数器**继续限流;② 限流闸**上提到本地 METHODS 分发之前** → `event.emit`/`system.category.*`/`setting.*` 全部进闸(`system.report` 特判合并删除)。`ratelimit.test.js` +3 用例。
 - ✅ **`_tasks` 白名单清理(2026-06-10)**:删掉已不存在的 `authority`/`log` 条目;gateway/notification 的 `allowFrom:['*']` 收紧为 `['fulfillment']`(代码里唯一的 _tasks 生产者),gateway allowMethods 改为真实的三个 send 方法(原 'push' 是死方法)。运行时仍可经 `setting.task.update` 扩。`tasks.test.js` 重写(6 用例,含 trace meta 透传)。
 - ✅ **checkAccess public 面无 Router 侧白名单 ceiling(服务侧缓解,2026-07-03)**:`access.js:50-55` 本身未动(改动属红线,未授权)。改在服务侧补等效防线:`autocheck/static/public-surface-check.js` 把当前已核实、必要的 public 方法钉成显式白名单(user 8 个登录/OTP/发证前置方法、administrator 2 个 admin 登录、ingress 1 个 webhook 接收(另有 API key 鉴权)、fulfillment 3 个 ping/methods/entities 样板;其余 11 个服务 0 个),CI static 门(`ci.yml` 的 per-service 循环,覆盖全部 core/+apps/+sample,不含 router)逐服务扫描 introspection,出现白名单外的新 `public:true` 方法直接拦停(已实测:注入一个假 public 方法触发 ❌ FAILED)。**实际暴露面现状**(2026-07-03 核实):全队仅 14 个 public 方法(+ router 自己写死的 5 个系统方法,另受 `DISCOVERY_METHODS` 生产环境门控),`storage.asset.get/resolve` 等早前风险点已在 v1.1.8 收窄为 `public:false`。**残留**:Router 侧仍无机制上的上限(access.js 本身没变),这道门槛是"新增即拦"而非"从根上不可能",真要根治仍需 Router 侧改动(需授权)。`ci.yml` 已跑该门;`deploy/precheck.sh` 因既有 apps-only 范围限制未覆盖 core/,不额外处理(与既有设计一致)。
-- **relay refresh 错误分类粗糙**:永久 4xx(如已 revoke 的 bot)被重抛成 generic `REFRESH_FAILED` 并重试;token 刚过期时的瞬时网络错却清掉存储 token 逼手动重注。`relay.js:185-197`。**minor**
 - **relay refresh 错误分类粗糙**:永久 4xx(如已 revoke 的 bot)被重抛成 generic `REFRESH_FAILED` 并重试;token 刚过期时的瞬时网络错却清掉存储 token 逼手动重注。`relay.js:185-197`。**minor**
 
 ### administrator
@@ -131,11 +130,11 @@
 
 ---
 
-## 🛡 四、全队基础硬化(逐服务"minor",但全队统一、挡生产姿态)
+## 🛡 四、全队基础硬化(✅ 已随 §6.5 及后续版本收口，保留作历史审计记录)
 
-- **CORS 全开**:16 个 Express 服务都 `app.use(cors())` 无 origin 白名单。
-- **Redis 明文无密无 TLS**:每个 dev/run 路径(`deploy/dev.sh`)无 `requirepass`/TLS,而 Redis 存着全部 session/permit/bot token/WAL/relay token;无生产硬化脚本。
-- **零可观测面**:无 `/metrics`、无 `/health|/readyz|/livez`,liveness 只有 JSON-RPC `ping`;无延迟/队列深度(notification & nexus DLQ)/错误率指标。
+- ✅ **CORS 全开 → 已收口**:全队含 `router/index.js` 统一接入 `library/cors.js`（`CORS_ORIGINS` env 驱动）。
+- ✅ **Redis 明文无密 → 已收口**:`deploy/redis.prod.conf` + `deploy/scaffold/init.sh` 默认生成 `REDIS_PASSWORD` 并内嵌 `REDIS_URL`。
+- ✅ **可观测面 `/health` + `/readyz` + `/metrics` → 已收口**:共享 `library/health.js`，含 Prometheus 指标与 `notification`/`nexus`/`orchestrator` 业务队列深度 gauge。
 - **CI 覆盖**:`jest.ci.config.js` 跑已验证的 hermetic 子集（header 现标"59 suites"，非"27"）,非 hermetic 套(live-mesh e2e / LLM / process.exit 脚本 / RedisJSON / 已知坏的 validator.test.js)排除。**live-stack E2E job 已建**(`.github/workflows/ci.yml` 的 e2e job,对全栈跑)。原"无 e2e job / 27 suites"已过时。`jest.ci.config.js` 头注。
 
 ---

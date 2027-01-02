@@ -41,7 +41,7 @@
 ```
 new-project/
 ├── .solo-version                Solo bundle 版本标记（形如 `v1.2.3`，内容以你实际下发的版本为准）
-├── .env                         环境变量（REDIS_URL、JWT_SECRET、ROUTER_PUBLIC_KEY...）
+├── .env                         环境变量（REDIS_URL、ROUTER_PUBLIC_KEY、GATEWAY_SECRET_KEY...）
 ├── .keypair                     Router Ed25519 私钥
 ├── package.json                 项目 identity + npm 依赖（私有 apps 用）
 │
@@ -55,7 +55,9 @@ new-project/
 │       ├── service.md           怎么写 Router 能识别的服务
 │       ├── events.md            发/收事件、触发自动化
 │       ├── workflows.md         引擎对齐的 workflow 语法参考
-│       └── workflow-examples/   可跑示例（sync 单步 / 多步+条件 / 事件触发）
+│       ├── workflow-examples/   可跑示例（sync 单步 / 多步+条件 / 事件触发）
+│       ├── fulfillment.md       引擎对齐的 @solo/fulfillment 状态机与二级索引指南
+│       └── fulfillment-examples/ 可跑履约样板（只读车道采集 / 不可逆外部写操作）
 │
 ├── api/
 │   ├── publish/
@@ -76,7 +78,8 @@ new-project/
 │
 ├── client/                     面向终端用户的外部应用
 │   ├── mobile/                 移动端 / PWA 占位（走 bundle，无源码）
-│   ├── plugin/                 插件占位（各插件独立开发发布，不经 run.sh）
+│   ├── extension-kit/          [Solo] Chrome MV3 插件通信套件（升级覆盖）
+│   ├── plugin/                 [Project] 插件业务代码（升级不覆盖）
 │   └── publish/                [Solo] 前端发布物 mobile.v{ver}.tar.gz（run.sh 解压并 serve）
 │
 ├── e2e/                        [Project] 测试 —— init 拷贝，升级不覆盖
@@ -86,6 +89,11 @@ new-project/
 └── deploy/
     ├── run.sh                   [Solo→Project] 启动脚本（设 SOLO_SERVICES_JSON 后跑 bundle）
     ├── precheck.sh              [Solo→Project] autocheck 入口
+    ├── doctor.sh                [Solo→Project] 版本/端口/Redis/OSS 外发/算力连通性体检（支持 --json）
+    ├── wal-rotate.sh            [Solo→Project] WAL 日志按天压缩与冷归档脚本
+    ├── bot-permits.js           [Solo→Project] 系统服务 Bot 最小权限表
+    ├── seed-bots.js             [Solo→Project] 一键播种/同步系统服务 Bot 与 relay token
+    ├── migrate-cursor-index.js  [Solo→Project] 历史实体游标索引幂等迁移脚本
     ├── admin-up.sh              [Solo→Project] admin 快速初始化
     ├── seed-registry.js         [Solo→Project] 启动时把服务注册表写入 Redis（否则方法全 -32601）
     ├── solo-services.json       [Project] Solo 内部 service 列表 + 端口（init.sh 自动扫端口生成）
@@ -115,9 +123,8 @@ bash deploy/scaffold/init.sh <project-name>
 | 扫一个空闲 Redis 端口 | 写入 `.env` |
 | 生成 Router Ed25519 密钥对 | `.keypair` + `ROUTER_PUBLIC_KEY` 写入 `.env` |
 | 生成初始 admin 密码 | `api/seed.json` + 明文写入 `SETUP.md` |
-| 生成随机 `JWT_SECRET` | 写入 `.env` |
 | 复制 `library/` / `autocheck/` / `sample/` | `api/` 下对应目录 |
-| 复制契约文档包 | `docs/`（`README.md` 索引 + `authoring/{modeling,service,events,workflows}.md` + `workflow-examples/`；详见下方「契约文档包」） |
+| 复制契约文档包 | `docs/`（`README.md` 索引 + `authoring/{modeling,service,events,workflows,fulfillment}.md` + 示例；详见下方「契约文档包」） |
 | 复制守门 skill | `.claude/skills/solo-service/`（建/改服务的 Claude Code 技能，收口 `autocheck`；详见下方「契约文档包」） |
 | 复制 `portal/operator` 源码（Vite/React） | `portal/operator/`（团队直接改 UI；`cd portal/operator && npm install`） |
 | 构建 + 复制前端 bundle（operator/system/mobile） | `portal/publish/*.tar.gz` + `client/publish/*.tar.gz`（版本钉 `.solo-version`；详见下方「前端 bundle 分发」） |
@@ -233,16 +240,15 @@ cd "$NEW" && bash deploy/run.sh
 
 ### 覆盖 vs 不覆盖
 
-| 升级时覆盖 | 升级时**不动** |
+| 升级时覆盖（`[Solo]`） | 升级时**不动**（`[Project]`） |
 |---|---|
-| `api/publish/solo.v{ver}.js` | `.env` |
-| `api/library/` | `deploy/solo-services.json` |
-| `api/sample/` | `deploy/services.json` |
-| `api/autocheck/` | `deploy/seed.json` |
-| `.solo-version` | `api/apps/` |
-|  | `.keypair` |
-|  | `portal/operator/`（团队改的运维台 UI） |
-|  | `e2e/`（项目自己的测试 suite） |
+| `api/publish/solo.v{ver}.js` + `.solo-version` | `.env` · `.keypair` · `api/seed.json` |
+| `api/library/` · `api/sample/` · `api/autocheck/` | `deploy/solo-services.json` · `deploy/services.json` · `deploy/seed.json` |
+| `docs/authoring/*` + `.claude/skills/solo-service/` | `api/apps/` |
+| `CLAUDE.md` 与 `docs/README.md` 的 `<!-- solo:begin..end -->` 块 | `CLAUDE.md` 在 `solo:end` 之后的项目自定义段落 |
+| `client/extension-kit/`（及 `client/extension/kit/`） | `client/plugin/` · `client/extension/`（除 `kit/`） |
+| `portal/publish/system.v{ver}.tar.gz` + `client/publish/mobile.v{ver}.tar.gz` | `portal/operator/`（团队改的运维台 UI） · `e2e/` |
+| 9 个未改动的 stock `deploy/*` 脚本（改过的另存 `*.solo-v{ver}.new`） | 已本地定制过的 `deploy/*` 脚本 |
 
 > `solo-services.json` 不动是关键：它是这个项目专属的端口分配，跟其他项目不同。bundle 启动时按这份清单运行——bundle 改版本，清单照旧。
 >
@@ -314,7 +320,7 @@ cd /path/to/<project> && bash deploy/run.sh
 
 端口约定：
 
-- Solo 内部：`init.sh` 扫到的连续空闲段（默认从 8400 起，9 个端口）
+- Solo 内部：`init.sh` 扫到的连续空闲段（默认从 8400 起，12 个端口，对应 `services.solo.json`）
 - 私有 apps：**8900–8999**（与 Solo 段错开，互不撞）
 
 `run.sh` 启动私有 app 时会传 `PORT=<port>` 和 `ROUTER_URL=http://localhost:<router 的实际端口>`，所以你的 app 用 `library/ports.js` 或直接读 `process.env.ROUTER_URL` 都能拿到正确的 router 地址。
@@ -323,13 +329,14 @@ cd /path/to/<project> && bash deploy/run.sh
 
 ## 契约文档包（docs/）
 
-脚手架把"怎么写"所需的全部信息都下发到了项目根的 **`docs/`**，`docs/README.md` 是手册唯一入口。四份指南都与执行引擎**逐字段对齐**，让下游团队或下游仓里的 AI **只凭脚手架交付的信息**就能写出 wire 兼容的产物，无需回读 Solo 源码：
+脚手架把"怎么写"所需的全部信息都下发到了项目根的 **`docs/`**，`docs/README.md` 是手册唯一入口。五份指南都与执行引擎**逐字段对齐**，让下游团队或下游仓里的 AI **只凭脚手架交付的信息**就能写出 wire 兼容的产物，无需回读 Solo 源码：
 
 - **`docs/authoring/modeling.md`** — **动代码前的第一步**：把业务整理成「服务 × 实体」。先对着 core 已有能力扫一遍（多数需求不必新建服务），再用三个是非题判实体边界（能否单独创建/删除/列表）与服务边界（典型用例的跨服务往返次数 / 能否单独摘除）。**autocheck 校验的是 wire 契约、不是设计——划分错了照样全绿**，所以这一步没有门禁兜底，只能靠判据。
 - **`docs/authoring/service.md`** — 在 `api/apps/` 下写一个 Router 能识别/转发的服务：方法命名、introspection 声明 ↔ index 注册、library factory、权限与数据约束。
 - **`docs/authoring/events.md`** — 服务级事件与自动化：`_event`（事实扇出）/ `_tasks`（副作用派发）/ 四种触发源 / 重投幂等。
 - **`docs/authoring/workflows.md`** — orchestrator workflow 的**声明式 JSON** 语法（逐字段对齐 runner）：按顺序经 Router 调一串 `{service}.{entity}.{action}`，步骤间用 `$input/$config/$step/$context` 变量传值、用 JsonLogic 条件分支；含 step 结构、resolver、input_schema、触发与事件订阅、`create → PENDING_REVIEW → approve → ACTIVE` 生命周期，以及 5 个最常见的坑。
-- **`docs/authoring/workflow-examples/`** — 三个可跑 workflow 示例（只用脚手架自带的 `sample` + 核心 `notification`，起栈即可试）：sync 单步、多步链路 + 条件、事件触发。
+- **`docs/authoring/workflow-examples/`** — 三个可跑 workflow 示例（只用默认核心服务 `storage` + `notification`，起栈即可试）：sync 单步、多步链路 + 条件、事件触发。
+- **`docs/authoring/fulfillment.md` + `fulfillment-examples/`** — `@solo/fulfillment`（Protocol v1.8 + 二级索引）长周期/异步回调/物理车道/不可逆写操作业务履约状态机指南与两份标准样板。
 
 > **为什么要单独下发**：方法"词汇"（有哪些方法、参数、返回）运行时就能查到——Router 内省后把 capability 目录写进 Redis（`system:capability:list` 全量目录 + `AGENT:CAPABILITY_SNAPSHOT:ZH|EN` 给 AI 的语义快照）。但拼成合法请求 / workflow 的"语法"只在 Solo 源码/协议里。这份契约以前散落在 `api/` 与 `workflows/` 两处，现在**统一收进 `docs/`**，一个入口讲清形态 / 服务 / 事件 / 工作流四件事。
 >

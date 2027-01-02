@@ -102,6 +102,7 @@ const methods = [
             { name: 'idempotent', type: 'boolean', required: false, description: 'When true, deduplicates by (profileId, sourceId) within caller $owner scope and returns the existing instance with deduplicated:true' }
         ],
         description: 'Create a new fulfillment instance for an order (set idempotent:true to deduplicate by (profileId, sourceId))',
+        returns: ['id', 'sourceId', 'profileId', 'state', 'createdAt'],
         returns_schema: INSTANCE_BASE,   // fresh DRAFT instance (or deduplicated replay); no _tasks
         ai: true
     },
@@ -111,6 +112,7 @@ const methods = [
             { name: 'id', type: 'string', required: true, maxLength: 64, pattern: 'id', description: 'Instance ID' }
         ],
         description: 'Get fulfillment instance details and state history',
+        returns: ['id', 'sourceId', 'profileId', 'state', 'meta', 'history'],
         returns_schema: INSTANCE_BASE,   // stored instance; no _tasks
         ai: true,
         public: false   // narrowed: business-instance reads require a session
@@ -130,6 +132,7 @@ const methods = [
             { name: 'offset',             type: 'number',  required: false, description: 'Page offset' }
         ],
         description: 'List fulfillment instances (supports secondary index filters, activeOnly, and lightweight projection)',
+        returns: ['items', 'total'],
         returns_schema: LIST_RETURN,     // { items: instance[], total } — items always [] on empty
         ai: true,
         public: false   // narrowed: business-instance reads require a session
@@ -343,13 +346,18 @@ const methods = [
             { name: 'id', type: 'string', required: true, maxLength: 64, pattern: 'id', description: 'Profile ID' }
         ],
         description: 'Get a fulfillment profile',
+        returns: ['id', 'name', 'status', 'transitions'],
         returns_schema: PROFILE_RETURN,   // stored entity record (NOT_FOUND throws, never returns null)
         ai: true
     },
     {
         name: 'fulfillment.profile.list',
-        params: [],
-        description: 'List all fulfillment profiles',
+        params: [
+            { name: 'limit',  type: 'number', required: false, description: 'Page size (default 50)' },
+            { name: 'offset', type: 'number', required: false, description: 'Page offset' }
+        ],
+        description: 'List fulfillment profiles (bounded set in typical deployments; paginated via limit/offset)',
+        returns: ['items', 'total'],
         returns_schema: LIST_RETURN,      // entity.list() → { items, total }
         ai: true
     },
@@ -485,7 +493,7 @@ const methods = [
             { name: 'barrierKey',    type: 'string', required: true,  maxLength: 128, description: 'Unique batch barrier identifier (e.g. erp-daily:2026-11-12)' },
             { name: 'expectedCount', type: 'number', required: true,  description: 'Number of child tasks expected to check in before the barrier settles' },
             { name: 'ttlMs',         type: 'number', required: false, description: 'Deadline in ms before barrier.reap settles the barrier as EXPIRED (default 2h)' },
-            { name: 'onSettled',     type: 'object', required: false, description: 'Declarative target fired once when all items check in or TTL expires ({ target: "fulfillment"|"peer"|"local", instanceId?, event?, endpoint?, method?, callbackToken? })' },
+            { name: 'onSettled',     type: 'object', required: false, description: 'Declarative target fired once when all items check in or TTL expires ({ target: "fulfillment"|"peer"|"local", instanceId?, event?, failedEvent?, timeoutEvent?, endpoint?, method?, callbackToken? })' },
             { name: 'meta',          type: 'object', required: false, description: 'Optional metadata carried into the settled callback' }
         ],
         description: 'Register (or idempotently fetch) a fan-in batch barrier that settles once N child tasks reach terminal state',
@@ -541,6 +549,7 @@ const methods = [
             { name: 'barrierKey', type: 'string', required: true, maxLength: 128, description: 'Batch barrier key' }
         ],
         description: 'Inspect current progress and child outcomes of a batch barrier',
+        returns: ['barrierKey', 'status', 'expectedCount', 'completedCount', 'items'],
         returns_schema: [
             { name: 'barrierKey',     type: 'string',  required: true },
             { name: 'status',         type: 'string',  required: true },
@@ -576,7 +585,7 @@ const methods = [
     },
 
     // --- System Methods ---
-    { name: 'ping',     params: [], description: 'Health check',                ai: true,  public: true },
+    { name: 'ping',     params: [], returns: ['status', 'service', 'version', 'uptime'], description: 'Health check', ai: true, public: true },
     { name: 'methods',  params: [], description: 'Get service surface area',    ai: false, public: true },
     { name: 'entities', params: [], description: 'Get entity schema definitions', ai: false, public: true },
 
@@ -584,7 +593,7 @@ const methods = [
     // set/clear are wrapped in index.js to return a fixed { ok: true }. status proxies
     // relay.status(): hasToken is the only key on BOTH branches ({ hasToken: false } vs the
     // full descriptor); the rest exist only when hasToken === true → typed but not required.
-    { name: 'fulfillment.token.set',    params: [{ name: 'token', type: 'string', required: true }, { name: 'expiresAt', type: 'number', required: false }, { name: 'sub', type: 'string', required: false }], returns_schema: [{ name: 'ok', type: 'boolean', required: true }], description: 'Set relay bot token (admin)', ai: false },
+    { name: 'fulfillment.token.set',    params: [{ name: 'token', type: 'string', required: true, maxLength: 512 }, { name: 'expiresAt', type: 'number', required: true }, { name: 'sub', type: 'string', required: false, maxLength: 64 }], returns_schema: [{ name: 'ok', type: 'boolean', required: true }], description: 'Set relay bot token (admin)', ai: false },
     { name: 'fulfillment.token.status', params: [], returns_schema: [
         { name: 'hasToken',      type: 'boolean', required: true },
         { name: 'sub',           type: 'string' },

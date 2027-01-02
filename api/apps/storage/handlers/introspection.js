@@ -27,11 +27,14 @@
  *    early if sharp missing or mode!='pregenerate', so on any RETURNING path all 5 present).
  */
 
-// Stored asset metadata shape, reused by get. Only id+sha256 are guaranteed on a raw
-// stored record (legacy rows can be thinner); the rest are typed-but-not-required.
+// Stored asset metadata shape, reused by get. Only `id` is guaranteed non-null across EVERY
+// stored record (`external` placeholder assets have `sha256: null` and `kind: 'external'`).
 const ASSET_META = [
-    { name: 'id',             type: 'string', required: true },
-    { name: 'sha256',         type: 'string', required: true },
+    { name: 'id',             type: 'string',  required: true },
+    { name: 'sha256',         type: 'string' },   // null on kind === 'external' placeholders
+    { name: 'kind',           type: 'string' },   // 'external' on placeholder rows
+    { name: 'externalUrl',    type: 'string' },   // external URL on placeholder rows
+    { name: 'sizeVerified',   type: 'boolean' },  // false on placeholder rows
     { name: 'originalName',   type: 'string' },
     { name: 'mimeType',       type: 'string' },
     { name: 'size',           type: 'number' },
@@ -97,7 +100,7 @@ module.exports = [
             { name: 'mimeType', type: 'string', maxLength: 64, desc: 'MIME type' },
             { name: 'visibility', type: 'string', maxLength: 16, desc: 'public | internal | private (default: internal)' },
             { name: 'ttlSec', type: 'number', desc: 'Optional time-to-live in seconds (max 31536000) for temporary assets' },
-            { name: 'delegateDelete', type: 'string', maxLength: 64, pattern: 'id', desc: 'Optional principal UID permitted to delete this asset on behalf of owner' },
+            { name: 'delegateDelete', type: 'string', maxLength: 64, desc: 'Optional principal UID (user or system.* bot) permitted to delete this asset on behalf of owner' },
             { name: 'onBehalfOf', type: 'string', maxLength: 64, desc: 'Admin / system.* bot only: assign asset ownership to the originating caller UID' }
         ],
         returns: ['id', 'sha256', 'size', 'url'],
@@ -115,7 +118,7 @@ module.exports = [
             { name: 'mimeType', type: 'string', maxLength: 64, desc: 'MIME type (bound into the PUT signature)' },
             { name: 'visibility', type: 'string', maxLength: 16, desc: 'public | internal | private (default: internal)' },
             { name: 'ttlSec', type: 'number', desc: 'Optional time-to-live in seconds for temporary assets' },
-            { name: 'delegateDelete', type: 'string', maxLength: 64, pattern: 'id', desc: 'Optional principal UID permitted to delete this asset' },
+            { name: 'delegateDelete', type: 'string', maxLength: 64, desc: 'Optional principal UID (user or system.* bot) permitted to delete this asset' },
             { name: 'onBehalfOf', type: 'string', maxLength: 64, desc: 'Admin / system.* bot only: assign asset ownership to the originating caller UID' }
         ],
         returns: ['ticket', 'alreadyExists', 'key', 'contentType', 'expiresAt'],
@@ -177,7 +180,7 @@ module.exports = [
         returns_schema: [
             { name: 'url', type: 'string', required: true }
         ],
-        description: 'Resolve asset ID (optionally a thumbnail size) to a public object-store URL',
+        description: 'Resolve asset ID (optionally a thumbnail size) to an accessible object-store URL (unsigned for public assets in public mode; time-bounded signed URL for internal/private assets or private mode)',
         ai: false,
         // narrowed: anon RPC no longer reaches this. The anonymous public path is /file/:id
         // (302 → CDN for visibility:public); RPC resolve is a session-only convenience.
@@ -259,13 +262,14 @@ module.exports = [
             { name: 'total',     type: 'number', required: true },
             { name: 'errors',    type: 'array',  required: true }   // [{ id, size, error }]
         ],
-        description: 'Rebuild thumbnails for all image assets',
+        description: 'Rebuild thumbnails for a single image asset (when `id` is provided) or all image assets',
         ai: false,
         public: false
     },
     {
         name: 'ping',
         params: [],
+        returns: ['status', 'version', 'uptime'],
         description: 'Check service health',
         ai: false
     },

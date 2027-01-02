@@ -540,11 +540,11 @@ for (const [srcRel, dstRel] of SCAFFOLD_MIRROR_PAIRS) {
             return out;
         };
         const foundVars = new Map();
-        const ENV_ACCESS_RE = /process\.env(?:\.([A-Z][A-Z0-9_]*)|\[\s*['"]([A-Z][A-Z0-9_]*)['"]\s*\])/g;
+        const ENV_ACCESS_RE = /(?:process\.env(?:\.([A-Z][A-Z0-9_]*)|\[\s*['"]([A-Z][A-Z0-9_]*)['"]\s*\])|\bintFromEnv\(\s*['"]([A-Z][A-Z0-9_]*)['"])/g;
         const scanFile = (absPath) => {
             const code = stripJsCommentsLexical(fs.readFileSync(absPath, 'utf8'));
             for (const m of code.matchAll(ENV_ACCESS_RE)) {
-                const varName = m[1] || m[2];
+                const varName = m[1] || m[2] || m[3];
                 if (varName && !foundVars.has(varName)) {
                     foundVars.set(varName, path.relative(ROOT, absPath));
                 }
@@ -555,15 +555,19 @@ for (const [srcRel, dstRel] of SCAFFOLD_MIRROR_PAIRS) {
             for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
                 if (['node_modules', 'publish', 'dist', 'tests', 'collection', 'market'].includes(ent.name)) continue;
                 const full = path.join(dir, ent.name);
-                if (ent.isDirectory()) walkProd(full);
+                if (ent.isDirectory()) walk(full);
                 else if (ent.name.endsWith('.js') && !ent.name.endsWith('.test.js')) scanFile(full);
             }
+            function walk(d) { walkProd(d); }
         };
         for (const sub of ['router', 'library', 'core', 'apps']) {
             walkProd(path.join(ROOT, 'api', sub));
         }
         if (fs.existsSync(path.join(ROOT, 'api/monolith-entry.js'))) {
             scanFile(path.join(ROOT, 'api/monolith-entry.js'));
+        }
+        if (fs.existsSync(path.join(ROOT, 'deploy/gen-entry.js'))) {
+            scanFile(path.join(ROOT, 'deploy/gen-entry.js'));
         }
         for (const [varName, where] of foundVars) {
             if (!documentedVars.has(varName)) {

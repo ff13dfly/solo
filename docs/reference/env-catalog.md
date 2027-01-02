@@ -1,7 +1,7 @@
 # SOLO Environment Variable Catalog
 
-> Machine-verified against `api/{router,library,core,apps,monolith-entry.js}` by `deploy/check-doc-drift.js`.
-> Every `process.env.<NAME>` read by production framework code MUST appear here so security/runtime gates are never undocumented.
+> Machine-verified against `api/{router,library,core,apps,monolith-entry.js}` and `deploy/gen-entry.js` by `deploy/check-doc-drift.js`.
+> Every `process.env.<NAME>` and `intFromEnv('<NAME>', ...)` read by production framework code MUST appear here so security/runtime gates are never undocumented.
 
 ## 1. Global Runtime, Network, Outbound Security & WAL (`router` / `library` / all services)
 
@@ -17,24 +17,36 @@
 | `ENABLE_STATIC_ASSETS` | `router` |
 | `EVENT_DEDUP_TTL_SEC` | `core/orchestrator, router` |
 | `EVENT_MAX_DEPTH` | `router` |
+| `EVENT_MAXLEN` | `router` |
 | `EVENT_MAXLEN_OVERRIDES` | `router` |
 | `LOG_DIR` | `core/ingress, core/orchestrator, library` |
+| `MAX_ARRAY_LENGTH` | `router` |
+| `MAX_STRING_LENGTH` | `router` |
 | `NODE_ENV` | `apps/storage, core/agent` |
 | `PARAM_VALIDATION` | `router` |
 | `PORT` | `library` |
 | `RATE_LIMIT_DISABLED` | `router` |
+| `REDISEARCH_MAXPREFIXEXPANSIONS` | `library` |
 | `REDIS_URL` | `apps/approval, apps/fulfillment, apps/planner, apps/storage, core/administrator, core/agent, core/gateway, core/ingress, core/mcp, core/nexus, core/notification, core/orchestrator, core/user, router` |
 | `ROUTER_FORWARD_TIMEOUT_MS` | `router` |
 | `ROUTER_PUBLIC_KEY` | `apps/approval, apps/fulfillment, apps/planner, apps/storage, core/administrator, core/agent, core/gateway, core/ingress, core/mcp, core/nexus, core/notification, core/orchestrator, core/user` |
 | `ROUTER_TOKEN_MAX_AGE_MS` | `library` |
 | `ROUTER_URL` | `apps/approval, apps/fulfillment, apps/planner, core/administrator, core/agent, core/gateway, core/ingress, core/mcp, core/nexus, core/notification, core/orchestrator, core/user, library` |
 | `SERVICE_NAME` | `apps/approval, apps/fulfillment, apps/planner, apps/storage, core/administrator, core/agent, core/gateway, core/ingress, core/mcp, core/nexus, core/notification, core/orchestrator, core/user` |
+| `SESSION_RENEW_CHECK_COOLDOWN_MS` | `router` |
+| `SESSION_RENEW_MAX_CACHE_ENTRIES` | `router` |
 | `SOLO_KEYPAIR_PATH` | `router` |
 | `SOLO_OUTBOUND_TRUSTED_HTTPS_HOSTS` | `library` |
 | `SOLO_OUTBOUND_TRUSTED_PEERS` | `library` |
 | `SOLO_PASSWORD_PATH` | `router` |
 | `SOLO_PEER_URL` | `apps/fulfillment, library` |
 | `SOLO_SERVICE` | `monolith-entry.js` |
+| `SOLO_SERVICES_JSON` | `deploy/gen-entry.js` |
+| `SOLO_START_ALL` | `deploy/gen-entry.js` |
+| `TASK_MAX_ATTEMPTS` | `router` |
+| `TASK_MAX_TIMEOUT_MS` | `router` |
+| `TASK_RETRY_BASE_MS` | `router` |
+| `TASK_TIMEOUT_MS` | `router` |
 | `TRUST_PROXY` | `router` |
 | `UPLOAD_DIR` | `apps/storage, router` |
 | `WAL_ARCHIVER` | `library` |
@@ -45,6 +57,7 @@
 | `WAL_DISK_WARN_PCT` | `library` |
 | `WAL_STREAM` | `library` |
 | `WAL_STREAM_KEEP` | `library` |
+| `WAL_STREAM_MAXLEN` | `library` |
 
 ## 2. AI Provider & Cross-Box Peer Inference (`core/agent`)
 
@@ -103,6 +116,8 @@
 | `GATEWAY_ALLOW_INSECURE_IMAP` | `core/gateway` |
 | `GATEWAY_ALLOW_LOCAL_ATTACHMENTS` | `core/gateway` |
 | `GATEWAY_ALLOW_LOCAL_IMAP` | `core/gateway` |
+| `GATEWAY_ATTACH_MAX_BYTES` | `core/gateway` |
+| `GATEWAY_ATTACH_MAX_COUNT` | `core/gateway` |
 | `GATEWAY_SECRET_KEY` | `core/gateway` |
 | `GATEWAY_STRICT_VARIABLES` | `core/gateway` |
 | `INGRESS_MAX_FEDERATION_HOPS` | `core/ingress` |
@@ -134,6 +149,7 @@
 | `NEXUS_CONSUMER_NAME` | `core/nexus` |
 | `NEXUS_DLQ_MAXLEN` | `core/nexus` |
 | `NEXUS_EMIT_GUARD_TTL_SEC` | `core/nexus` |
+| `NEXUS_FETCHER_TIMEOUT_MS` | `core/nexus` |
 | `NEXUS_MAX_DELIVERIES` | `core/nexus` |
 | `NEXUS_RETRY_BASE_MS` | `core/nexus` |
 | `NEXUS_RETRY_MAX_MS` | `core/nexus` |
@@ -153,12 +169,21 @@
 | `RUN_MAX_REVIVES` | `core/orchestrator` |
 | `RUN_STALL_MS` | `core/orchestrator` |
 | `RUN_STALL_SCAN_MS` | `core/orchestrator` |
+| `WORKFLOW_PENDING_CAP` | `core/orchestrator` |
+| `WORKFLOW_SUBMIT_MAX_PER_HOUR` | `core/orchestrator` |
+| `WORKFLOW_SUBMIT_WINDOW_SEC` | `core/orchestrator` |
 
 ## 5. Accounts, Admin & Governance (`core/user` / `core/administrator` / `apps/approval`)
 
 | Variable | Read By |
 | :--- | :--- |
+| `APPROVAL_COOLING_MS_HIGH` | `core/orchestrator` |
+| `APPROVAL_GATE_EXPIRY_SEC` | `apps/approval, core/orchestrator` |
+| `APPROVAL_GATE_REQUIRED_SIGNERS` | `apps/approval` |
+| `APPROVAL_REQUIRED_SIGNERS_HIGH` | `core/orchestrator` |
+| `DEFAULT_ITERATIONS` | `core/user` |
 | `DEFAULT_LANG` | `core/user` |
+| `PAGE_SIZE` | `core/user` |
 | `PASSPORT_DEFAULT_BOT` | `core/user` |
 | `PASSPORT_DEFAULT_BOT_BYAPP` | `core/user` |
 | `PASSPORT_DEFAULT_ROLE` | `core/user` |
@@ -170,13 +195,18 @@
 | `PASSPORT_OTP_REQUEST_WINDOW_SEC` | `core/user` |
 | `PASSPORT_OTP_SMS_TEMPLATE_ID` | `core/user` |
 | `PASSPORT_OWNER_FIELD` | `core/user` |
+| `SIGN_RATE_LIMIT` | `core/user` |
+| `SIGN_RATE_WINDOW_SEC` | `core/user` |
 
 ## 6. Fulfillment Engine & CAS Storage / Local-OSS (`apps/fulfillment` / `apps/storage` / `apps/planner`)
 
 | Variable | Read By |
 | :--- | :--- |
+| `ASSET_ID_LENGTH` | `apps/storage, library` |
 | `ASSETS_PUBLIC_PATH` | `apps/storage` |
+| `FULFILLMENT_DELAY_TICK_MS` | `apps/fulfillment` |
 | `FULFILLMENT_ID_PREFIX` | `apps/fulfillment` |
+| `FULFILLMENT_REAP_INTERVAL_MS` | `apps/fulfillment` |
 | `LOCAL_OSS_BUCKET` | `apps/storage` |
 | `LOCAL_OSS_IN_PROCESS` | `apps/storage` |
 | `LOCAL_OSS_MAX_IMAGE_DIM` | `apps/storage` |

@@ -27,8 +27,8 @@ ingress   core 服务,端口 8070 —— 中央控制面,格式无关(只认统�
    ① 从透传的 Authorization 头取 API key → 识别来源 + 查 enabled(启停)
    ② 去重:按 (source, request_id) 幂等(§5)
    ③ 基本结构校验:合法 JSON + 信封必填字段(§9,不碰领域含义)
-   ④ 【按日审计】append logs/ingress/{年}/{日}.jsonl(每个出口一条:accepted/duplicate/unauthorized/disabled/invalid)
-   ⑤ relay.call('event.emit', { stream:EVENT:WEBHOOK:{源}, actor:"webhook:{源}", payload:{request_id,data} })
+   ④ 【按日审计】append logs/ingress/{YYYY}/{YYYY-MM-DD}.jsonl(每个出口一条:accepted/duplicate/unauthorized/disabled/invalid/held/loop_detected)
+   ⑤ relay.call('event.emit', { stream:EVENT:WEBHOOK:{源}, actor:"webhook:{源}", payload:{request_id,data,meta?} })
    ▼
 事件总线 → 消费微服务   订阅 EVENT:WEBHOOK:{源},自己分类/路由(smart endpoint)
 ```
@@ -200,17 +200,19 @@ api/core/ingress/
 ├── index.js                  # express:/auth/* 握手 + /jsonrpc(管理 admin + 入站 public)
 ├── config.js                 # serviceName/port(8070)/redis 键/默认 dedupTtl
 ├── handlers/
-│   ├── auth.js               # Router 握手 + /jsonrpc auth 中间件(照 sample)
+│   ├── auth.js               # Router 握手 + /jsonrpc auth 中间件
 │   ├── bootstrap.js          # initializeRedis
-│   ├── introspection.js      # ingress.ingest(public) + ingress.source.*(admin) 声明(★ 与 index.js 注册同步)
+│   ├── introspection.js      # ingress.ingest(public) + ingress.source/review/log/token(admin) 声明
 │   ├── entities.js           # source 实体 schema(keyHash 标 sensitive)
+│   ├── events.js             # EVENT:WEBHOOK:{source} 发出声明
 │   └── jsonrpc.js
 └── logic/
     ├── index.js              # 组装
     ├── source.js             # source CRUD(Entity Factory)+ keyHash + INGRESS:KEYHASH 映射 + 名唯一
     ├── dedup.js              # SET NX 去重
-    ├── audit.js              # 按日 jsonl 投递日志(logs/ingress/{年}/{日})
-    └── ingest.js             # ingest 处理:取头 key → enabled → 校验 → 去重 → 审计 → emit
+    ├── review.js             # dataSchema/防提示注入拦截复核队列(INGRESS:REVIEW)
+    ├── audit.js              # 按日 jsonl 投递日志(logs/ingress/{YYYY}/{YYYY-MM-DD}.jsonl)
+    └── ingest.js             # ingest 处理:取头 key → enabled → 结构/防注入/schema 校验 → 去重 → 审计 → emit
 ```
 
 ### HTTP 面（全部经 Router，无独立外部入站口）
@@ -231,7 +233,7 @@ app.post('/jsonrpc', authMiddleware)   // 两类方法:
 
 > **方法清单与参数以 introspection 为准** —— 调 `system.introspect` 或读本服务 `handlers/introspection.js`（声明↔注册由 `deploy/check-doc-drift.js` CI 守护）。
 
-两类入口：**public** `ingress.ingest`（listener 经 Router 入站投递，key 在透传头里）+ **admin** `ingress.source.*` / `ingress.log.recent`（源 CRUD、启停、apiKey 轮换、合成 `{request_id, data}` 触发自测、读投递审计日志）。命名遵守 `{service}.{entity}.{action}`（CLAUDE.md §5）。
+两类入口：**public** `ingress.ingest`（listener 经 Router 入站投递，key 在透传头里）+ **admin** `ingress.source.*` / `ingress.review.{list,approve,discard}` / `ingress.log.recent` / `ingress.token.{set,status,clear}`（源 CRUD、启停、apiKey 轮换、合成 `{request_id, data}` 触发自测、复核队列审批/丢弃、读投递审计日志、relay bot token 管理）。命名遵守 `{service}.{entity}.{action}`（CLAUDE.md §5）。
 
 ---
 
@@ -296,29 +298,26 @@ app.post('/jsonrpc', authMiddleware)   // 两类方法:
 ```
 ✅ ① core/ingress 服务代码(index.js + handlers/ + logic/)
 ✅ ② deploy/services.json  { "name":"ingress", "path":"core/ingress/index.js", "port":8070 }
-✅ ③ CLAUDE.md §2 真实服务清单表  已增 ingress 行(13 服务)
+✅ ③ CLAUDE.md §2 真实服务清单表  已纳入(当前全栈 14 服务)
 ```
 
-- `deploy/check-doc-drift.js`（CI）：已通过（13 服务，双向一致）。
+- `deploy/check-doc-drift.js`（CI）：已通过（全栈 14 服务，双向一致）。
 - `deploy/build.sh` / `gen-entry.js`：已验证 esbuild bundle 成功（ingress 进 solo.js）。
 
 ---
 
 ## 14. 实施进度
 
-服务代码、Portal 页、Router 事件注册（`system.ingress` + `checkRegistry` 前缀通配）、bundle 均已落地；逻辑层 smoke（create/auth/emit/dedup/disable/rotate）已过。**剩下的是部署期运维 + 全栈端到端，尚未跑**：
+服务代码、Portal 页、Router 事件注册（`system.ingress` + `checkRegistry` 前缀通配）、`deploy/seed-bots.js` 自动播发 `system.ingress` bot token、bundle 及端到端校验均已落地：
 
-- ⬜ **注册到 Router**：Portal → Service Management 加 `http://localhost:8070`（首次）。
-- ⬜ **起 `system.ingress` bot**：Portal → Bot Accounts 建 `system.ingress` → 注入 token（自动调 `ingress.token.set`），relay 才能经 Router 调 `event.emit`。
-- ⬜ **全栈端到端**：`dev.sh` → 建源 → `mock.sh` → 看事件落流（步骤见下）。
-
-**端到端验证（待全栈跑）**：
-```
-bash deploy/dev.sh                          # 起全栈(含 ingress)
-# Portal → Ingress 创建源,拿一次性 API key(或 RPC ingress.source.create)
-INGRESS_API_KEY=ingk_xxx bash deploy/mock.sh # 起 mock listener
-curl -X POST localhost:8091/hook -d '{"hello":"world"}'   # 模拟外部 webhook
-redis-cli -p 6699 XREVRANGE EVENT:WEBHOOK:MOCK + - COUNT 1 # 看事件落流
+- ✅ **注册到 Router & 播发 `system.ingress` bot**：`deploy/dev.sh` / `node deploy/seed-bots.js` 自动完成注册与 `ingress.token.set` 注入（权限表由 `deploy/bot-permits.js` 统管）。
+- ✅ **端到端快速验证**（注意：全栈运行时 `8091` 为 `mcp` 默认端口，本地起 `mock.sh` 请指定空闲 `MOCK_PORT`）：
+```bash
+bash deploy/dev.sh                                          # 起全栈(含 ingress + seed-bots)
+# Portal → Ingress 创建源，拿一次性 API key（或 RPC ingress.source.create）
+MOCK_PORT=18091 INGRESS_API_KEY=ingk_xxx bash deploy/mock.sh
+curl -X POST localhost:18091/hook -H 'Content-Type: application/json' -d '{"hello":"world"}'
+redis-cli -p 6699 XREVRANGE EVENT:WEBHOOK:MOCK + - COUNT 1  # 看事件落流
 ```
 
 ---

@@ -214,19 +214,15 @@ const rpc = createRpc({ getEndpoint: eps.get, getToken: session.getToken, setTok
 async function deliverCapture(payload) {
   const sourceId = (await rpc.sha256(`dom:${payload.url}:${payload.capturedAt.slice(0, 10)}`)).slice(0, 32);
 
-  // 幂等探测：create **不按 sourceId 去重**（每次都会生成新实例）。at-least-once 队列
-  // 必然重投，所以先查再建。sourceId 过滤是 instance.list 的声明参数。
-  const existing = await rpc.attempt('fulfillment.instance.list', { sourceId });
-  let inst = existing.items[0];
-
-  if (!inst) {
-    inst = await rpc.attempt('fulfillment.instance.create', {
-      profileId: 'dom-ai-extractor',
-      sourceId,
-      meta: { url: payload.url, title: payload.title, text: payload.text,
-              embedded: payload.embedded, capturedAt: payload.capturedAt },
-    });
-  }
+  // 幂等建单：create 原生支持 idempotent: true，按 ($owner, profileId, sourceId) 原子去重；
+  // at-least-once 队列重投命中已有实例时直接返回既有单据并附带 deduplicated: true。
+  const inst = await rpc.attempt('fulfillment.instance.create', {
+    profileId: 'dom-ai-extractor',
+    sourceId,
+    idempotent: true,
+    meta: { url: payload.url, title: payload.title, text: payload.text,
+            embedded: payload.embedded, capturedAt: payload.capturedAt },
+  });
   // 只在还没推进过时才推进（重投时实例可能已在 PARSING/COMPLETED）
   if (inst.state === 'DRAFT') {
     await rpc.attempt('fulfillment.instance.transition', { id: inst.id, event: 'START_PARSE' });
@@ -317,7 +313,7 @@ AI 提取的价值在覆盖未知页型，但它的正确性自己保证不了�
 | workflow 激活后首个实例没被处理 | matcher 建消费组从 `$` 起读——事件发早了。等 ~8s 再发，或对该实例手工重发 `START_PARSE` 前先 `override` 回 DRAFT。 |
 | `INVALID_PARAMS: parameter 'text' length exceeds maximum limit of 4000` | 端侧蒸馏没做（§4①），把整页塞进去了。 |
 | RPC `-32007 (RETRY_LATER)` | 上游 LLM 限流/超时。orchestrator 对瞬时错误自动退避重试（上限 5 次后进死信），无需手动干预。 |
-| 同一页面出现多个实例 | send 里没做 `instance.list(sourceId)` 幂等探测（§4②）——`instance.create` 不按 sourceId 去重。 |
+| 同一页面出现多个实例 | 调用 `fulfillment.instance.create` 时漏传 `idempotent: true`（或每次生成的 `sourceId` 不稳定，见 §4②）。 |
 | run 列表里一堆「全 skip 的 DONE」 | 预期行为（§3.2 空转 run），不是故障。 |
 | Service Worker 休眠后不发 | `manifest.json` 要有 `"alarms"` 权限；`onStartup` 里挂 `queue.drain()`。 |
 | 长驻采集循环隔天开始安静失败 | bot session token 24h TTL——token 刷新必须放在循环体内每轮做，不能只在循环外做一次。 |

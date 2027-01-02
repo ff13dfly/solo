@@ -38,7 +38,7 @@ const methods = [
         name: 'nexus.sentinel.create',
         params: [
             { name: 'name',               type: 'string', required: true, maxLength: 128 },
-            { name: 'authorityRole',      type: 'string', maxLength: 64 },
+            { name: 'authorityRole',      type: 'string', required: true, maxLength: 71 },
             { name: 'eventSubscriptions', type: 'array',  optional: true },
             { name: 'reachability',       type: 'string', optional: true, maxLength: 64 },
             { name: 'description',        type: 'string', optional: true, maxLength: 4000 },
@@ -57,7 +57,7 @@ const methods = [
             { name: 'status',        type: 'string', required: true },
             { name: 'warning',       type: 'string' },
         ],
-        description: 'Create a Sentinel (descriptive authorityRole links to a bot account; bot token is provisioned separately via user.bot.*). Optional declarative context enables context assembly (context.md).',
+        description: 'Create a Sentinel (authorityRole = system.* bot uid for per-Sentinel least-privilege identity via nexus.sentinel.token.set, or descriptive role fallback). Optional declarative context enables guard / data_fetchers / autorun / emit (context.md).',
         ai: false
     },
     {
@@ -65,7 +65,7 @@ const methods = [
         params: [
             { name: 'id',                 type: 'string', required: true, maxLength: 64, pattern: 'id' },
             { name: 'name',               type: 'string', optional: true, maxLength: 128 },
-            { name: 'authorityRole',      type: 'string', optional: true, maxLength: 64 },
+            { name: 'authorityRole',      type: 'string', optional: true, maxLength: 71 },
             { name: 'eventSubscriptions', type: 'array',  optional: true },
             { name: 'reachability',       type: 'string', optional: true, maxLength: 64 },
             { name: 'webhookUrl',         type: 'string', optional: true, maxLength: 4000 },
@@ -160,7 +160,7 @@ const methods = [
     },
     {
         name: 'nexus.sentinel.resolve',
-        params: [{ name: 'event', type: 'string', maxLength: 64 }],
+        params: [{ name: 'event', type: 'string', required: true, maxLength: 128 }],
         returns: ['sentinels'],
         returns_schema: [
             { name: 'sentinels', type: 'array', required: true },  // [{ sentinelId, name, track, reachability }]
@@ -187,13 +187,13 @@ const methods = [
     {
         name: 'nexus.sentinel.token.set',
         params: [
-            { name: 'authorityRole', type: 'string', required: true, maxLength: 64 },
+            { name: 'authorityRole', type: 'string', required: true, maxLength: 71 },
             { name: 'token',         type: 'string', required: true, maxLength: 512 },
             { name: 'expiresAt',     type: 'number', required: true }
         ],
         returns: ['ok'],
         returns_schema: [{ name: 'ok', type: 'boolean', required: true }],  // identity.setToken → { ok: true }
-        description: "Admin: inject a per-Sentinel bot session token (manual provisioning, §1.2) so the Sentinel's data_fetchers run under its own least-privilege identity",
+        description: "Admin: inject a per-Sentinel bot session token (manual provisioning, §1.2) so the Sentinel's data_fetchers and agent.decide run under its own least-privilege identity",
         ai: false
     },
 
@@ -201,9 +201,9 @@ const methods = [
     {
         name: 'nexus.token.set',
         params: [
-            { name: 'token',     type: 'string', maxLength: 512 },
-            { name: 'expiresAt', type: 'number' },
-            { name: 'sub',       type: 'string', optional: true, maxLength: 64, pattern: 'id' }
+            { name: 'token',     type: 'string', required: true, maxLength: 512 },
+            { name: 'expiresAt', type: 'number', required: true },
+            { name: 'sub',       type: 'string', optional: true, maxLength: 64 }
         ],
         returns: ['ok'],
         returns_schema: [{ name: 'ok', type: 'boolean', required: true }],  // index.js returns { ok: true } after relay.setToken

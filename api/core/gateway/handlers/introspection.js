@@ -28,22 +28,25 @@ const ENTITY_BASE = [
 // SMTP account record (logic/smtp.js stripPass → `pass` never present in output).
 const SMTP_RETURN = [
     ...ENTITY_BASE,
-    { name: 'name',   type: 'string' },
-    { name: 'host',   type: 'string' },
-    { name: 'port',   type: 'number' },
-    { name: 'secure', type: 'boolean' },
-    { name: 'user',   type: 'string' },
-    { name: 'from',   type: 'string' },
-];
-
-const IMAP_RETURN = [
-    ...ENTITY_BASE,
     { name: 'name',    type: 'string' },
     { name: 'host',    type: 'string' },
     { name: 'port',    type: 'number' },
     { name: 'secure',  type: 'boolean' },
     { name: 'user',    type: 'string' },
-    { name: 'mailbox', type: 'string' },
+    { name: 'from',    type: 'string' },
+    { name: 'options', type: 'object' },
+];
+
+const IMAP_RETURN = [
+    ...ENTITY_BASE,
+    { name: 'name',     type: 'string' },
+    { name: 'host',     type: 'string' },
+    { name: 'port',     type: 'number' },
+    { name: 'secure',   type: 'boolean' },
+    { name: 'user',     type: 'string' },
+    { name: 'mailbox',  type: 'string' },
+    { name: 'options',  type: 'object' },
+    { name: 'clientId', type: 'string' },
 ];
 
 const EMAIL_TEMPLATE_RETURN = [
@@ -122,8 +125,14 @@ const TOKEN_STATUS_RETURN = [
     { name: 'expired',       type: 'boolean' },
 ];
 
+const LIST_PARAMS = [
+    { name: 'limit',   type: 'number' },
+    { name: 'offset',  type: 'number' },
+    { name: 'keyword', type: 'string', maxLength: 256 },
+];
+
 module.exports = [
-    { name: 'ping', params: [], returns: ['status', 'uptime'], description: 'Check service health', ai: false },
+    { name: 'ping', params: [], returns: ['status', 'service', 'version', 'uptime'], description: 'Check service health', ai: false },
     { name: 'entities', params: [], description: 'Get entity schema definitions', ai: false },
 
     // --- Echo ---
@@ -132,25 +141,25 @@ module.exports = [
     // --- SMTP Account Management ---
     { name: 'gateway.smtp.create', params: ['name', 'host', 'port', 'secure', 'user', 'pass', 'from', 'options'], returns: ['id', 'status', 'createdAt'], returns_schema: SMTP_RETURN, description: 'Create SMTP account (pass encrypted at rest). options = extra nodemailer transport settings (requireTLS/tls/pool/name/timeouts) merged under the explicit fields; a different mail provider needs only host/port/secure, not a new adapter.', ai: false },
     { name: 'gateway.smtp.get',    params: ['id'], returns: ['id', 'status'], returns_schema: SMTP_RETURN, description: 'Get SMTP account by ID (pass omitted)', ai: false },
-    { name: 'gateway.smtp.list',   params: [], returns: ['items', 'total'], returns_schema: LIST_RETURN, description: 'List SMTP accounts (pass omitted)', ai: false },
-    { name: 'gateway.smtp.update', params: ['id'], returns: ['id', 'status', 'updatedAt'], returns_schema: SMTP_RETURN, description: 'Update SMTP account fields', ai: false },
+    { name: 'gateway.smtp.list',   params: LIST_PARAMS, returns: ['items', 'total'], returns_schema: LIST_RETURN, description: 'List SMTP accounts (pass omitted)', ai: false },
+    { name: 'gateway.smtp.update', params: ['id', 'name', 'host', 'port', 'secure', 'user', 'pass', 'from', 'options'], returns: ['id', 'status', 'updatedAt'], returns_schema: SMTP_RETURN, description: 'Update SMTP account fields', ai: false },
     { name: 'gateway.smtp.delete', params: ['id'], returns: ['success'], returns_schema: DELETE_RETURN, description: 'Delete SMTP account', ai: false },
     { name: 'gateway.smtp.test',   params: ['id'], returns: ['success', 'message'], returns_schema: [{ name: 'success', type: 'boolean', required: true }, { name: 'message', type: 'string', required: true }], description: 'Verify SMTP connection for an account', ai: false },
 
     // --- IMAP Account Management & Inbound Polling ---
     { name: 'gateway.imap.create', params: ['name', 'host', 'port', 'secure', 'user', 'pass', 'mailbox', 'options', 'clientId'], returns: ['id', 'status', 'createdAt'], returns_schema: IMAP_RETURN, description: 'Create IMAP account for inbound email polling (pass encrypted at rest; TLS port 993 enforced by default)', ai: false },
     { name: 'gateway.imap.get',    params: ['id'], returns: ['id', 'status'], returns_schema: IMAP_RETURN, description: 'Get IMAP account by ID (pass omitted)', ai: false },
-    { name: 'gateway.imap.list',   params: [], returns: ['items', 'total'], returns_schema: LIST_RETURN, description: 'List IMAP accounts (pass omitted)', ai: false },
-    { name: 'gateway.imap.update', params: ['id'], returns: ['id', 'status', 'updatedAt'], returns_schema: IMAP_RETURN, description: 'Update IMAP account fields', ai: false },
+    { name: 'gateway.imap.list',   params: LIST_PARAMS, returns: ['items', 'total'], returns_schema: LIST_RETURN, description: 'List IMAP accounts (pass omitted)', ai: false },
+    { name: 'gateway.imap.update', params: ['id', 'name', 'host', 'port', 'secure', 'user', 'pass', 'mailbox', 'options', 'clientId'], returns: ['id', 'status', 'updatedAt'], returns_schema: IMAP_RETURN, description: 'Update IMAP account fields', ai: false },
     { name: 'gateway.imap.delete', params: ['id'], returns: ['success'], returns_schema: DELETE_RETURN, description: 'Delete IMAP account', ai: false },
     { name: 'gateway.imap.test',   params: ['id'], returns: ['success', 'message', 'mailbox'], returns_schema: [{ name: 'success', type: 'boolean', required: true }, { name: 'message', type: 'string', required: true }, { name: 'mailbox', type: 'string', required: true }], description: 'Verify IMAP connection and mailbox selection for an account', ai: false },
     { name: 'gateway.imap.poll',   params: ['imapId', 'mailbox', 'sinceMs', 'fromContains', 'subjectContains', 'unseenOnly', 'markSeen', 'limit', 'extractOtp', 'includeBody', 'saveAttachmentsToStorage', 'clientId'], returns: ['items', 'total', 'mailbox'], returns_schema: [{ name: 'items', type: 'array', required: true }, { name: 'total', type: 'number', required: true }, { name: 'mailbox', type: 'string', required: true }], description: 'Poll an IMAP mailbox for recent messages and optionally extract OTP codes or save attachments to storage', ai: true },
 
     // --- Email Template Management ---
-    { name: 'gateway.email.template.create', params: ['name', 'subject', 'html', 'text', 'variables'], returns: ['id', 'status', 'createdAt'], returns_schema: EMAIL_TEMPLATE_RETURN, description: 'Create email template (name/subject/html required; text = optional plain-text part)', ai: false },
+    { name: 'gateway.email.template.create', params: ['name', 'subject', 'html', 'text', 'variables', 'description'], returns: ['id', 'status', 'createdAt'], returns_schema: EMAIL_TEMPLATE_RETURN, description: 'Create email template (name/subject/html required; text = optional plain-text part)', ai: false },
     { name: 'gateway.email.template.get',    params: ['id'], returns: ['id', 'status'], returns_schema: EMAIL_TEMPLATE_RETURN, description: 'Get email template by ID', ai: false },
-    { name: 'gateway.email.template.list',   params: [], returns: ['items', 'total'], returns_schema: LIST_RETURN, description: 'List email templates', ai: false },
-    { name: 'gateway.email.template.update', params: ['id'], returns: ['id', 'status', 'updatedAt'], returns_schema: EMAIL_TEMPLATE_RETURN, description: 'Update email template', ai: false },
+    { name: 'gateway.email.template.list',   params: LIST_PARAMS, returns: ['items', 'total'], returns_schema: LIST_RETURN, description: 'List email templates', ai: false },
+    { name: 'gateway.email.template.update', params: ['id', 'name', 'subject', 'html', 'text', 'variables', 'description'], returns: ['id', 'status', 'updatedAt'], returns_schema: EMAIL_TEMPLATE_RETURN, description: 'Update email template', ai: false },
     { name: 'gateway.email.template.delete', params: ['id'], returns: ['success'], returns_schema: DELETE_RETURN, description: 'Delete email template', ai: false },
 
     // --- Email Send ---
@@ -164,10 +173,10 @@ module.exports = [
     },
 
     // --- SMS Template Management ---
-    { name: 'gateway.sms.template.create', params: ['name', 'channel', 'providerCode', 'variables', 'variableOrder'], returns: ['id', 'status', 'createdAt'], returns_schema: SMS_TEMPLATE_RETURN, description: 'Create SMS template (variableOrder maps named vars to Twilio positional ContentVariables)', ai: false },
+    { name: 'gateway.sms.template.create', params: ['name', 'channel', 'providerCode', 'variables', 'variableOrder', 'description'], returns: ['id', 'status', 'createdAt'], returns_schema: SMS_TEMPLATE_RETURN, description: 'Create SMS template (variableOrder maps named vars to Twilio positional ContentVariables)', ai: false },
     { name: 'gateway.sms.template.get',    params: ['id'], returns: ['id', 'status'], returns_schema: SMS_TEMPLATE_RETURN, description: 'Get SMS template by ID', ai: false },
-    { name: 'gateway.sms.template.list',   params: [], returns: ['items', 'total'], returns_schema: LIST_RETURN, description: 'List SMS templates', ai: false },
-    { name: 'gateway.sms.template.update', params: ['id'], returns: ['id', 'status', 'updatedAt'], returns_schema: SMS_TEMPLATE_RETURN, description: 'Update SMS template', ai: false },
+    { name: 'gateway.sms.template.list',   params: LIST_PARAMS, returns: ['items', 'total'], returns_schema: LIST_RETURN, description: 'List SMS templates', ai: false },
+    { name: 'gateway.sms.template.update', params: ['id', 'name', 'channel', 'providerCode', 'variables', 'variableOrder', 'description'], returns: ['id', 'status', 'updatedAt'], returns_schema: SMS_TEMPLATE_RETURN, description: 'Update SMS template', ai: false },
     { name: 'gateway.sms.template.delete', params: ['id'], returns: ['success'], returns_schema: DELETE_RETURN, description: 'Delete SMS template', ai: false },
 
     // --- SMS Send ---
@@ -241,9 +250,9 @@ module.exports = [
     {
         name: 'gateway.token.set',
         params: [
-            { name: 'token',     type: 'string', maxLength: 512 },
-            { name: 'expiresAt', type: 'number' },
-            { name: 'sub',       type: 'string', optional: true, maxLength: 64, pattern: 'id' }
+            { name: 'token',     type: 'string', required: true, maxLength: 512 },
+            { name: 'expiresAt', type: 'number', required: true },
+            { name: 'sub',       type: 'string', optional: true, maxLength: 64 }
         ],
         returns: ['ok'],
         returns_schema: [{ name: 'ok', type: 'boolean', required: true }],

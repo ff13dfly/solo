@@ -98,19 +98,19 @@ Worker 从队列取任务后，以 **notification service account token** 向 Ro
 
 ### Service Account Permit 约束
 
-notification service account 的 permit 开通 gateway 投递方法：
+`system.notification` bot 的 permit（由 `deploy/bot-permits.js` 统管、`deploy/seed-bots.js` 播发）开通 `gateway` 出站投递与 `user.profile` 收件人联系方式查询：
 
 ```js
 {
+  allow_all: false,
   services: {
-    'gateway': {
-      allow: ['gateway.email.send', 'gateway.sms.send', 'gateway.webhook.send']
-    }
+    user:    ['user.profile'],
+    gateway: ['gateway.email.send', 'gateway.sms.send', 'gateway.webhook.send']
   }
 }
 ```
 
-其他服务（如 auth 发 OTP）也可以在自己的 permit 里开通 `gateway.sms.send`，这是合理的——permit 控制的是"谁能调"，业务上的约定是"系统通知必须走 notification，事务性消息可以直接走 gateway"。两者不冲突。
+其他服务（如 `user` 发 OTP）也可以在自己的 permit 里开通 `gateway.sms.send`，这是合理的——permit 控制的是"谁能调"，业务上的约定是"系统通知必须走 notification，事务性消息可以直接走 gateway"。两者不冲突。
 
 ---
 
@@ -118,11 +118,11 @@ notification service account 的 permit 开通 gateway 投递方法：
 
 | 模式 | 描述 | 实现方式 |
 |------|------|---------|
-| A：Webhook 主动回调 | AI Agent 注册了 Webhook URL | delivery config `channel: 'webhook'` → worker → `gateway.webhook.send`（**未实现**：配得上但投不出，会进死信） |
-| B：SSE 长连推送 | MCP Adapter 保持长连 | delivery config `channel: 'sse'`（待 MCP Adapter 实现后支持） |
-| C：Inbox 轮询兜底 | 无状态脚本 AI，主动 poll | `notification.inbox.list`，无需 delivery config |
+| A：Webhook 主动推送 | 外部 Webhook / 跨箱 SOLO / 钉钉·企微·飞书群机器人 | delivery config `channel: 'webhook'` → worker → `gateway.webhook.send`（**已落地**：支持 5 类 `target`、凭据回读脱敏、指数退避重试与死信重投） |
+| B：SSE 长连推送 | MCP Adapter 长连流推送 | delivery config `channel: 'sse'`（**未实现**，`config.set` 显式 fail-closed 拒收 `-32602`） |
+| C：Inbox 轮询兜底 | Portal / 无状态脚本 AI 主动 poll | `notification.inbox.list` + `inbox.ack`（**已落地**，无需 delivery config） |
 
-模式 C 是最简单的，也是最先落地的、当前**唯一端到端可用**的模式。模式 A 依赖 `gateway.webhook.send`（**未建**——worker 会调一个不存在的方法 → 重试 → 死信），模式 B 依赖 MCP Adapter。
+模式 A（含 Email / SMS / Webhook / 三大群机器人）与模式 C 均已生产就绪；模式 B 显式拒收以免配置后静默黑洞。
 
 ---
 
@@ -130,21 +130,18 @@ notification service account 的 permit 开通 gateway 投递方法：
 
 | 服务 | 职责 |
 |------|------|
-| notification | 消息存储、Inbox 管理、delivery 路由决策 |
-| gateway | 实际 I/O 执行：email / SMS / webhook HTTP 请求 |
-
-gateway 已有 `gateway.email.send` 和 `gateway.sms.send`，notification 直接复用，不重复实现。webhook 投递也走 gateway（需补充 `gateway.webhook.send` 方法）。
+| notification | 消息存储、Inbox 管理、delivery 路由决策、凭据脱敏保存、重试与死信（DLQ）管理 |
+| gateway | 实际 I/O 执行：email / SMS / webhook（含跨箱 `solo` 与 `dingtalk`/`wecom`/`feishu` 群机器人协议适配） |
 
 ---
 
 ## 8. 当前状态
 
-**MVP 已实现**（由 e2e suite 50 验证）：
-1. `notification.send` + Inbox 存储（模式 C 可用）
-2. `notification.inbox.list` + `notification.inbox.ack`
-3. `notification.config.set/get`（投递配置可写）；worker 调 `gateway.{channel}.send` 投递
-4. 后台 Worker：退避重试 + 死信队列（`notification.deadletter.list / requeue`，见 §5）
+**生产已落地**：
+1. `notification.send`（支持 `(targetId, ref)` 幂等去重）+ Inbox 存储（模式 C）
+2. `notification.inbox.list`（按 `createdAt` 倒序窗口分页）+ `notification.inbox.ack`
+3. `notification.config.set/get`（支持 `email` / `sms` / `webhook` / `none`；`webhook` 支持 URL 指纹与 `secret` 脱敏回读及部分更新自动回填）
+4. 后台 Worker：调 `gateway.{email,sms,webhook}.send`、永久/临时错误分级、指数退避重试 + 无损死信重投（`notification.deadletter.list / requeue`）与 DLQ 积压自告警
 
 未实现：
-- **Webhook 投递（模式 A）**：`gateway.webhook.send` 不存在 → webhook 规则配得上但投不出（会进死信，toFix §一.3）
-- SSE 主动推送（模式 B，等 MCP Adapter 就绪）
+- SSE 主动推送（模式 B，`config.set` 保持 fail-closed 拒收）

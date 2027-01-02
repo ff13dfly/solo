@@ -38,7 +38,7 @@ module.exports = [
     {
         name: 'ping',
         params: [],
-        returns: ["status", "version", "uptime"],
+        returns: ["status", "service", "version", "uptime"],
         description: 'Health check',
         ai: false
     },
@@ -48,7 +48,7 @@ module.exports = [
         //  is unknown — both branches still return all three keys).
         name: 'admin.login.request',
         params: [USERNAME],
-        returns: ["challenge"],
+        returns: ["challenge", "salt", "iterations"],
         returns_schema: [
             { name: 'challenge',  type: 'string', required: true },
             { name: 'salt',       type: 'string', required: true },
@@ -63,7 +63,7 @@ module.exports = [
         // path (failure throws AUTH_FAILED / INVALID_CHALLENGE). It NEVER returns `user`.
         name: 'admin.login.verify',
         params: [USERNAME, CHALLENGE, RESPONSE],
-        returns: ["token"],
+        returns: ["success", "token"],
         returns_schema: [
             { name: 'success', type: 'boolean', required: true },
             { name: 'token',   type: 'string',  required: true },
@@ -76,7 +76,7 @@ module.exports = [
         // handler: identity.saveAdmin → { success: true, username }. Never returns `ok`.
         name: 'admin.password.reset',
         params: [USERNAME, PASSWORD],
-        returns: ["success"],
+        returns: ["success", "username"],
         returns_schema: [
             { name: 'success',  type: 'boolean', required: true },
             { name: 'username', type: 'string',  required: true },
@@ -122,12 +122,13 @@ module.exports = [
         //   - without service → error.clearAll → { success: true }   (no `service` key)
         // `success` is the only always-present key.
         name: 'admin.log.clear',
-        params: [SERVICE],
+        params: [SERVICE_OPT],
+        returns: ["success"],
         returns_schema: [
             { name: 'success', type: 'boolean', required: true },
             { name: 'service', type: 'string' }, // only present on the single-service path
         ],
-        description: 'Clear service errors',
+        description: 'Clear service errors (single service when `service` given, or all services when omitted)',
         ai: true
     },
 
@@ -239,25 +240,32 @@ module.exports = [
     // set()/delete(). Server-side set() is a STRUCTURAL guard only — full field-reference
     // lint runs operator-side against the live introspection index.
     {
-        // handler (index.js): the EntityDisplay manifest object, or null if unset
+        // handler (logic/display.js): { items: [{ scope, manifest }] }
         name: 'setting.display.list',
         params: [],
+        returns: ['items'],
+        returns_schema: [
+            { name: 'items', type: 'array', required: true },
+        ],
         description: 'List all entity display manifests (operator boot)',
         ai: false
     },
     {
+        // handler (logic/display.js): the EntityDisplay manifest object, or null if unset
         name: 'setting.display.get',
         params: [DISPLAY_ID, SERVICE_OPT, ENTITY_OPT],
         description: 'Get one entity display manifest by id (or service+entity)',
         ai: false
     },
     {
-        // handler (index.js): { ok: true, scope, warnings[] }
+        // handler (logic/display.js): { ok: true, scope, warnings[] }
         name: 'setting.display.set',
         params: [MANIFEST, DISPLAY_ID, SERVICE_OPT, ENTITY_OPT],
+        returns: ['ok', 'scope', 'warnings'],
         returns_schema: [
             { name: 'ok', type: 'boolean', required: true },
             { name: 'scope', type: 'string', required: true },
+            { name: 'warnings', type: 'array', required: true },
         ],
         description: 'Upsert an entity display manifest (structural-validated)',
         ai: false

@@ -15,11 +15,12 @@ nexus 的 stream consumer 消费 `EVENT:*` 总线、按订阅把事件路由给�
 生命周期方法多为 admin 动作（一般经 portal/system 操作），次序：
 
 1.（可选身份）先在 user 建 bot 账号 + 签 token，uid 取 `system.*`（见 user 的 guide）。
-2. `nexus.sentinel.create { name, authorityRole, eventSubscriptions:[...], reachability, webhookUrl?, context? }`
+2. `nexus.sentinel.create { name, authorityRole, eventSubscriptions?:[...], reachability?, webhookUrl?, context? }`
+   - `authorityRole` **必填**：填 `system.*`（对应 `user.bot.*` 中的专席 bot uid）可启用最小权限独立身份；若填普通描述字符串则退回共享 `system.nexus` 身份。
    - `eventSubscriptions` = **精确的 stream key 列表**（如 `"EVENT:WORKFLOW:STATUS"` 或更细的 `"EVENT:WORKFLOW:STATUS:PENDING_REVIEW"`）。**没有通配 / 模式订阅**——要"只收某状态"，要么订更细的 key，要么用 `context.guard` 过滤（配方二）。
    - 改 `eventSubscriptions`（create/update）会即时重同步订阅集 + 在新流上建 consumer group，**无需重启** nexus。
-3.（§1.2 身份）`nexus.sentinel.token.set { authorityRole, token, expiresAt }` 注入 bot token——此后该 Sentinel 的 `data_fetchers` / `agent.decide` 以它自己的窄 permit 发起（`relay.callAs`），审计归属到它。`authorityRole` 非 `system.*` 或没注 token → 退回共享 nexus 身份（legacy，非破坏）。
-4.（仅 sse/webhook 需要）`nexus.sentinel.broadcast { id }`——显式把投递配置推给 notification，否则消息只进 inbox 不外投。polling / built-in 无需 broadcast；`sse` 目前无投递通道，broadcast 会报错。
+3.（§1.2 身份）`nexus.sentinel.token.set { authorityRole, token, expiresAt }` 注入 bot token——此后该 Sentinel 的 `data_fetchers` 与 `agent.decide`（若开启了 `context.autorun`，该专席 bot 的 permit **必须同时包含 `agent.decide`**）均以它自己的窄 permit 发起（`relay.callAs`），审计归属到它。`authorityRole` 非 `system.*` 或没注 token → 退回共享 nexus 身份（legacy，非破坏）。
+4.（仅 `webhook` 需要）`nexus.sentinel.broadcast { id }`——显式把投递配置推给 notification，否则消息只进 inbox 不外投。`polling` / `built-in` 无需 broadcast；`sse` 尚未实现，broadcast 会显式报错（`-32602`）。
 
 **事件流转（触发后）**：producer 经 Router `event.emit` / `_event` 往 `EVENT:*` 流 XADD（**不要**直接 `redis.xAdd` 绕过 Router——Router 校验 `(source, stream, type)` 白名单并盖信封戳）→ nexus consumer 读到 → 对每个 ACTIVE 订阅者装配 context → `notification.send` 落 inbox。`built-in` reachability 由宿主进程内触发，不走这条路径。
 
@@ -32,6 +33,16 @@ Sentinel 的 `context` 字段（全部可选）按序执行；`context` 全空 =
 3. `system_prompt_template`：用 `{{event.*}}` / `{{fetch.*}}` / `{{sentinel.*}}` 插值渲染。
 4. `autorun`（`true` 或 `{ choices?, schema?, confidence_threshold?, risk_tolerance? }`）：把渲染好的 prompt 交 `agent.decide`，结构化决策 `{ decision, confidence, reason, escalate, fields? }` 挂到 `{{output.*}}`。**INVERTED GATE**：choices/schema 建档时固定，模型只选/填值，绝不命名目标动作。
 5. `emit`（`{ stream, type, emit_when?, payload_template? }`）：把一个**新事件**回抛总线（下游 orchestrator 匹配器或另一 Sentinel 消费）。同为 INVERTED GATE——stream/type 建档固定，模型只填 payload 值。
+
+## 配方三：时间驱动定时调度（`nexus.schedule.*`）
+
+`nexus.schedule.{create,get,list,update,delete}` 负责周期或日历定时触发：
+- **双轨周期**：支持固定毫秒间隔 `recurrence_ms`，或 **5 段标准 `cron`**（`分 时 日 月 周`，可选 `timezone` 默认 `Asia/Shanghai`、营业窗口 `active_window: { start: "HH:mm", end: "HH:mm", timezone? }`、补火策略 `misfire_policy: "fire_once_within_window" | "skip_to_next"`；传 `cron` 时 `fire_at` 自动推算）。
+- **三种 `action.kind`**：
+  1. `emit_event`：到期经 `system.nexus` 向总线 `event.emit` 指定 `{ stream, type, payload }`；
+  2. `run_command`：到期直接入队 `orchestrator` 异步执行指定 `{ workflow_id, input }`；
+  3. `call_method`：到期经 Router 调用受 `system.nexus` permit 约束的目标 RPC `{ method, params, idempotency_key? }`（`params` 与 `idempotency_key` 支持 `{{schedule_id}}` / `{{fired_at}}` / `{{date}}` 插值，满足下游履约单幂等去重）。
+- **授权边界**：除管理员外，非 `$owner` 约束的内部服务 bot `system.<svc>` 也可自助管理自身命名空间（`schedule_id` 以 `<svc>:` 或 `<svc>.` 开头且 `owner === "system.<svc>"`）下的定时任务。
 
 ## 坑与约定
 
@@ -53,4 +64,4 @@ Sentinel 的 `context` 字段（全部可选）按序执行；`context` 全空 =
 - **create/enable 返回带 `warning`** = nexus 共享 relay 没有可用 token——Sentinel 建得起来（token 可以后配），但投递与 `context.emit` 会在**第一个事件到达时** NO_TOKEN（重试 5 次进 DLQ，token 注好后 DLQ 重投可送达）。先给 nexus 配 token（`user.bot.issue.token` → `nexus.token.set`，见 events.md §0.5）再指望它干活。
 - **软删 / 状态**：Sentinel 仅 `ACTIVE` / `DISABLED`。`disable` = 停投递 + 从订阅集摘除 + 软吊销 nexus 持有的 token（硬吊销活 session 需 admin 另调 `user.token.revoke`）；`enable` 复原；`delete` 是硬删（管理记录，非用户数据）。
 - **排障**：`nexus.trace.get { traceId }` 一次拉全链（跨所有 `EVENT:*` 流 + 实体 WAL，时序，WAL 是环形缓冲只覆盖近期写）；`nexus.event.streams` / `nexus.event.recent` 看总线。均为只读 admin 视图。
-- schedule / dlq / event / trace / token / control 系列均为 admin；`nexus.control.pause` 停自动化（consumer + scheduler）但手动 RPC 照常。
+- dlq / event / trace / token / control 系列均为 admin（`nexus.schedule.*` 允许 admin 或限定命名空间的内部 `system.<svc>` bot）；`nexus.control.pause` 停自动化（consumer + scheduler）但手动 RPC 照常。

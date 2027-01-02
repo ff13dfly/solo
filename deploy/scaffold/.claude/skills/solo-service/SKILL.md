@@ -31,14 +31,15 @@ Read only what your task touches, in this order:
    - `app.listen(PORT, bindAddr('<service>'), cb)` (`bindAddr` from `library/ports.js`).
    - Wrap `/jsonrpc` dispatch in `await walContext.run(requestContext(req), async () => { ... })` (`library/entity.js`) so WAL audit and passport `constraints.$owner` row isolation execute automatically.
 6. **`X-Router-Token` fields (`service.md §5`)**: Router `checkAccess` already verified method-level permits. Read parsed fields from `req` (never treat `req.user` as an object):
-   - `req.user`: caller UID string (`'uid-abc'`) or `null`
-   - `req.userName`: sanitized display name string or `null`
-   - `req.principalType`: `'human' | 'system' | 'integrator' | 'passport' | 'guest'`
+   - `req.user`: caller UID string (`'uid-abc'`), `'anonymous'`, or `null`
+   - `req.userName`: sanitized display name string (`''` when unknown/anonymous)
+   - `req.principalType`: `'human' | 'system' | 'integrator' | 'passport' | 'guest' | null`
    - `req.permit`: `'admin' | 'user'` (`isAdmin = req.permit === 'admin'`)
    - `req.context`: `'task'` when dispatched via Router `_tasks`, else `null`
-   - `req.constraints`: data-level constraints (`$owner` enforced automatically by `EntityFactory`; custom Redis paths must filter via `getConstraints(req).$owner`).
-7. **Entity Factory, secondary slots & external stores (`entity-factory` / `soft-delete-check`, `service.md §6.6–§6.8`)**:
-   - Use `createEntity(redis, { serviceName: config.serviceName, entityName: '<entity>', ... })` + explicit `sensitiveFields` in `entities.js`. Use `entity.listAll()` for full scans; use `entity.destroy()` when purging `>=100KB` payloads (`softDelete` keeps full bytes in Redis).
+   - `req.constraints`: data-level constraints (`$owner` single `value` or multi-value `values[]`, enforced automatically by `EntityFactory`; custom Redis paths must filter via `getConstraints(req).$owner`).
+   - `req.signal`: `AbortSignal` fired on client disconnect — pass `{ signal: req.signal }` into heavy read-only `entity.list` / `listAll` / `multiGet` calls (`library/abort.js`).
+7. **Entity Factory, secondary indexes/slots & external stores (`entity-factory` / `soft-delete-check`, `service.md §6.6–§6.8`)**:
+   - Use `createEntity(redis, { serviceName: config.serviceName, entityName: '<entity>', indexFields?, walIgnoreFields?, retention?, ... })` + explicit `sensitiveFields` in `entities.js`. Use `indexFields` (≤ 8 scalar fields) + `entity.list({ where })` (`migrateFieldIndexes()` once for existing data) for `O(log N + limit)` equality filtering; use `entity.listAll()` for full scans; use `entity.destroy()` (or `retention` + `entity.compact()`) when purging `>=100KB` payloads (`softDelete` keeps full bytes in Redis).
    - **Business-key lookups & distributed locks**: reuse **`library/slot.js` (`createSlotIndex`)** for `$owner`-scoped unique natural-key / idempotency slots (auto-heals `DELETED` tombstones) and **`library/lock.js` (`withLock` / `claimOnce`)** for mutex/dedup. For custom multi-member sets, remember `entity.get` returns `DELETED` rows (check `rec.status !== 'DELETED'`) and clean up your keys in `delete`.
    - Large multi-filter / JOIN / analytical tables in PostgreSQL etc. must declare `// SAFE: external-store` and implement `$owner`, `sensitiveFields` masking, and WAL audit explicitly.
 8. **Three-tier file storage (`modeling.md §0 ★`)**: never build a parallel file service.

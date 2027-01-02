@@ -1,124 +1,56 @@
 # Administrator Service Data & API
 
-## Data Structure (Redis)
+> Method parameters and return contracts are governed by [`handlers/introspection.js`](./handlers/introspection.js) (enforced in CI by `deploy/check-doc-drift.js` and `tests/returns-contract.test.js`).
 
-### Operator Entity
-*   **Key**: `operator:<uid>` (Base58 UID)
-*   **Type**: `JSON String`
-*   **Schema**:
-    ```json
-    {
-      "id": "String (Base58 UID)",
-      "name": "String",
-      "salt": "String (Hex)",
-      "hash": "String (Hex)",
-      "role": "operator",
-      "devices": {
-        "deviceId": { "last": "ISO Date", "token_prefix": "String" }
-      },
-      "create": "ISO Date",
-      "last": "ISO Date",
-      "disabled": "Boolean"
-    }
-    ```
+## Data Structure (Redis & In-Memory)
 
-### Name Mapping
-*   **Key**: `operator:name:<name>`
-*   **Type**: `String`
-*   **Value**: `<uid>`
+`administrator` enforces a **single-administrator** security model and manages no business entities (`entities` returns `{}`).
 
-### Operator Index
-*   **Key**: `operator:ids`
-*   **Type**: `Set` (of UIDs)
-
-### Auth Challenge (Ephemeral)
-*   **Key**: `operator_challenge:<name>`
-*   **Type**: `String` (TTL 120s)
-
-### Session (Ephemeral)
-*   **Key**: `operator_session:<token>`
-*   **Type**: `JSON String` (TTL 7 days)
+| Key / Store | Type | TTL / Lifecycle | Purpose |
+| :--- | :--- | :--- | :--- |
+| `administrator:user:<username>` | `String (JSON)` | Persistent | Single administrator credential record (`{ username, salt, iterations, login_hash, role: "admin", permit: { allow_all: true }, updatedAt }`). Falls back to self-destructing `seed.json` only before first `admin.password.reset`. |
+| `challengeStore` (in-process `Map`) | Memory | 60s (`challengeTtl`), burned on first `verify` | One-time login challenge `{ username, expiresAt }`. Swept every 60s. |
+| `session:<token>` | `String (JSON)` | 1800s (`sessionTtl`, shortened to 60s on `admin.self.lock`) | Live admin session read by Router (`{ username, role: "admin", permit: { allow_all: true, ... }, loginAt, ttl, lockedAt? }`). |
+| `USER:SESSIONS:__admin__` | `Set` | Persistent (cleaned on reset / lock) | Reverse index of active administrator session tokens for revocation on `admin.password.reset` and `admin.self.lock`. |
+| `ERROR:QUEUE:<service>` | `List` | Bounded queue | Per-service error log entries written by `library/logger.js` and queried/cleared via `admin.log.error` / `admin.log.clear`. |
+| `config:<service>` | `Hash` | Persistent | Per-service runtime configuration overrides (`field = key`, `value = string`), read by `library/config.js` and edited via `setting.config.*`. |
+| `SYSTEM:CONFIG:SCHEMA:<service>` | `String (JSON)` | Published at service boot | Declared config keys & defaults published by `library/config.js` (`{ service, publishedAt, keys }`), read by `setting.config.schema`. |
+| `SYSTEM:INDEX_SCHEMA:<service>` | `String (JSON)` | Published at service boot | RediSearch index definitions published by `library/indexer.js`, read by `setting.index.schema`. |
+| `NEXUS:CONTROL:PAUSED` / `ORCHESTRATOR:CONTROL:PAUSED` | `String` (`"1"`) | Set on `pause`, deleted on `resume` | Automation plane pause flags flipped directly by `setting.automation.{pause,resume,status}`. |
+| `SYSTEM:DISPLAY` | `Hash` | Persistent | Display Protocol Layer ②-B overrides (`field = "${service}_${entity}"`, `value = JSON(EntityDisplay)`), managed via `setting.display.*`. |
 
 ---
 
-## API Methods
+## Registered RPC Surface (19 Business + System Methods)
 
-### `register`
-*   **Input**:
-    *   `name` (string, required): Username.
-    *   `salt` (string, required): Hex salt.
-    *   `hash` (string, required): Hex login hash.
-*   **Output**: `{ success: true, uid: string }`
-*   **AI Support**: False
-*   **Redis**:
-    *   Sets `operator:<uid>`.
-    *   Sets `operator:name:<name>`.
-    *   Adds to `operator:ids`.
+### Identity & Just-in-Time Lock
+- `admin.login.request({ username })` *(public)* → `{ challenge, salt, iterations }`
+- `admin.login.verify({ username, challenge, response })` *(public)* → `{ success: true, token }`
+- `admin.password.reset({ username, password })` *(admin)* → `{ success: true, username }` (writes Redis, revokes `USER:SESSIONS:__admin__`, unlinks matching `seed.json`)
+- `admin.self.lock({})` *(admin bearer token)* → `{ ok: true, tokenExpiresIn: 60 }` (shortens caller session to 60s, revokes sibling admin sessions, closes `administrator` HTTP port)
 
-### `list`
-*   **Input**: None.
-*   **Output**: `{ operators: Array<Operator> }` (Excludes security fields).
-*   **AI Support**: True
-*   **Redis**:
-    *   Scans `operator:ids`.
-    *   Multigets `operator:<uid>`.
+### Fleet Error Logs
+- `admin.log.error({ service?, limit?, offset? })` *(admin, `ai: true`)* → `{ logs, service? }`
+- `admin.log.clear({ service? })` *(admin, `ai: true`)* → `{ success: true, service? }`
 
-### `updateStatus`
-*   **Input**:
-    *   `name` (string, required): Username.
-    *   `disabled` (boolean, required): New status.
-*   **Output**: `{ success: true }`
-*   **AI Support**: True
-*   **Redis**:
-    *   Gets ID from `operator:name:<name>`.
-    *   Updates `operator:<uid>`.
-    *   (If disabled) Deletes `operator_challenge:<name>`.
+### Service Config & Index Schemas
+- `setting.config.get({ service })` *(admin)* → bare hash object `{ [key]: stringValue }`
+- `setting.config.set({ service, key, value })` *(admin)* → `{ ok: true }` (`value` is string on wire)
+- `setting.config.del({ service, key })` *(admin)* → `{ ok: true }`
+- `setting.config.list({})` *(admin)* → bare `string[]` of service names with overrides
+- `setting.config.schema({ service })` *(admin)* → `{ service, publishedAt, keys } | null`
+- `setting.index.schema({ service })` *(admin)* → `{ [entity]: { name, prefix, schema } } | null`
 
-### `changePassword`
-*   **Input**:
-    *   `name` (string, required): Username.
-    *   `salt` (string, required): New salt.
-    *   `hash` (string, required): New hash.
-*   **Output**: `{ success: true }`
-*   **AI Support**: True
-*   **Redis**:
-    *   Gets ID from `operator:name:<name>`.
-    *   Updates `operator:<uid>`.
+### Automation Plane Switch (`nexus` + `orchestrator`)
+- `setting.automation.status({})` *(admin)* → `{ services: { nexus: { paused }, orchestrator: { paused } }, allPaused, anyPaused }`
+- `setting.automation.pause({})` *(admin)* → `{ paused: true }`
+- `setting.automation.resume({})` *(admin)* → `{ paused: false }`
 
-### `loginRequest`
-*   **Input**:
-    *   `name` (string, required): Username.
-*   **Output**: `{ challenge: string, salt: string, iterations: number }`
-*   **AI Support**: False
-*   **Redis**:
-    *   Gets ID from `operator:name:<name>`.
-    *   Sets `operator_challenge:<name>`.
+### Display Protocol Store (Layer ②-B)
+- `setting.display.list({})` → `{ items: [{ scope, manifest }] }`
+- `setting.display.get({ id?, service?, entity? })` → `EntityDisplay | null`
+- `setting.display.set({ manifest, id?, service?, entity? })` *(admin)* → `{ ok: true, scope, warnings }`
+- `setting.display.delete({ id?, service?, entity? })` *(admin)* → `{ ok: true, scope }`
 
-### `loginVerify`
-*   **Input**:
-    *   `name` (string, required): Username.
-    *   `challenge` (string, required): Challenge string.
-    *   `response` (string, required): Verify hash.
-    *   `deviceId` (string, optional): Device ID.
-*   **Output**: `{ success: true, token: string, uid: string, role: string }`
-*   **AI Support**: False
-*   **Redis**:
-    *   Gets/Deletes `operator_challenge:<name>`.
-    *   Sets `operator_session:<token>`.
-    *   Updates `operator:<uid>` (device info).
-
-### `administrator.error.list`
-*   **Input**:
-    *   `service` (string, optional): Service name filter.
-*   **Output**: `{ errors: Array<ErrorLog> }`
-*   **AI Support**: True
-*   **Redis**:
-    *   Reads `ERROR:QUEUE:<service>` list.
-
-### `administrator.error.clear`
-*   **Input**:
-    *   `service` (string, required): Service name.
-*   **Output**: `{ success: true }`
-*   **AI Support**: True
-*   **Redis**:
-    *   Deletes `ERROR:QUEUE:<service>`.
+### Fleet-Standard System Methods
+- `ping`, `methods`, `entities`, `events`, `guide`

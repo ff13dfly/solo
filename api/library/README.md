@@ -90,10 +90,7 @@ Using a shared library in a microservices environment involves a deliberate stra
 
 ## Test Coverage
 
-Hermetic unit tests live in `tests/` (pure assertions, or a Map-backed **fake** redis — no real services, no network). They run in the CI green subset (`jest.ci.config.js`). When changing a covered module, keep its test green; when adding a module, add a test.
-
-- **Covered (hermetic):** `auth`, `bootstrap`, `clock`, `constants`, `crypto`, `fieldmask`, `filestore`, `generator`, `jsonlogic`, `jsonrpc`, `optimistic`, `passport`, `permit`, `ports`, `router-auth`, `validate` (+ `wal-recovery`, a cross-cutting WAL test).
-- **Integration-only (not yet unit-tested):** `category`, `config`, `entity`, `indexer`, `logger`, `process`, `relay`, `search`, `vector` — these need a real redis-stack (FT/JSON), make Router RPCs, or have disk side-effects, so a hermetic test would be brittle. They're exercised indirectly via the repo-root `e2e/` service suites; a dedicated redis-stack integration tier is a future addition.
+Unit and contract tests live in `tests/` (50+ test files promoted into the CI whitelist `api/jest.ci.config.js`). Most suites are pure memory / Map-backed fake-Redis hermetic tests (`abort`, `auth`, `bootstrap`, `category`, `clock`, `config`, `constants`, `contract`, `cors`, `crypto`, `entity-field-index`, `env`, `fieldmask`, `filestore`, `generator`, `guide`, `health`, `indexer`, `injection-detect`, `jsonlogic`, `jsonrpc`, `lock`, `logger`, `optimistic`, `outbound`, `pagination`, `passport`, `peer-relay`, `permit`, `ports`, `process`, `relay`, `risk`, `router-auth`, `sealed-envelope`, `search`, `slot`, `ssrf`, `validate`, `vector`), complemented by dedicated `redis-stack-server` suites (`entity-{coverage,owner-scope,cursor-pagination,wal-stream,bulk-write,list-order}`, `walarchiver`). When changing a module, keep its suite green; when adding a module, add a hermetic test and register it in `api/jest.ci.config.js` (and register the module in the `## Library Catalog` table above — CI `check-doc-drift.js` enforces 1:1 parity).
 
 ## Guiding Principles
 

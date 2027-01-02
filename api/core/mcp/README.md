@@ -33,8 +33,8 @@ Router (checkAccess 用该 bot 的 permit 卡关) → orchestrator
 
 ## 方法面
 
-- 外部面（`POST /mcp`，不经 Router 转发，调用方自带 token）：`initialize` / `tools/list` / `tools/call` / `notifications/initialized`。
-- Router 面（`POST /jsonrpc`，标准 SOLO 服务发现握手）：`ping` / `methods` / `entities` / `events`——本服务无持久化实体、不产生/订阅事件，这几个方法只是保持与其余 13 个服务一致的可发现性。
+- 外部面（`POST /mcp`，不经 Router 转发，调用方自带 token）：`initialize` / `tools/list` / `tools/call`（输出经 `redactSensitive` 敏感字段脱敏）/ `notifications/initialized`。
+- Router 面（`POST /jsonrpc`，标准 SOLO 服务发现握手）：`ping` / `methods` / `entities` / `events` / `guide`——本服务无持久化实体、不产生/订阅事件，这几个方法保持与全栈其余 13 个服务（共 14 服务）一致的可发现性。
 
 ## 测试
 
